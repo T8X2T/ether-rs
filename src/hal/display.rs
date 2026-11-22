@@ -1,4 +1,4 @@
-use crate::board::{DisplayDevice, SharedSpiDevice};
+use crate::hal::board::{DisplayDevice, SharedSpiDevice};
 use embassy_time::{Duration, Timer};
 use embedded_graphics_core::{
     Pixel,
@@ -8,16 +8,7 @@ use embedded_graphics_core::{
     prelude::*,
 };
 use embedded_hal_async::spi::SpiDevice;
-use esp_hal::{
-    gpio::Output,
-    ledc::{
-        LSGlobalClkSource, Ledc, LowSpeed,
-        channel::{self, Channel as LedcChannel, ChannelIFace},
-        timer::{self, Timer as LedcTimer, TimerIFace},
-    },
-    time::Rate,
-};
-use static_cell::StaticCell;
+use esp_hal::gpio::Output;
 
 pub const SCREEN_WIDTH: u16 = 320;
 pub const SCREEN_HEIGHT: u16 = 170;
@@ -25,10 +16,9 @@ pub const STRIP_HEIGHT: u16 = 10;
 const X_OFFSET: u16 = 0;
 const Y_OFFSET: u16 = 35;
 
-static LEDC_TIMER: StaticCell<LedcTimer<'static, LowSpeed>> = StaticCell::new();
-
 mod cmd {
     pub const SWRESET: u8 = 0x01;
+    pub const SLPIN: u8 = 0x10;
     pub const SLPOUT: u8 = 0x11;
     pub const NORON: u8 = 0x13;
     pub const INVON: u8 = 0x21;
@@ -43,72 +33,48 @@ mod cmd {
 pub struct St7789 {
     spi: SharedSpiDevice,
     dc: Output<'static>,
-    rst: Output<'static>,
-    bl_ch: LedcChannel<'static, LowSpeed>,
+    bl: Output<'static>,
     strip_y: u16,
     strip_buf: [u8; SCREEN_WIDTH as usize * STRIP_HEIGHT as usize * 2],
 }
 
 impl St7789 {
     pub fn new(dev: DisplayDevice) -> Self {
-        let mut ledc = Ledc::new(dev.ledc);
-        ledc.set_global_slow_clock(LSGlobalClkSource::APBClk);
-
-        let mut timer = ledc.timer::<LowSpeed>(timer::Number::Timer0);
-        timer
-            .configure(timer::config::Config {
-                duty: timer::config::Duty::Duty8Bit,
-                clock_source: timer::LSClockSource::APBClk,
-                frequency: Rate::from_khz(1),
-            })
-            .expect("LEDC timer config");
-        let timer_ref = LEDC_TIMER.init(timer);
-
-        let mut bl_ch = ledc.channel(channel::Number::Channel0, dev.bl);
-        bl_ch
-            .configure(channel::config::Config {
-                timer: timer_ref,
-                duty_pct: 0,
-                pin_config: channel::config::PinConfig::PushPull,
-            })
-            .expect("LEDC channel config");
-
         Self {
             spi: dev.spi,
             dc: dev.dc,
-            rst: dev.rst,
-            bl_ch,
+            bl: dev.bl,
             strip_y: 0,
             strip_buf: [0u8; SCREEN_WIDTH as usize * STRIP_HEIGHT as usize * 2],
         }
     }
 
-    pub fn set_brightness(&mut self, percent: u8) {
-        let pct = percent.min(100);
-        let _ = self.bl_ch.set_duty(pct);
-    }
-
     pub async fn init(&mut self) {
-        self.rst.set_low();
-        Timer::after(Duration::from_millis(20)).await;
-        self.rst.set_high();
-        Timer::after(Duration::from_millis(120)).await;
-
         self.write_cmd(cmd::SWRESET).await;
-        Timer::after(Duration::from_millis(120)).await;
+        Timer::after(Duration::from_millis(150)).await;
 
         self.write_cmd(cmd::SLPOUT).await;
         Timer::after(Duration::from_millis(120)).await;
 
-        self.write_cmd_data(cmd::COLMOD, &[0x55]).await;
-        self.write_cmd_data(cmd::MADCTL, &[0xA0]).await;
-        self.write_cmd(cmd::INVON).await;
         self.write_cmd(cmd::NORON).await;
+        self.write_cmd_data(cmd::MADCTL, &[0xA0]).await;
+        self.write_cmd_data(cmd::COLMOD, &[0x55]).await;
         Timer::after(Duration::from_millis(10)).await;
-        self.write_cmd(cmd::DISPON).await;
-        Timer::after(Duration::from_millis(20)).await;
 
-        self.set_brightness(85);
+        self.write_cmd(cmd::INVON).await;
+        self.set_window(0, 0, SCREEN_WIDTH - 1, SCREEN_HEIGHT - 1).await;
+        Timer::after(Duration::from_millis(120)).await;
+
+        self.write_cmd(cmd::DISPON).await;
+        Timer::after(Duration::from_millis(120)).await;
+
+        self.bl.set_high();
+    }
+
+    pub async fn sleep(&mut self) {
+        self.bl.set_low();
+        self.write_cmd(cmd::SLPIN).await;
+        Timer::after(Duration::from_millis(120)).await;
     }
 
     pub fn begin_strip(&mut self, y_start: u16, bg: Rgb565) {
@@ -126,18 +92,27 @@ impl St7789 {
         if rows == 0 {
             return;
         }
-        let x0 = X_OFFSET;
-        let x1 = X_OFFSET + SCREEN_WIDTH - 1;
+        self.set_window(0, y0, SCREEN_WIDTH - 1, y0 + rows - 1).await;
+
+        let byte_len = SCREEN_WIDTH as usize * rows as usize * 2;
+        self.write_cmd(cmd::RAMWR).await;
+        self.dc.set_high();
+        let _ = self.spi.write(&self.strip_buf[..byte_len]).await;
+    }
+
+    async fn set_window(&mut self, x0: u16, y0: u16, x1: u16, y1: u16) {
+        let cx0 = X_OFFSET + x0;
+        let cx1 = X_OFFSET + x1;
         let ry0 = Y_OFFSET + y0;
-        let ry1 = Y_OFFSET + y0 + rows - 1;
+        let ry1 = Y_OFFSET + y1;
 
         self.write_cmd_data(
             cmd::CASET,
             &[
-                (x0 >> 8) as u8,
-                (x0 & 0xFF) as u8,
-                (x1 >> 8) as u8,
-                (x1 & 0xFF) as u8,
+                (cx0 >> 8) as u8,
+                (cx0 & 0xFF) as u8,
+                (cx1 >> 8) as u8,
+                (cx1 & 0xFF) as u8,
             ],
         )
         .await;
@@ -151,11 +126,6 @@ impl St7789 {
             ],
         )
         .await;
-
-        let byte_len = SCREEN_WIDTH as usize * rows as usize * 2;
-        self.write_cmd(cmd::RAMWR).await;
-        self.dc.set_high();
-        let _ = self.spi.write(&self.strip_buf[..byte_len]).await;
     }
 
     async fn write_cmd(&mut self, c: u8) {

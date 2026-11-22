@@ -1,6 +1,11 @@
 use core::fmt::Write;
 #[cfg(target_arch = "xtensa")]
-use crate::board::{SdCardDevice, SharedSpiDevice};
+use crate::hal::board::{SdCardDevice, SharedSpiDevice};
+use crate::modules::{
+    ir::protocols::{IrFrame, IrProtocol},
+    nfc::protocols::{NfcDeviceType, NfcDump},
+    rf::protocols::{DecodedSubGhz, SubGhzProtocol},
+};
 #[cfg(target_arch = "xtensa")]
 use embassy_futures::block_on;
 #[cfg(target_arch = "xtensa")]
@@ -57,12 +62,17 @@ impl TimeSource for DummyTimeSource {
 pub struct SubGhzRawFile {
     pub frequency_hz: u32,
     pub preset: String<40>,
+    pub protocol: Option<SubGhzProtocol>,
+    pub bits: u8,
+    pub key: u64,
+    pub te_us: u16,
     pub raw_data: Vec<i32, 512>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IrSignalFile {
     pub is_raw: bool,
+    pub protocol: IrProtocol,
     pub frequency_hz: u32,
     pub address: u16,
     pub command: u8,
@@ -87,6 +97,19 @@ pub fn format_sub_raw_chunk(chunk: &[i32], out: &mut String<128>) {
     let _ = out.push('\n');
 }
 
+pub fn format_sub_decoded(freq_hz: u32, dec: &DecodedSubGhz, out: &mut String<256>) {
+    out.clear();
+    let _ = write!(
+        out,
+        "Filetype: Flipper SubGhz Key File\nVersion: 1\nFrequency: {}\nPreset: FuriHalSubGhzPresetOok650Async\nProtocol: {}\nBit: {}\nKey: {:016X}\nTE: {}\n",
+        freq_hz,
+        dec.protocol.flipper_name(),
+        dec.bits,
+        dec.key,
+        dec.te_us
+    );
+}
+
 pub fn parse_sub_line(line: &str, out: &mut SubGhzRawFile) {
     if let Some(val) = line.strip_prefix("Frequency:") {
         if let Ok(hz) = val.trim().parse::<u32>() {
@@ -95,6 +118,28 @@ pub fn parse_sub_line(line: &str, out: &mut SubGhzRawFile) {
     } else if let Some(val) = line.strip_prefix("Preset:") {
         out.preset.clear();
         let _ = out.preset.push_str(val.trim());
+    } else if let Some(val) = line.strip_prefix("Protocol:") {
+        out.protocol = SubGhzProtocol::from_flipper_name(val);
+    } else if let Some(val) = line.strip_prefix("Bit:") {
+        if let Ok(b) = val.trim().parse::<u8>() {
+            out.bits = b;
+        }
+    } else if let Some(val) = line.strip_prefix("Key:") {
+        let mut acc: u64 = 0;
+        let mut has_hex = false;
+        for ch in val.chars() {
+            if let Some(d) = ch.to_digit(16) {
+                acc = (acc << 4) | (d as u64);
+                has_hex = true;
+            }
+        }
+        if has_hex {
+            out.key = acc;
+        }
+    } else if let Some(val) = line.strip_prefix("TE:") {
+        if let Ok(te) = val.trim().parse::<u16>() {
+            out.te_us = te;
+        }
     } else if let Some(val) = line.strip_prefix("RAW_Data:") {
         for tok in val.split_whitespace() {
             if let Ok(dur) = tok.parse::<i32>() {
@@ -104,17 +149,16 @@ pub fn parse_sub_line(line: &str, out: &mut SubGhzRawFile) {
     }
 }
 
-pub fn format_ir_nec(name: &str, address: u16, command: u8, out: &mut String<160>) {
+pub fn format_ir_parsed(name: &str, frame: &IrFrame, out: &mut String<192>) {
     out.clear();
-    let proto = if address <= 0xFF { "NEC" } else { "NECext" };
     let _ = write!(
         out,
         "Filetype: IR signals file\nVersion: 1\nname: {}\ntype: parsed\nprotocol: {}\naddress: {:02X} {:02X} 00 00\ncommand: {:02X} 00 00 00\n",
         name,
-        proto,
-        address & 0xFF,
-        (address >> 8) & 0xFF,
-        command
+        frame.protocol.flipper_name(),
+        frame.address & 0xFF,
+        (frame.address >> 8) & 0xFF,
+        frame.command
     );
 }
 
@@ -130,6 +174,10 @@ pub fn format_ir_raw_header(name: &str, freq_hz: u32, out: &mut String<160>) {
 pub fn parse_ir_line(line: &str, out: &mut IrSignalFile) {
     if let Some(val) = line.strip_prefix("type:") {
         out.is_raw = val.trim() == "raw";
+    } else if let Some(val) = line.strip_prefix("protocol:") {
+        if let Some(proto) = IrProtocol::from_flipper_name(val) {
+            out.protocol = proto;
+        }
     } else if let Some(val) = line.strip_prefix("frequency:") {
         if let Ok(hz) = val.trim().parse::<u32>() {
             out.frequency_hz = hz;
@@ -162,6 +210,94 @@ pub fn parse_ir_line(line: &str, out: &mut IrSignalFile) {
     }
 }
 
+pub fn format_nfc_header(dump: &NfcDump, out: &mut String<192>) {
+    out.clear();
+    let _ = write!(
+        out,
+        "Filetype: Flipper NFC device\nVersion: 2\nDevice type: {}\nUID:",
+        dump.device_type.flipper_name()
+    );
+    for &b in &dump.uid {
+        let _ = write!(out, " {:02X}", b);
+    }
+    let _ = write!(
+        out,
+        "\nATQA: {:02X} {:02X}\nSAK: {:02X}\n",
+        dump.atqa[0], dump.atqa[1], dump.sak
+    );
+}
+
+pub fn format_nfc_block(idx: usize, block: &[u8; 16], out: &mut String<96>) {
+    out.clear();
+    let _ = write!(out, "Block {}:", idx);
+    for &b in block {
+        let _ = write!(out, " {:02X}", b);
+    }
+    let _ = out.push('\n');
+}
+
+pub fn format_nfc_page(idx: usize, page: &[u8; 4], out: &mut String<64>) {
+    out.clear();
+    let _ = writeln!(
+        out,
+        "Page {}: {:02X} {:02X} {:02X} {:02X}",
+        idx, page[0], page[1], page[2], page[3]
+    );
+}
+
+pub fn parse_nfc_line(line: &str, out: &mut NfcDump) {
+    if let Some(val) = line.strip_prefix("Device type:") {
+        out.device_type = NfcDeviceType::from_flipper_name(val);
+    } else if let Some(val) = line.strip_prefix("UID:") {
+        out.uid.clear();
+        for tok in val.split_whitespace() {
+            if let Ok(b) = u8::from_str_radix(tok, 16) {
+                let _ = out.uid.push(b);
+            }
+        }
+    } else if let Some(val) = line.strip_prefix("ATQA:") {
+        let mut idx = 0;
+        for tok in val.split_whitespace().take(2) {
+            if let Ok(b) = u8::from_str_radix(tok, 16) {
+                out.atqa[idx] = b;
+                idx += 1;
+            }
+        }
+    } else if let Some(val) = line.strip_prefix("SAK:") {
+        if let Ok(b) = u8::from_str_radix(val.trim(), 16) {
+            out.sak = b;
+        }
+    } else if let Some(rest) = line.strip_prefix("Block ") {
+        if let Some((_, data)) = rest.split_once(':') {
+            let mut blk = [0u8; 16];
+            let mut count = 0;
+            for tok in data.split_whitespace().take(16) {
+                if let Ok(b) = u8::from_str_radix(tok, 16) {
+                    blk[count] = b;
+                    count += 1;
+                }
+            }
+            if count == 16 {
+                let _ = out.blocks.push(blk);
+            }
+        }
+    } else if let Some(rest) = line.strip_prefix("Page ")
+        && let Some((_, data)) = rest.split_once(':')
+    {
+        let mut pg = [0u8; 4];
+        let mut count = 0;
+        for tok in data.split_whitespace().take(4) {
+            if let Ok(b) = u8::from_str_radix(tok, 16) {
+                pg[count] = b;
+                count += 1;
+            }
+        }
+        if count == 4 {
+            let _ = out.pages.push(pg);
+        }
+    }
+}
+
 #[cfg(target_arch = "xtensa")]
 pub struct StorageManager {
     vol_mgr: VolumeManager<SdCard<AsyncSpiBridge, Delay>, DummyTimeSource, 4, 4, 1>,
@@ -181,7 +317,9 @@ impl StorageManager {
         Self::ensure_dir(&root, "ether")?;
         let ether = root.open_dir("ether")?;
         Self::ensure_dir(&ether, "subghz")?;
-        Self::ensure_dir(&ether, "ir")?;
+        Self::ensure_dir(&ether, "infrared")?;
+        Self::ensure_dir(&ether, "nfc")?;
+        Self::ensure_dir(&ether, "scripts")?;
         Ok(())
     }
 
@@ -226,6 +364,25 @@ impl StorageManager {
         Ok(())
     }
 
+    pub fn save_sub_decoded(
+        &mut self,
+        filename: &str,
+        freq_hz: u32,
+        dec: &DecodedSubGhz,
+    ) -> Result<(), StorageError> {
+        let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
+        let root = volume.open_root_dir()?;
+        let ether = root.open_dir("ether")?;
+        let subghz = ether.open_dir("subghz")?;
+        let file = subghz.open_file_in_dir(filename, Mode::ReadWriteCreateOrTruncate)?;
+
+        let mut text: String<256> = String::new();
+        format_sub_decoded(freq_hz, dec, &mut text);
+        file.write(text.as_bytes())?;
+        file.flush()?;
+        Ok(())
+    }
+
     pub fn load_sub_raw(&mut self, filename: &str) -> Result<SubGhzRawFile, StorageError> {
         let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
         let root = volume.open_root_dir()?;
@@ -236,6 +393,10 @@ impl StorageManager {
         let mut out = SubGhzRawFile {
             frequency_hz: 433_920_000,
             preset: String::new(),
+            protocol: None,
+            bits: 0,
+            key: 0,
+            te_us: 0,
             raw_data: Vec::new(),
         };
 
@@ -273,7 +434,7 @@ impl StorageManager {
         let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
         let root = volume.open_root_dir()?;
         let ether = root.open_dir("ether")?;
-        let ir_dir = ether.open_dir("ir")?;
+        let ir_dir = ether.open_dir("infrared")?;
         let file = ir_dir.open_file_in_dir(filename, Mode::ReadWriteCreateOrTruncate)?;
 
         let mut line: String<160> = String::new();
@@ -292,21 +453,20 @@ impl StorageManager {
         Ok(())
     }
 
-    pub fn save_ir_nec(
+    pub fn save_ir_parsed(
         &mut self,
         filename: &str,
         name: &str,
-        address: u16,
-        command: u8,
+        frame: &IrFrame,
     ) -> Result<(), StorageError> {
         let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
         let root = volume.open_root_dir()?;
         let ether = root.open_dir("ether")?;
-        let ir_dir = ether.open_dir("ir")?;
+        let ir_dir = ether.open_dir("infrared")?;
         let file = ir_dir.open_file_in_dir(filename, Mode::ReadWriteCreateOrTruncate)?;
 
-        let mut line: String<160> = String::new();
-        format_ir_nec(name, address, command, &mut line);
+        let mut line: String<192> = String::new();
+        format_ir_parsed(name, frame, &mut line);
         file.write(line.as_bytes())?;
         file.flush()?;
         Ok(())
@@ -316,11 +476,12 @@ impl StorageManager {
         let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
         let root = volume.open_root_dir()?;
         let ether = root.open_dir("ether")?;
-        let ir_dir = ether.open_dir("ir")?;
+        let ir_dir = ether.open_dir("infrared")?;
         let file = ir_dir.open_file_in_dir(filename, Mode::ReadOnly)?;
 
         let mut out = IrSignalFile {
             is_raw: false,
+            protocol: IrProtocol::Nec,
             frequency_hz: 38_000,
             address: 0,
             command: 0,
@@ -350,6 +511,65 @@ impl StorageManager {
 
         Ok(out)
     }
+
+    pub fn save_nfc_dump(&mut self, filename: &str, dump: &NfcDump) -> Result<(), StorageError> {
+        let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
+        let root = volume.open_root_dir()?;
+        let ether = root.open_dir("ether")?;
+        let nfc_dir = ether.open_dir("nfc")?;
+        let file = nfc_dir.open_file_in_dir(filename, Mode::ReadWriteCreateOrTruncate)?;
+
+        let mut hdr: String<192> = String::new();
+        format_nfc_header(dump, &mut hdr);
+        file.write(hdr.as_bytes())?;
+
+        let mut blk_line: String<96> = String::new();
+        for (idx, blk) in dump.blocks.iter().enumerate() {
+            format_nfc_block(idx, blk, &mut blk_line);
+            file.write(blk_line.as_bytes())?;
+        }
+
+        let mut pg_line: String<64> = String::new();
+        for (idx, pg) in dump.pages.iter().enumerate() {
+            format_nfc_page(idx, pg, &mut pg_line);
+            file.write(pg_line.as_bytes())?;
+        }
+
+        file.flush()?;
+        Ok(())
+    }
+
+    pub fn load_nfc_dump(&mut self, filename: &str) -> Result<NfcDump, StorageError> {
+        let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
+        let root = volume.open_root_dir()?;
+        let ether = root.open_dir("ether")?;
+        let nfc_dir = ether.open_dir("nfc")?;
+        let file = nfc_dir.open_file_in_dir(filename, Mode::ReadOnly)?;
+
+        let mut out = NfcDump::new(NfcDeviceType::Iso14443a, Vec::new(), [0, 0], 0);
+        let mut buf = [0u8; 128];
+        let mut line: String<256> = String::new();
+
+        while !file.is_eof() {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            for &b in &buf[..n] {
+                if b == b'\n' {
+                    parse_nfc_line(line.trim(), &mut out);
+                    line.clear();
+                } else if b != b'\r' {
+                    let _ = line.push(b as char);
+                }
+            }
+        }
+        if !line.is_empty() {
+            parse_nfc_line(line.trim(), &mut out);
+        }
+
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -366,6 +586,10 @@ mod tests {
         let mut parsed = SubGhzRawFile {
             frequency_hz: 0,
             preset: String::new(),
+            protocol: None,
+            bits: 0,
+            key: 0,
+            te_us: 0,
             raw_data: Vec::new(),
         };
         for l in hdr.lines().chain(chunk.lines()) {
@@ -377,28 +601,98 @@ mod tests {
     }
 
     #[test]
-    fn flipper_ir_nec_and_raw_roundtrip() {
-        let mut nec_txt: String<160> = String::new();
-        format_ir_nec("Power", 0x1234, 0xAB, &mut nec_txt);
-        let mut parsed_nec = IrSignalFile {
-            is_raw: true,
-            frequency_hz: 0,
-            address: 0,
-            command: 0,
-            raw_data: Vec::new(),
-        };
-        for l in nec_txt.lines() {
-            parse_ir_line(l.trim(), &mut parsed_nec);
+    fn flipper_sub_decoded_roundtrip() {
+        let cases = [
+            DecodedSubGhz {
+                protocol: SubGhzProtocol::Princeton,
+                key: 0x00A5_5A3C,
+                bits: 24,
+                te_us: 350,
+            },
+            DecodedSubGhz {
+                protocol: SubGhzProtocol::Ev1527,
+                key: 0x00F1_2345,
+                bits: 24,
+                te_us: 250,
+            },
+            DecodedSubGhz {
+                protocol: SubGhzProtocol::Came,
+                key: 0x0ABC,
+                bits: 12,
+                te_us: 320,
+            },
+            DecodedSubGhz {
+                protocol: SubGhzProtocol::NiceFlo,
+                key: 0x00D4_E5F6,
+                bits: 24,
+                te_us: 700,
+            },
+        ];
+
+        for dec in cases {
+            let mut text: String<256> = String::new();
+            format_sub_decoded(433_920_000, &dec, &mut text);
+            let mut parsed = SubGhzRawFile {
+                frequency_hz: 0,
+                preset: String::new(),
+                protocol: None,
+                bits: 0,
+                key: 0,
+                te_us: 0,
+                raw_data: Vec::new(),
+            };
+            for l in text.lines() {
+                parse_sub_line(l.trim(), &mut parsed);
+            }
+            assert_eq!(parsed.frequency_hz, 433_920_000);
+            assert_eq!(parsed.protocol, Some(dec.protocol));
+            assert_eq!(parsed.bits, dec.bits);
+            assert_eq!(parsed.key, dec.key);
+            assert_eq!(parsed.te_us, dec.te_us);
         }
-        assert!(!parsed_nec.is_raw);
-        assert_eq!(parsed_nec.address, 0x1234);
-        assert_eq!(parsed_nec.command, 0xAB);
+    }
+
+    #[test]
+    fn flipper_ir_parsed_and_raw_roundtrip() {
+        for proto in [
+            IrProtocol::Nec,
+            IrProtocol::NecExt,
+            IrProtocol::Samsung32,
+            IrProtocol::Sirc12,
+            IrProtocol::Rc5,
+            IrProtocol::Rc6,
+        ] {
+            let frame = IrFrame {
+                protocol: proto,
+                address: 0x1234,
+                command: 0xAB,
+                repeat: false,
+            };
+            let mut txt: String<192> = String::new();
+            format_ir_parsed("TestBtn", &frame, &mut txt);
+            let mut parsed = IrSignalFile {
+                is_raw: true,
+                protocol: IrProtocol::Nec,
+                frequency_hz: 0,
+                address: 0,
+                command: 0,
+                raw_data: Vec::new(),
+            };
+            for l in txt.lines() {
+                parse_ir_line(l.trim(), &mut parsed);
+            }
+            assert!(!parsed.is_raw);
+            assert_eq!(parsed.protocol, proto);
+            assert_eq!(parsed.address, 0x1234);
+            assert_eq!(parsed.command, 0xAB);
+        }
 
         let mut raw_txt: String<160> = String::new();
         format_ir_raw_header("Mute", 38_000, &mut raw_txt);
         let _ = write!(raw_txt, " 9000 4500 562 562\n");
         let mut parsed_raw = IrSignalFile {
             is_raw: false,
+            protocol: IrProtocol::Nec,
             frequency_hz: 0,
             address: 0,
             command: 0,
@@ -410,5 +704,27 @@ mod tests {
         assert!(parsed_raw.is_raw);
         assert_eq!(parsed_raw.frequency_hz, 38_000);
         assert_eq!(parsed_raw.raw_data.as_slice(), &[9000, -4500, 562, -562]);
+    }
+
+    #[test]
+    fn flipper_nfc_dump_roundtrip() {
+        let mut uid = Vec::new();
+        let _ = uid.extend_from_slice(&[0x04, 0xA1, 0xB2, 0xC3]);
+        let mut dump = NfcDump::new(NfcDeviceType::MifareClassic1K, uid, [0x00, 0x04], 0x08);
+        let _ = dump.blocks.push([0xAA; 16]);
+        let _ = dump.pages.push([0x11, 0x22, 0x33, 0x44]);
+
+        let mut hdr: String<192> = String::new();
+        let mut blk: String<96> = String::new();
+        let mut pg: String<64> = String::new();
+        format_nfc_header(&dump, &mut hdr);
+        format_nfc_block(0, &dump.blocks[0], &mut blk);
+        format_nfc_page(0, &dump.pages[0], &mut pg);
+
+        let mut parsed = NfcDump::new(NfcDeviceType::Iso14443a, Vec::new(), [0, 0], 0);
+        for l in hdr.lines().chain(blk.lines()).chain(pg.lines()) {
+            parse_nfc_line(l.trim(), &mut parsed);
+        }
+        assert_eq!(parsed, dump);
     }
 }

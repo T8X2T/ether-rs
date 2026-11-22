@@ -7,7 +7,7 @@ use esp_hal::{
     dma_buffers,
     gpio::{DriveMode, Flex, Input, InputConfig, Level, Output, OutputConfig, Pull},
     i2c::master::{Config as I2cConfig, I2c},
-    peripherals::{GPIO0, GPIO1, GPIO2, GPIO3, GPIO4, GPIO5, GPIO6, GPIO8, GPIO9, GPIO10, GPIO11, GPIO12, GPIO13, GPIO14, GPIO15, GPIO16, GPIO17, GPIO18, GPIO21, GPIO38, GPIO40, GPIO41, GPIO45, GPIO47, GPIO48, I2C0, LEDC, RMT, SPI2, DMA_CH0},
+    peripherals::{GPIO0, GPIO1, GPIO2, GPIO3, GPIO4, GPIO5, GPIO6, GPIO8, GPIO9, GPIO10, GPIO11, GPIO12, GPIO13, GPIO14, GPIO15, GPIO16, GPIO17, GPIO18, GPIO21, GPIO38, GPIO41, GPIO45, GPIO47, GPIO48, I2C0, RMT, SPI2, DMA_CH0},
     rmt::{ChannelCreator, Rmt},
     spi::{
         Mode as SpiMode,
@@ -43,9 +43,7 @@ pub enum RfBand {
 pub struct DisplayDevice {
     pub spi: SharedSpiDevice,
     pub dc: Output<'static>,
-    pub rst: Output<'static>,
-    pub bl: GPIO21<'static>,
-    pub ledc: LEDC<'static>,
+    pub bl: Output<'static>,
 }
 
 pub struct Cc1101Device {
@@ -81,12 +79,10 @@ pub struct EncoderInputs {
 pub struct RmtChannels {
     pub ir_tx: ChannelCreator<Async, 0>,
     pub cc1101_tx: ChannelCreator<Async, 1>,
-    pub rgb_led_tx: ChannelCreator<Async, 2>,
     pub ir_rx: ChannelCreator<Async, 4>,
     pub cc1101_rx: ChannelCreator<Async, 6>,
     pub ir_tx_pin: GPIO2<'static>,
     pub ir_rx_pin: GPIO1<'static>,
-    pub rgb_led_pin: GPIO14<'static>,
 }
 
 pub struct PowerHold {
@@ -96,6 +92,10 @@ pub struct PowerHold {
 impl PowerHold {
     pub fn latch_on(&mut self) {
         self.power_on.set_high();
+    }
+
+    pub fn power_off(&mut self) {
+        self.power_on.set_low();
     }
 }
 
@@ -108,6 +108,7 @@ pub struct BoardPeripherals {
     pub power_gauge: PowerGaugeDevices,
     pub encoder: EncoderInputs,
     pub rmt: RmtChannels,
+    pub rgb_led: Output<'static>,
 }
 
 pub struct BoardResources {
@@ -118,9 +119,7 @@ pub struct BoardResources {
     pub mosi: GPIO9<'static>,
     pub tft_cs: GPIO41<'static>,
     pub tft_dc: GPIO16<'static>,
-    pub tft_rst: GPIO40<'static>,
     pub tft_bl: GPIO21<'static>,
-    pub ledc: LEDC<'static>,
     pub cc_cs: GPIO12<'static>,
     pub cc_gdo0: GPIO3<'static>,
     pub cc_gdo2: GPIO38<'static>,
@@ -178,6 +177,7 @@ pub async fn recover_i2c_bus(sda_pin: &mut GPIO8<'static>, scl_pin: &mut GPIO18<
 
 pub async fn init_board(mut res: BoardResources) -> BoardPeripherals {
     let power_on = Output::new(res.power_on, Level::High, OutputConfig::default());
+    let tft_bl = Output::new(res.tft_bl, Level::Low, OutputConfig::default());
 
     let tft_cs = Output::new(res.tft_cs, Level::High, OutputConfig::default());
     let cc_cs = Output::new(res.cc_cs, Level::High, OutputConfig::default());
@@ -191,7 +191,7 @@ pub async fn init_board(mut res: BoardResources) -> BoardPeripherals {
     let spi_bus = Spi::new(
         res.spi2,
         SpiConfig::default()
-            .with_frequency(Rate::from_mhz(80))
+            .with_frequency(Rate::from_mhz(40))
             .with_mode(SpiMode::_0),
     )
     .expect("SPI2 init")
@@ -226,9 +226,7 @@ pub async fn init_board(mut res: BoardResources) -> BoardPeripherals {
         display: DisplayDevice {
             spi: SpiDevice::new(spi_mutex, tft_cs),
             dc: Output::new(res.tft_dc, Level::Low, OutputConfig::default()),
-            rst: Output::new(res.tft_rst, Level::High, OutputConfig::default()),
-            bl: res.tft_bl,
-            ledc: res.ledc,
+            bl: tft_bl,
         },
         cc1101: Cc1101Device {
             spi: SpiDevice::new(spi_mutex, cc_cs),
@@ -258,12 +256,11 @@ pub async fn init_board(mut res: BoardResources) -> BoardPeripherals {
         rmt: RmtChannels {
             ir_tx: rmt.channel0,
             cc1101_tx: rmt.channel1,
-            rgb_led_tx: rmt.channel2,
             ir_rx: rmt.channel4,
             cc1101_rx: rmt.channel6,
             ir_tx_pin: res.ir_tx,
             ir_rx_pin: res.ir_rx,
-            rgb_led_pin: res.rgb_led,
         },
+        rgb_led: Output::new(res.rgb_led, Level::Low, OutputConfig::default()),
     }
 }

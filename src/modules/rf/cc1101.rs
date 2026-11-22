@@ -1,5 +1,5 @@
 #[cfg(target_arch = "xtensa")]
-use crate::board::{Cc1101Device, RfBand, SharedSpiDevice};
+use crate::hal::board::{Cc1101Device, RfBand, SharedSpiDevice};
 #[cfg(not(target_arch = "xtensa"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RfBand {
@@ -16,6 +16,9 @@ use embedded_hal_async::spi::{Operation, SpiDevice};
 use esp_hal::gpio::{Input, Output};
 
 const XOSC_MHZ: f64 = 26.0;
+
+pub const ISM_SCAN_FREQS_MHZ: [f64; 7] = [300.00, 303.875, 315.00, 390.00, 433.92, 868.35, 915.00];
+pub const PEAK_RSSI_THRESHOLD_DBM: i16 = -75;
 
 pub fn band_for_freq(freq_mhz: f64) -> Option<RfBand> {
     if (300.0..=348.0).contains(&freq_mhz) {
@@ -88,6 +91,7 @@ pub mod strobe {
     pub const SRX: u8 = 0x34;
     pub const STX: u8 = 0x35;
     pub const SIDLE: u8 = 0x36;
+    pub const SPWD: u8 = 0x39;
     pub const SFRX: u8 = 0x3A;
     pub const SFTX: u8 = 0x3B;
 }
@@ -283,6 +287,12 @@ impl Cc1101 {
         self.strobe(strobe::SCAL).await?;
         self.wait_idle().await?;
         self.strobe(strobe::STX).await?;
+        Ok(())
+    }
+
+    pub async fn sleep(&mut self) -> Result<(), Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>> {
+        self.set_idle().await?;
+        self.strobe(strobe::SPWD).await?;
         Ok(())
     }
 }

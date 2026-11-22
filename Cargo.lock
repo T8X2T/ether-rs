@@ -848,6 +848,7 @@ dependencies = [
 name = "ether-rs"
 version = "0.1.0"
 dependencies = [
+ "critical-section",
  "embassy-embedded-hal 0.3.2",
  "embassy-executor",
  "embassy-futures",
@@ -866,6 +867,7 @@ dependencies = [
  "esp-println",
  "heapless 0.8.0",
  "static_cell",
+ "xtensa-lx",
 ]
 
 [[package]]
