@@ -21,8 +21,8 @@ use embedded_hal::spi::{ErrorType, Operation, SpiDevice as BlockingSpiDevice};
 use embedded_hal_async::spi::SpiDevice as AsyncSpiDevice;
 #[cfg(target_arch = "xtensa")]
 use embedded_sdmmc::{
-    BlockDevice, Error as SdmmcError, Mode, SdCard, SdCardError, TimeSource, Timestamp, VolumeIdx,
-    VolumeManager,
+    Block, BlockDevice, BlockIdx, Error as SdmmcError, Mode, SdCard, SdCardError, TimeSource,
+    Timestamp, VolumeIdx, VolumeManager,
 };
 use heapless::{String, Vec};
 
@@ -498,11 +498,50 @@ impl StorageManager {
     }
 
     pub fn query_capacity_bytes(&mut self) -> Result<u64, StorageError> {
-        let blocks = self
+        let cap = self
             .vol_mgr
-            .device(|d| d.num_blocks())
+            .device(|d| -> Result<u64, SdCardError> {
+                // Ensure ACMD41 + initial block read complete before querying CMD9 CSD, keeping MBR as fallback.
+                let mut mbr = Block::new();
+                let _ = d.read(core::slice::from_mut(&mut mbr), BlockIdx(0));
+                if let Ok(bytes) = d.num_bytes()
+                    && bytes > 0
+                {
+                    return Ok(bytes);
+                }
+                if let Ok(blocks) = d.num_blocks()
+                    && blocks.0 > 0
+                {
+                    return Ok((blocks.0 as u64) * 512);
+                }
+                if mbr.contents[510] == 0x55 && mbr.contents[511] == 0xAA {
+                    let mut max_end_lba: u64 = 0;
+                    for p in 0..4 {
+                        let off = 446 + p * 16;
+                        if mbr.contents[off + 4] != 0 {
+                            let lba_start = u32::from_le_bytes([
+                                mbr.contents[off + 8],
+                                mbr.contents[off + 9],
+                                mbr.contents[off + 10],
+                                mbr.contents[off + 11],
+                            ]) as u64;
+                            let sectors = u32::from_le_bytes([
+                                mbr.contents[off + 12],
+                                mbr.contents[off + 13],
+                                mbr.contents[off + 14],
+                                mbr.contents[off + 15],
+                            ]) as u64;
+                            max_end_lba = max_end_lba.max(lba_start + sectors);
+                        }
+                    }
+                    if max_end_lba > 0 {
+                        return Ok(max_end_lba * 512);
+                    }
+                }
+                Ok(0)
+            })
             .map_err(SdmmcError::DeviceError)?;
-        Ok((blocks.0 as u64) * 512)
+        Ok(cap)
     }
 
     pub fn init_dirs(&mut self) -> Result<(), StorageError> {
@@ -996,16 +1035,19 @@ impl StorageManager {
         Ok(out)
     }
 
-    pub fn stream_ducky_script<F: FnMut(DuckyEvent)>(
+    pub fn stream_ducky_at_path<F: FnMut(DuckyEvent)>(
         &mut self,
+        path: &str,
         filename: &str,
         mut on_event: F,
     ) -> Result<u16, StorageError> {
         let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
-        let root = volume.open_root_dir()?;
-        let ether = root.open_dir("ether")?;
-        let scripts = ether.open_dir("scripts")?;
-        let file = scripts.open_file_in_dir(filename, Mode::ReadOnly)?;
+        let mut dir = volume.open_root_dir()?;
+        for seg in path.split('/').filter(|s| !s.is_empty()) {
+            let next = dir.open_dir(seg)?;
+            dir = next;
+        }
+        let file = dir.open_file_in_dir(filename, Mode::ReadOnly)?;
 
         let mut parser = DuckyParser::new();
         let mut buf = [0u8; 128];

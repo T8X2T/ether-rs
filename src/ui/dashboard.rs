@@ -81,6 +81,7 @@ pub struct DashboardState {
     pub nfc_irq_low: bool,
     pub wifi_aps: WifiApTable<16>,
     pub wifi_selected: usize,
+    pub wifi_hop_all: bool,
     pub ble_devices: BleScanTable<16>,
     pub ble_selected: usize,
     pub ble_advert_count: u32,
@@ -142,6 +143,7 @@ impl DashboardState {
             nfc_irq_low: false,
             wifi_aps: WifiApTable::new(),
             wifi_selected: 0,
+            wifi_hop_all: false,
             ble_devices: BleScanTable::new(),
             ble_selected: 0,
             ble_advert_count: 0,
@@ -388,6 +390,11 @@ impl DashboardState {
                 self.dirty_body = true;
                 Some(entry.action)
             }
+            MenuAction::WifiToggleHopMode => {
+                self.wifi_hop_all = !self.wifi_hop_all;
+                self.dirty_body = true;
+                Some(entry.action)
+            }
             MenuAction::BleScan => {
                 self.active_view = ActiveView::BleLive { advert_mode: false };
                 self.active_title = "BLE Scan";
@@ -397,25 +404,34 @@ impl DashboardState {
                 self.dirty_body = true;
                 Some(entry.action)
             }
-            MenuAction::BleAdvert => {
+            MenuAction::BleAdvertIBeacon => {
                 self.active_view = ActiveView::BleLive { advert_mode: true };
                 self.active_title = "BLE Advert";
                 self.ble_advert_count = 0;
-                self.ble_advert_label = "iBeacon / SwiftPair";
+                self.ble_advert_label = "iBeacon (Apple)";
+                self.dirty_status = true;
+                self.dirty_body = true;
+                Some(entry.action)
+            }
+            MenuAction::BleAdvertSwiftPair => {
+                self.active_view = ActiveView::BleLive { advert_mode: true };
+                self.active_title = "BLE Advert";
+                self.ble_advert_count = 0;
+                self.ble_advert_label = "SwiftPair (Win11)";
                 self.dirty_status = true;
                 self.dirty_body = true;
                 Some(entry.action)
             }
             MenuAction::UsbRunScript => {
-                self.active_view = ActiveView::UsbDucky;
-                self.active_title = "USB Ducky";
-                self.ducky_script_name.clear();
-                let _ = self.ducky_script_name.push_str("PAYLOAD.TXT");
-                self.ducky_reports_sent = 0;
-                self.ducky_lines = 0;
-                self.ducky_running = true;
-                self.dirty_status = true;
-                self.dirty_body = true;
+                self.enter_file_browser(
+                    EtherFolder::Scripts,
+                    EtherFolder::Scripts.full_path(),
+                    "USB /scripts",
+                );
+                Some(entry.action)
+            }
+            MenuAction::UsbQuickTest => {
+                self.enter_ducky_view("QUICK_TEST.TXT");
                 Some(entry.action)
             }
             MenuAction::FilesRoot => {
@@ -510,7 +526,6 @@ impl DashboardState {
         self.dirty_body = true;
     }
 
-    #[allow(dead_code)]
     pub fn enter_ducky_view(&mut self, script_name: &str) {
         self.active_view = ActiveView::UsbDucky;
         self.active_title = "USB Ducky";
@@ -666,6 +681,7 @@ impl DashboardState {
                         MenuAction::ConfigLedColor
                             | MenuAction::ConfigLedBrightness
                             | MenuAction::SubGhzCycleFreq
+                            | MenuAction::WifiToggleHopMode
                     ) {
                         let st = if row == self.nav.selected {
                             text_sel
@@ -684,6 +700,13 @@ impl DashboardState {
                                 let mhz_int = self.freq_mhz as u32;
                                 let mhz_frac = ((self.freq_mhz - mhz_int as f64) * 100.0 + 0.5) as u32;
                                 let _ = write!(badge, "{}.{:02}M", mhz_int, mhz_frac);
+                            }
+                            MenuAction::WifiToggleHopMode => {
+                                let _ = badge.push_str(if self.wifi_hop_all {
+                                    "ALL"
+                                } else {
+                                    "1/6/11"
+                                });
                             }
                             _ => {}
                         }
@@ -899,14 +922,19 @@ impl DashboardState {
             }
             ActiveView::WifiScan => {
                 let aps = self.wifi_aps.as_slice();
-                let mut hdr: String<36> = String::new();
-                let _ = write!(hdr, "Wi-Fi APs: {} (ch 1/6/11)", aps.len());
+                let mut hdr: String<40> = String::new();
+                let hop_label = if self.wifi_hop_all {
+                    "ALL 1-13"
+                } else {
+                    "ch 1/6/11"
+                };
+                let _ = write!(hdr, "Wi-Fi APs: {} ({})", aps.len(), hop_label);
                 let _ = Text::new(&hdr, Point::new(10, 36), text_pri).draw(display);
                 if aps.is_empty() {
                     let _ = Text::new("Passive scan waiting...", Point::new(10, 66), text_sec)
                         .draw(display);
                 } else {
-                    const ROWS: usize = 5;
+                    const ROWS: usize = 4;
                     let start = if self.wifi_selected >= ROWS {
                         self.wifi_selected + 1 - ROWS
                     } else {
@@ -940,6 +968,8 @@ impl DashboardState {
                         let _ = Text::new(&line, Point::new(12, y), st).draw(display);
                     }
                 }
+                let _ = Text::new("[ENC: Scroll  BACK: Stop Scan]", Point::new(10, 152), text_sec)
+                    .draw(display);
             }
             ActiveView::BleLive { advert_mode } => {
                 if advert_mode {
@@ -948,7 +978,7 @@ impl DashboardState {
                     let _ = Text::new(self.ble_advert_label, Point::new(14, 72), text_sec)
                         .draw(display);
                     let mut cnt: String<32> = String::new();
-                    let _ = write!(cnt, "PDUs Built: {}", self.ble_advert_count);
+                    let _ = write!(cnt, "Adv PDUs: {}", self.ble_advert_count);
                     let _ = Text::new(&cnt, Point::new(14, 96), text_sec).draw(display);
                     let _ = Text::new("[BACK: Stop Advert]", Point::new(14, 134), text_sec)
                         .draw(display);
@@ -961,7 +991,7 @@ impl DashboardState {
                         let _ = Text::new("Listening ADV_IND...", Point::new(10, 66), text_sec)
                             .draw(display);
                     } else {
-                        const ROWS: usize = 5;
+                        const ROWS: usize = 4;
                         let start = if self.ble_selected >= ROWS {
                             self.ble_selected + 1 - ROWS
                         } else {
@@ -978,23 +1008,30 @@ impl DashboardState {
                             } else {
                                 text_sec
                             };
+                            let dev_name = if dev.name.is_empty() {
+                                "<unnamed>"
+                            } else {
+                                dev.name.as_str()
+                            };
+                            let trunc = &dev_name[..dev_name.len().min(16)];
                             let mut line: String<52> = String::new();
                             let _ = write!(
                                 line,
-                                "{:02X}:{:02X}:{:02X} {:>3} {}",
+                                "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X} {:>3} {}",
+                                dev.mac[0],
+                                dev.mac[1],
+                                dev.mac[2],
                                 dev.mac[3],
                                 dev.mac[4],
                                 dev.mac[5],
                                 dev.rssi,
-                                if dev.name.is_empty() {
-                                    "<unnamed>"
-                                } else {
-                                    dev.name.as_str()
-                                }
+                                trunc
                             );
                             let _ = Text::new(&line, Point::new(12, y), st).draw(display);
                         }
                     }
+                    let _ = Text::new("[ENC: Scroll  BACK: Stop Scan]", Point::new(10, 152), text_sec)
+                        .draw(display);
                 }
             }
             ActiveView::UsbDucky => {
@@ -1005,7 +1042,7 @@ impl DashboardState {
                 let _ = write!(
                     l2,
                     "State : {}",
-                    if self.ducky_running { "RUNNING" } else { "IDLE" }
+                    if self.ducky_running { "RUNNING" } else { "DONE / IDLE" }
                 );
                 let _ = write!(
                     l3,
@@ -1015,7 +1052,7 @@ impl DashboardState {
                 let _ = Text::new(&l1, Point::new(14, 48), text_pri).draw(display);
                 let _ = Text::new(&l2, Point::new(14, 72), text_chg).draw(display);
                 let _ = Text::new(&l3, Point::new(14, 96), text_sec).draw(display);
-                let _ = Text::new("[SEL: Run  BACK: Menu]", Point::new(14, 134), text_sec)
+                let _ = Text::new("[SEL: Re-Run  BACK: Menu]", Point::new(14, 134), text_sec)
                     .draw(display);
             }
             ActiveView::FileBrowser(_) => {
@@ -1105,6 +1142,8 @@ impl DashboardState {
                     "[SEL: TX RF  BACK: Dir]"
                 } else if matches_ext(self.file_preview.name.as_str(), "IR") {
                     "[SEL: TX IR  BACK: Dir]"
+                } else if matches_ext(self.file_preview.name.as_str(), "TXT") {
+                    "[SEL: Run HID  BACK: Dir]"
                 } else {
                     "[BACK: Dir]"
                 };
@@ -1184,7 +1223,7 @@ mod tests {
         assert_eq!(dash.nav.selected, 0);
 
         dash.move_selection(-1);
-        assert_eq!(dash.nav.selected, 6);
+        assert_eq!(dash.nav.selected, 9);
         assert_eq!(dash.nav.selected_item().label, "Config / Info");
 
         assert_eq!(dash.select(), None);
@@ -1200,7 +1239,7 @@ mod tests {
 
         assert!(dash.back());
         assert_eq!(dash.nav.current, MenuId::Root);
-        assert_eq!(dash.nav.selected, 6);
+        assert_eq!(dash.nav.selected, 9);
         assert!(!dash.back());
     }
 
@@ -1210,7 +1249,7 @@ mod tests {
         assert_eq!(dash.led_color, LedColor::Teal);
         assert_eq!(dash.led_brightness, LedBrightness::Pct25);
 
-        dash.move_selection(4);
+        dash.move_selection(7);
         assert_eq!(dash.select(), Some(MenuAction::ConfigLedColor));
         assert_eq!(dash.led_color, LedColor::Purple);
         assert_eq!(dash.select(), Some(MenuAction::ConfigLedColor));
@@ -1233,7 +1272,7 @@ mod tests {
         dash.set_sd_capacity(32 * 1_073_741_824);
         assert_eq!(dash.sd_cap_label.as_str(), "32.0 GB");
 
-        dash.move_selection(3);
+        dash.move_selection(6);
         assert_eq!(dash.select(), None);
         assert_eq!(dash.nav.current, MenuId::Files);
 
@@ -1333,6 +1372,10 @@ mod tests {
         assert_eq!(dash.active_view, ActiveView::WifiScan);
         assert!(dash.back());
         assert_eq!(dash.active_view, ActiveView::Menu);
+        dash.move_selection(1);
+        assert!(!dash.wifi_hop_all);
+        assert_eq!(dash.select(), Some(MenuAction::WifiToggleHopMode));
+        assert!(dash.wifi_hop_all);
         assert!(dash.back());
 
         dash.nav.enter_submenu(MenuId::Ble);
@@ -1340,14 +1383,35 @@ mod tests {
         assert_eq!(dash.active_view, ActiveView::BleLive { advert_mode: false });
         assert!(dash.back());
         dash.move_selection(1);
-        assert_eq!(dash.select(), Some(MenuAction::BleAdvert));
+        assert_eq!(dash.select(), Some(MenuAction::BleAdvertIBeacon));
         assert_eq!(dash.active_view, ActiveView::BleLive { advert_mode: true });
+        assert_eq!(dash.ble_advert_label, "iBeacon (Apple)");
+        assert!(dash.back());
+        dash.move_selection(1);
+        assert_eq!(dash.select(), Some(MenuAction::BleAdvertSwiftPair));
+        assert_eq!(dash.active_view, ActiveView::BleLive { advert_mode: true });
+        assert_eq!(dash.ble_advert_label, "SwiftPair (Win11)");
         assert!(dash.back());
         assert!(dash.back());
 
         dash.nav.enter_submenu(MenuId::UsbHid);
         assert_eq!(dash.select(), Some(MenuAction::UsbRunScript));
+        assert_eq!(
+            dash.active_view,
+            ActiveView::FileBrowser(EtherFolder::Scripts)
+        );
+        assert_eq!(dash.dir_path.as_str(), "/ether/scripts");
+        assert!(dash.back());
+        assert_eq!(dash.dir_path.as_str(), "/ether");
+        assert!(dash.back());
+        assert_eq!(dash.dir_path.as_str(), "/");
+        assert!(dash.back());
+        assert_eq!(dash.active_view, ActiveView::Menu);
+        dash.move_selection(1);
+        assert_eq!(dash.select(), Some(MenuAction::UsbQuickTest));
         assert_eq!(dash.active_view, ActiveView::UsbDucky);
+        assert_eq!(dash.ducky_script_name.as_str(), "QUICK_TEST.TXT");
+        assert!(dash.ducky_running);
         assert!(dash.back());
         assert!(dash.back());
 

@@ -7,7 +7,7 @@ use esp_hal::{
     dma_buffers,
     gpio::{DriveMode, Flex, Input, InputConfig, Level, Output, OutputConfig, Pull},
     i2c::master::{BusTimeout, Config as I2cConfig, FsmTimeout, I2c, SoftwareTimeout},
-    peripherals::{GPIO0, GPIO1, GPIO2, GPIO3, GPIO4, GPIO5, GPIO6, GPIO8, GPIO9, GPIO10, GPIO11, GPIO12, GPIO13, GPIO14, GPIO15, GPIO16, GPIO17, GPIO18, GPIO21, GPIO38, GPIO41, GPIO45, GPIO47, GPIO48, I2C0, RMT, SPI2, DMA_CH0},
+    peripherals::{GPIO0, GPIO1, GPIO2, GPIO3, GPIO4, GPIO5, GPIO6, GPIO8, GPIO9, GPIO10, GPIO11, GPIO12, GPIO13, GPIO14, GPIO15, GPIO16, GPIO17, GPIO18, GPIO19, GPIO20, GPIO21, GPIO38, GPIO41, GPIO45, GPIO47, GPIO48, I2C0, RMT, SPI2, DMA_CH0, USB0},
     rmt::{ChannelCreator, Rmt},
     spi::{
         Mode as SpiMode,
@@ -100,6 +100,12 @@ impl PowerHold {
     }
 }
 
+pub struct UsbOtgResources {
+    pub usb0: USB0<'static>,
+    pub dp: GPIO20<'static>,
+    pub dm: GPIO19<'static>,
+}
+
 pub struct BoardPeripherals {
     pub power: PowerHold,
     pub display: DisplayDevice,
@@ -109,6 +115,7 @@ pub struct BoardPeripherals {
     pub power_gauge: PowerGaugeDevices,
     pub encoder: EncoderInputs,
     pub rmt: RmtChannels,
+    pub usb: UsbOtgResources,
 }
 
 pub struct BoardResources {
@@ -140,6 +147,9 @@ pub struct BoardResources {
     pub ir_tx: GPIO2<'static>,
     pub ir_rx: GPIO1<'static>,
     pub rgb_led: GPIO14<'static>,
+    pub usb0: USB0<'static>,
+    pub usb_dp: GPIO20<'static>,
+    pub usb_dm: GPIO19<'static>,
 }
 
 pub async fn recover_i2c_bus(sda_pin: &mut GPIO8<'static>, scl_pin: &mut GPIO18<'static>) {
@@ -267,6 +277,11 @@ pub async fn init_board(mut res: BoardResources) -> BoardPeripherals {
             ir_tx_pin: res.ir_tx,
             ir_rx_pin: res.ir_rx,
             rgb_led_pin: res.rgb_led,
+        },
+        usb: UsbOtgResources {
+            usb0: res.usb0,
+            dp: res.usb_dp,
+            dm: res.usb_dm,
         },
     }
 }

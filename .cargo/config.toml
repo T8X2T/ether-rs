@@ -10,4 +10,4 @@ ESP_HAL_CONFIG_PLACE_RMT_DRIVER_IN_RAM = "true"
 target = "xtensa-esp32s3-none-elf"
 
 [unstable]
-build-std = ["core"]
+build-std = ["alloc", "core"]

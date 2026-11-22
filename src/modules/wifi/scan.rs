@@ -1,6 +1,8 @@
 use heapless::{String, Vec};
 
+#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
 pub const WIFI_PRIORITY_CHANNELS: [u8; 3] = [1, 6, 11];
+#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
 pub const WIFI_ALL_CHANNELS: [u8; 13] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
 
 const MGMT_FRAME_HEADER_LEN: usize = 24;
@@ -274,10 +276,12 @@ mod tests {
         assert_eq!(ap1.ssid.as_str(), "LabNet_24G");
         assert_eq!(ap1.channel, 6);
         assert_eq!(ap1.auth, WifiAuthMode::Wpa2);
+        assert_eq!(ap1.auth.as_str(), "WPA2");
         assert!(!ap1.hidden_ssid);
 
         let ap2 = parse_mgmt_frame(&f2, -45, 1).unwrap();
         assert_eq!(ap2.auth, WifiAuthMode::Open);
+        assert_eq!(ap2.auth.as_str(), "OPEN");
         assert_eq!(ap2.channel, 11);
 
         let ap3 = parse_mgmt_frame(&f3, -82, 1).unwrap();

@@ -46,9 +46,12 @@ pub enum MenuAction {
     NfcMifareDump,
     NfcSaved,
     WifiScanAps,
+    WifiToggleHopMode,
     BleScan,
-    BleAdvert,
+    BleAdvertIBeacon,
+    BleAdvertSwiftPair,
     UsbRunScript,
+    UsbQuickTest,
     FilesRoot,
     FilesSubghz,
     FilesInfrared,
@@ -97,13 +100,16 @@ impl<const N: usize> OptionList<N> {
     }
 }
 
-pub fn build_menu(id: MenuId) -> OptionList<8> {
+pub fn build_menu(id: MenuId) -> OptionList<12> {
     let mut list = OptionList::new(id.title());
     match id {
         MenuId::Root => {
             list.push("Sub-GHz", MenuAction::OpenSubmenu(MenuId::SubGhz))
                 .push("Infrared", MenuAction::OpenSubmenu(MenuId::Infrared))
                 .push("RFID / NFC", MenuAction::OpenSubmenu(MenuId::Nfc))
+                .push("Wi-Fi", MenuAction::OpenSubmenu(MenuId::Wifi))
+                .push("BLE", MenuAction::OpenSubmenu(MenuId::Ble))
+                .push("USB HID", MenuAction::OpenSubmenu(MenuId::UsbHid))
                 .push("Files (SD)", MenuAction::OpenSubmenu(MenuId::Files))
                 .push("LED Color", MenuAction::ConfigLedColor)
                 .push("LED Brightness", MenuAction::ConfigLedBrightness)
@@ -125,14 +131,17 @@ pub fn build_menu(id: MenuId) -> OptionList<8> {
                 .push("Saved .nfc Files", MenuAction::NfcSaved);
         }
         MenuId::Wifi => {
-            list.push("Scan APs", MenuAction::WifiScanAps);
+            list.push("Scan APs", MenuAction::WifiScanAps)
+                .push("Hop Mode: All / 1-6-11", MenuAction::WifiToggleHopMode);
         }
         MenuId::Ble => {
             list.push("BLE Scan", MenuAction::BleScan)
-                .push("BLE Advert", MenuAction::BleAdvert);
+                .push("Advert: iBeacon", MenuAction::BleAdvertIBeacon)
+                .push("Advert: SwiftPair", MenuAction::BleAdvertSwiftPair);
         }
         MenuId::UsbHid => {
-            list.push("Run /scripts/*.txt", MenuAction::UsbRunScript);
+            list.push("Run /scripts/*.txt", MenuAction::UsbRunScript)
+                .push("Quick Test Payload", MenuAction::UsbQuickTest);
         }
         MenuId::Files => {
             list.push("Browse Root /", MenuAction::FilesRoot)
@@ -155,7 +164,7 @@ pub fn build_menu(id: MenuId) -> OptionList<8> {
 
 pub struct MenuNavigator {
     pub current: MenuId,
-    pub list: OptionList<8>,
+    pub list: OptionList<12>,
     pub selected: usize,
     pub stack: Vec<(MenuId, usize), 4>,
 }
@@ -209,7 +218,7 @@ mod tests {
     fn option_list_builder_and_navigator() {
         let mut nav = MenuNavigator::new();
         assert_eq!(nav.current, MenuId::Root);
-        assert_eq!(nav.list.as_slice().len(), 7);
+        assert_eq!(nav.list.as_slice().len(), 10);
 
         nav.move_by(-1);
         assert_eq!(nav.selected_item().label, "Config / Info");
@@ -226,7 +235,7 @@ mod tests {
 
         assert!(nav.pop());
         assert_eq!(nav.current, MenuId::Root);
-        assert_eq!(nav.selected, 6);
+        assert_eq!(nav.selected, 9);
 
         let files = build_menu(MenuId::Files);
         assert_eq!(files.as_slice().len(), 6);
@@ -250,6 +259,22 @@ mod tests {
         assert_eq!(nfc.as_slice()[0].action, MenuAction::NfcReadTag);
         assert_eq!(nfc.as_slice()[1].action, MenuAction::NfcMifareDump);
         assert_eq!(nfc.as_slice()[2].action, MenuAction::NfcSaved);
+
+        let wifi = build_menu(MenuId::Wifi);
+        assert_eq!(wifi.as_slice().len(), 2);
+        assert_eq!(wifi.as_slice()[0].action, MenuAction::WifiScanAps);
+        assert_eq!(wifi.as_slice()[1].action, MenuAction::WifiToggleHopMode);
+
+        let ble = build_menu(MenuId::Ble);
+        assert_eq!(ble.as_slice().len(), 3);
+        assert_eq!(ble.as_slice()[0].action, MenuAction::BleScan);
+        assert_eq!(ble.as_slice()[1].action, MenuAction::BleAdvertIBeacon);
+        assert_eq!(ble.as_slice()[2].action, MenuAction::BleAdvertSwiftPair);
+
+        let usb = build_menu(MenuId::UsbHid);
+        assert_eq!(usb.as_slice().len(), 2);
+        assert_eq!(usb.as_slice()[0].action, MenuAction::UsbRunScript);
+        assert_eq!(usb.as_slice()[1].action, MenuAction::UsbQuickTest);
 
         assert!(!nav.pop());
     }

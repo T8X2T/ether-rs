@@ -1,0 +1,62 @@
+use super::scan::{WifiApRecord, parse_mgmt_frame};
+use core::sync::atomic::{AtomicU8, Ordering};
+use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel};
+use esp_hal::peripherals::WIFI;
+use esp_wifi::{
+    EspWifiController,
+    wifi::{
+        ClientConfiguration, Configuration, PromiscuousPkt, ScanConfig, ScanTypeConfig, Sniffer,
+        WifiController, WifiError,
+    },
+};
+
+static ACTIVE_WIFI_CH: AtomicU8 = AtomicU8::new(1);
+pub static WIFI_SNIFFER_QUEUE: Channel<CriticalSectionRawMutex, WifiApRecord, 16> = Channel::new();
+
+fn wifi_sniffer_cb(pkt: PromiscuousPkt<'_>) {
+    let ch = ACTIVE_WIFI_CH.load(Ordering::Relaxed);
+    if let Some(ap) = parse_mgmt_frame(pkt.data, pkt.rx_cntl.rssi as i8, ch) {
+        let _ = WIFI_SNIFFER_QUEUE.try_send(ap);
+    }
+}
+
+pub struct WifiScanner<'d> {
+    controller: WifiController<'d>,
+    sniffer: Sniffer,
+}
+
+impl<'d> WifiScanner<'d> {
+    pub async fn start(
+        init: &'d EspWifiController<'d>,
+        wifi: WIFI<'d>,
+    ) -> Result<Self, WifiError> {
+        let (mut controller, interfaces) = esp_wifi::wifi::new(init, wifi)?;
+        controller.set_configuration(&Configuration::Client(ClientConfiguration::default()))?;
+        controller.start_async().await?;
+
+        let mut sniffer = interfaces.sniffer;
+        sniffer.set_receive_cb(wifi_sniffer_cb);
+        sniffer.set_promiscuous_mode(true)?;
+
+        Ok(Self {
+            controller,
+            sniffer,
+        })
+    }
+
+    pub async fn dwell_channel(&mut self, channel: u8) {
+        ACTIVE_WIFI_CH.store(channel, Ordering::Relaxed);
+        let cfg = ScanConfig {
+            channel: Some(channel),
+            show_hidden: true,
+            scan_type: ScanTypeConfig::Passive(core::time::Duration::from_millis(120)),
+            ..Default::default()
+        };
+        let _ = self.controller.scan_with_config_async(cfg).await;
+    }
+
+    pub async fn stop(mut self) {
+        let _ = self.sniffer.set_promiscuous_mode(false);
+        let _ = self.controller.stop_async().await;
+    }
+}

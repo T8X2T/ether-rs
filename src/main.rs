@@ -11,7 +11,10 @@ use core::fmt::Write as _;
 #[cfg(target_arch = "xtensa")]
 use embassy_executor::Spawner;
 #[cfg(target_arch = "xtensa")]
-use embassy_futures::select::{Either, Either6, select, select4, select5, select6};
+use embassy_futures::{
+    join::join,
+    select::{Either, Either6, select, select4, select5, select6},
+};
 #[cfg(target_arch = "xtensa")]
 use embassy_sync::{
     blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel, mutex::Mutex, signal::Signal,
@@ -19,14 +22,18 @@ use embassy_sync::{
 #[cfg(target_arch = "xtensa")]
 use embassy_time::{Duration, Instant, Timer};
 #[cfg(target_arch = "xtensa")]
+use embassy_usb::class::hid::HidWriter;
+#[cfg(target_arch = "xtensa")]
 use esp_backtrace as _;
 #[cfg(target_arch = "xtensa")]
 use esp_hal::{
     Async,
     clock::CpuClock,
     interrupt::{Priority, software::SoftwareInterruptControl},
-    peripherals::{GPIO6, GPIO14, RMT},
+    otg_fs::asynch::Driver as OtgDriver,
+    peripherals::{BT, GPIO6, GPIO14, RMT, WIFI},
     rmt::{ChannelCreator, Rmt},
+    rng::Rng,
     rtc_cntl::{
         Rtc,
         sleep::{Ext0WakeupSource, WakeupLevel},
@@ -39,10 +46,12 @@ use esp_hal_embassy::InterruptExecutor;
 #[cfg(target_arch = "xtensa")]
 use esp_println::println;
 #[cfg(target_arch = "xtensa")]
+use esp_wifi::EspWifiController;
+#[cfg(target_arch = "xtensa")]
 use hal::{
     board::{
         BoardResources, DisplayDevice, EncoderInputs, Pn532Device, PowerGaugeDevices, RmtChannels,
-        SPI_TRANSACTION_GATE, SdCardDevice, init_board,
+        SPI_TRANSACTION_GATE, SdCardDevice, UsbOtgResources, init_board,
     },
     display::St7789,
     input::{InputEvent, QuadratureDecoder},
@@ -53,6 +62,10 @@ use hal::{
 use heapless::{String, Vec};
 #[cfg(target_arch = "xtensa")]
 use modules::{
+    ble::{
+        advert::{BleScanRecord, build_ibeacon_adv, build_swiftpair_adv},
+        hci::BleRadio,
+    },
     ir::{
         protocols::{IrFrame, TVBGONE_CODES, encode_ir},
         rmt_ir::{IrTransceiver, MAX_IR_TIMINGS},
@@ -65,6 +78,14 @@ use modules::{
         cc1101::{Cc1101, ISM_SCAN_FREQS_MHZ, ModulationProfile},
         protocols::{DecodedSubGhz, decode_ook, encode_ook},
         rmt_subghz::{MAX_PULSE_TIMINGS, RmtSubGhz},
+    },
+    usb::{
+        ducky::{DuckyEvent, DuckyParser, RELEASE_REPORT},
+        hid::{UsbHidKeyboard, init_usb_hid},
+    },
+    wifi::{
+        scan::{WIFI_ALL_CHANNELS, WIFI_PRIORITY_CHANNELS, WifiApRecord},
+        sniffer::{WIFI_SNIFFER_QUEUE, WifiScanner},
     },
 };
 #[cfg(target_arch = "xtensa")]
@@ -85,6 +106,8 @@ esp_bootloader_esp_idf::esp_app_desc!();
 
 #[cfg(target_arch = "xtensa")]
 static HP_EXECUTOR: StaticCell<InterruptExecutor<0>> = StaticCell::new();
+#[cfg(target_arch = "xtensa")]
+static ESP_WIFI_CTRL: StaticCell<EspWifiController<'static>> = StaticCell::new();
 
 #[cfg(target_arch = "xtensa")]
 #[derive(Clone, Copy, Debug)]
@@ -151,6 +174,31 @@ enum NfcCommand {
 }
 
 #[cfg(target_arch = "xtensa")]
+#[derive(Clone, Copy, Debug)]
+enum WifiCommand {
+    StartScan { hop_all: bool },
+    SetHopMode(bool),
+    StopScan,
+}
+
+#[cfg(target_arch = "xtensa")]
+#[derive(Clone, Copy, Debug)]
+enum BleCommand {
+    StartScan,
+    StartAdvertIBeacon,
+    StartAdvertSwiftPair,
+    Stop,
+}
+
+#[cfg(target_arch = "xtensa")]
+#[derive(Clone, Copy, Debug)]
+enum UsbCommand {
+    RunQuickTest,
+    RunStaged { lines: u16 },
+    Abort,
+}
+
+#[cfg(target_arch = "xtensa")]
 #[derive(Clone, Debug)]
 enum StorageCommand {
     MountRefresh,
@@ -167,6 +215,10 @@ enum StorageCommand {
         filename: String<64>,
     },
     LoadIrForTx {
+        path: String<128>,
+        filename: String<64>,
+    },
+    LoadDuckyForHid {
         path: String<128>,
         filename: String<64>,
     },
@@ -207,6 +259,14 @@ enum AppEvent {
         blocks: u16,
         pages: u16,
     },
+    WifiAp(WifiApRecord),
+    BleDevice(BleScanRecord),
+    BleAdvertTick,
+    UsbProgress {
+        lines: u16,
+        reports: u32,
+        running: bool,
+    },
 }
 
 #[cfg(target_arch = "xtensa")]
@@ -231,11 +291,17 @@ static IR_TELEMETRY: Channel<CriticalSectionRawMutex, IrTelemetry, 4> = Channel:
 #[cfg(target_arch = "xtensa")]
 static NFC_COMMANDS: Channel<CriticalSectionRawMutex, NfcCommand, 4> = Channel::new();
 #[cfg(target_arch = "xtensa")]
+static WIFI_COMMANDS: Channel<CriticalSectionRawMutex, WifiCommand, 8> = Channel::new();
+#[cfg(target_arch = "xtensa")]
+static BLE_COMMANDS: Channel<CriticalSectionRawMutex, BleCommand, 8> = Channel::new();
+#[cfg(target_arch = "xtensa")]
+static USB_COMMANDS: Channel<CriticalSectionRawMutex, UsbCommand, 8> = Channel::new();
+#[cfg(target_arch = "xtensa")]
 static STORAGE_COMMANDS: Channel<CriticalSectionRawMutex, StorageCommand, 8> = Channel::new();
 #[cfg(target_arch = "xtensa")]
 static SD_STATUS: Signal<CriticalSectionRawMutex, bool> = Signal::new();
 #[cfg(target_arch = "xtensa")]
-static APP_EVENTS: Channel<CriticalSectionRawMutex, AppEvent, 8> = Channel::new();
+static APP_EVENTS: Channel<CriticalSectionRawMutex, AppEvent, 32> = Channel::new();
 
 #[cfg(target_arch = "xtensa")]
 static RMT_TX_BORROW_GATE: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
@@ -265,6 +331,10 @@ static IR_RAW_STAGING: Mutex<CriticalSectionRawMutex, Vec<i32, MAX_IR_TIMINGS>> 
     Mutex::new(Vec::new());
 #[cfg(target_arch = "xtensa")]
 static NFC_SAVE_STAGING: Mutex<CriticalSectionRawMutex, Option<NfcDump>> = Mutex::new(None);
+#[cfg(target_arch = "xtensa")]
+static DUCKY_STAGING: Mutex<CriticalSectionRawMutex, Vec<DuckyEvent, 512>> = Mutex::new(Vec::new());
+#[cfg(target_arch = "xtensa")]
+static UI_FIRST_FRAME: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 #[cfg(target_arch = "xtensa")]
 #[embassy_executor::task]
@@ -568,6 +638,33 @@ async fn storage_task(dev: SdCardDevice) {
                             repeat: false,
                         };
                         let _ = IR_COMMANDS.try_send(IrCommand::SendFrame(frame));
+                    }
+                }
+            }
+            StorageCommand::LoadDuckyForHid { path, filename } => {
+                let mut staged: Vec<DuckyEvent, 512> = Vec::new();
+                let res = {
+                    let _gate = SPI_TRANSACTION_GATE.lock().await;
+                    storage.stream_ducky_at_path(path.as_str(), filename.as_str(), |ev| {
+                        let _ = staged.push(ev);
+                    })
+                };
+                match res {
+                    Ok(lines) => {
+                        {
+                            let mut slot = DUCKY_STAGING.lock().await;
+                            *slot = staged;
+                        }
+                        println!("[sd] ducky {} lines={}", filename.as_str(), lines);
+                        let _ = USB_COMMANDS.try_send(UsbCommand::RunStaged { lines });
+                    }
+                    Err(_) => {
+                        println!("[sd] ducky load failed {}", filename.as_str());
+                        let _ = APP_EVENTS.try_send(AppEvent::UsbProgress {
+                            lines: 0,
+                            reports: 0,
+                            running: false,
+                        });
                     }
                 }
             }
@@ -1193,6 +1290,317 @@ async fn nfc_task(dev: Pn532Device) {
 }
 
 #[cfg(target_arch = "xtensa")]
+#[embassy_executor::task]
+async fn wifi_task(wifi_ctrl: &'static EspWifiController<'static>, mut wifi: WIFI<'static>) {
+    loop {
+        match WIFI_COMMANDS.receive().await {
+            WifiCommand::StartScan { mut hop_all } => {
+                while WIFI_SNIFFER_QUEUE.try_receive().is_ok() {}
+                match WifiScanner::start(wifi_ctrl, wifi.reborrow()).await {
+                    Ok(mut scanner) => {
+                        let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
+                            r: 0,
+                            g: 32,
+                            b: 220,
+                        }));
+                        let mut ch_idx: usize = 0;
+                        'scan: loop {
+                            let channels: &[u8] = if hop_all {
+                                &WIFI_ALL_CHANNELS
+                            } else {
+                                &WIFI_PRIORITY_CHANNELS
+                            };
+                            let ch = channels[ch_idx % channels.len()];
+                            ch_idx = ch_idx.wrapping_add(1);
+
+                            match select(scanner.dwell_channel(ch), WIFI_COMMANDS.receive()).await {
+                                Either::First(()) => {
+                                    while let Ok(ap) = WIFI_SNIFFER_QUEUE.try_receive() {
+                                        let _ = APP_EVENTS.try_send(AppEvent::WifiAp(ap));
+                                    }
+                                    while let Ok(cmd) = WIFI_COMMANDS.try_receive() {
+                                        match cmd {
+                                            WifiCommand::StopScan => break 'scan,
+                                            WifiCommand::SetHopMode(h) => {
+                                                hop_all = h;
+                                                ch_idx = 0;
+                                            }
+                                            WifiCommand::StartScan { hop_all: h } => {
+                                                hop_all = h;
+                                                ch_idx = 0;
+                                            }
+                                        }
+                                    }
+                                }
+                                Either::Second(cmd) => match cmd {
+                                    WifiCommand::StopScan => break 'scan,
+                                    WifiCommand::SetHopMode(h) => {
+                                        hop_all = h;
+                                        ch_idx = 0;
+                                    }
+                                    WifiCommand::StartScan { hop_all: h } => {
+                                        hop_all = h;
+                                        ch_idx = 0;
+                                    }
+                                },
+                            }
+                        }
+                        scanner.stop().await;
+                        while WIFI_SNIFFER_QUEUE.try_receive().is_ok() {}
+                        let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
+                    }
+                    Err(e) => {
+                        println!("[wifi] start error: {:?}", e);
+                    }
+                }
+            }
+            WifiCommand::SetHopMode(_) | WifiCommand::StopScan => {}
+        }
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+#[embassy_executor::task]
+async fn ble_task(wifi_ctrl: &'static EspWifiController<'static>, mut bt: BT<'static>) {
+    loop {
+        match BLE_COMMANDS.receive().await {
+            BleCommand::StartScan => {
+                let mut radio = BleRadio::new(wifi_ctrl, bt.reborrow());
+                if radio.init_controller().await.is_ok() && radio.start_scan().await.is_ok() {
+                    let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
+                        r: 0,
+                        g: 32,
+                        b: 220,
+                    }));
+                    'scan: loop {
+                        let mut batch: Vec<BleScanRecord, 8> = Vec::new();
+                        match select(
+                            radio.poll_adv_reports(&mut batch),
+                            BLE_COMMANDS.receive(),
+                        )
+                        .await
+                        {
+                            Either::First(()) => {
+                                for dev in batch {
+                                    let _ = APP_EVENTS.try_send(AppEvent::BleDevice(dev));
+                                }
+                            }
+                            Either::Second(cmd) => match cmd {
+                                BleCommand::Stop => break 'scan,
+                                BleCommand::StartScan => {}
+                                other => {
+                                    let _ = BLE_COMMANDS.try_send(other);
+                                    break 'scan;
+                                }
+                            },
+                        }
+                    }
+                    radio.stop_scan().await;
+                    let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
+                } else {
+                    println!("[ble] scan init failed");
+                }
+            }
+            cmd @ (BleCommand::StartAdvertIBeacon | BleCommand::StartAdvertSwiftPair) => {
+                let adv = match cmd {
+                    BleCommand::StartAdvertIBeacon => build_ibeacon_adv(1, 1),
+                    BleCommand::StartAdvertSwiftPair => build_swiftpair_adv("Ether-RS HID"),
+                    _ => unreachable!(),
+                };
+                let mut radio = BleRadio::new(wifi_ctrl, bt.reborrow());
+                if radio.init_controller().await.is_ok()
+                    && radio.start_advertising(&adv).await.is_ok()
+                {
+                    let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
+                        r: 0,
+                        g: 32,
+                        b: 220,
+                    }));
+                    let _ = APP_EVENTS.try_send(AppEvent::BleAdvertTick);
+                    'adv: loop {
+                        match select(
+                            Timer::after(Duration::from_millis(250)),
+                            BLE_COMMANDS.receive(),
+                        )
+                        .await
+                        {
+                            Either::First(()) => {
+                                let _ = APP_EVENTS.try_send(AppEvent::BleAdvertTick);
+                            }
+                            Either::Second(next_cmd) => match next_cmd {
+                                BleCommand::Stop => break 'adv,
+                                other => {
+                                    let _ = BLE_COMMANDS.try_send(other);
+                                    break 'adv;
+                                }
+                            },
+                        }
+                    }
+                    radio.stop_advertising().await;
+                    let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
+                } else {
+                    println!("[ble] advert init failed");
+                }
+            }
+            BleCommand::Stop => {}
+        }
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+async fn send_ducky_event<'d>(
+    writer: &mut HidWriter<'d, OtgDriver<'d>, 8>,
+    ev: DuckyEvent,
+    reports_sent: &mut u32,
+) -> bool {
+    match ev {
+        DuckyEvent::Report(rep) => {
+            let io = async {
+                writer.ready().await;
+                let _ = writer.write(&rep).await;
+            };
+            match select(
+                embassy_time::with_timeout(Duration::from_millis(250), io),
+                USB_COMMANDS.receive(),
+            )
+            .await
+            {
+                Either::First(_) => {
+                    *reports_sent = reports_sent.saturating_add(1);
+                    Timer::after(Duration::from_millis(5)).await;
+                    false
+                }
+                Either::Second(cmd) => {
+                    if !matches!(cmd, UsbCommand::Abort) {
+                        let _ = USB_COMMANDS.try_send(cmd);
+                    }
+                    true
+                }
+            }
+        }
+        DuckyEvent::DelayMs(ms) => {
+            match select(
+                Timer::after(Duration::from_millis(ms as u64)),
+                USB_COMMANDS.receive(),
+            )
+            .await
+            {
+                Either::First(()) => false,
+                Either::Second(cmd) => {
+                    if !matches!(cmd, UsbCommand::Abort) {
+                        let _ = USB_COMMANDS.try_send(cmd);
+                    }
+                    true
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+#[embassy_executor::task]
+async fn usb_hid_task(usb_res: UsbOtgResources) {
+    UI_FIRST_FRAME.wait().await;
+
+    let first_cmd = loop {
+        match USB_COMMANDS.receive().await {
+            UsbCommand::Abort => continue,
+            cmd => break cmd,
+        }
+    };
+
+    let UsbHidKeyboard {
+        mut device,
+        mut writer,
+    } = init_usb_hid(usb_res);
+
+    let hid_fut = async move {
+        // Give host OS time to enumerate and bind the HID boot keyboard driver.
+        let _ = embassy_time::with_timeout(Duration::from_millis(2500), writer.ready()).await;
+        Timer::after(Duration::from_millis(150)).await;
+
+        let mut pending = Some(first_cmd);
+        loop {
+            let cmd = match pending.take() {
+                Some(c) => c,
+                None => USB_COMMANDS.receive().await,
+            };
+            let (lines, script_events): (u16, Vec<DuckyEvent, 512>) = match cmd {
+                UsbCommand::Abort => continue,
+                UsbCommand::RunQuickTest => {
+                    const QUICK_LINES: [&str; 3] = [
+                        "DELAY 300",
+                        "STRING Ether-RS T-Embed HID OK",
+                        "ENTER",
+                    ];
+                    let mut parser = DuckyParser::new();
+                    let mut out: Vec<DuckyEvent, 512> = Vec::new();
+                    let mut count: u16 = 0;
+                    for line in QUICK_LINES {
+                        if parser.parse_line_with(line, |ev| {
+                            let _ = out.push(ev);
+                        }).is_ok() {
+                            count = count.saturating_add(1);
+                        }
+                    }
+                    (count, out)
+                }
+                UsbCommand::RunStaged { lines } => {
+                    let mut slot = DUCKY_STAGING.lock().await;
+                    let evs = slot.clone();
+                    slot.clear();
+                    (lines, evs)
+                }
+            };
+
+            let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
+                r: 0,
+                g: 220,
+                b: 32,
+            }));
+            let mut reports: u32 = 0;
+            let _ = APP_EVENTS.try_send(AppEvent::UsbProgress {
+                lines,
+                reports,
+                running: true,
+            });
+
+            let mut aborted = false;
+            for (idx, ev) in script_events.into_iter().enumerate() {
+                if send_ducky_event(&mut writer, ev, &mut reports).await {
+                    aborted = true;
+                    break;
+                }
+                if idx & 7 == 7 {
+                    let _ = APP_EVENTS.try_send(AppEvent::UsbProgress {
+                        lines,
+                        reports,
+                        running: true,
+                    });
+                }
+            }
+
+            if aborted {
+                let release = async {
+                    writer.ready().await;
+                    let _ = writer.write(&RELEASE_REPORT).await;
+                };
+                let _ = embassy_time::with_timeout(Duration::from_millis(100), release).await;
+            }
+
+            let _ = APP_EVENTS.try_send(AppEvent::UsbProgress {
+                lines,
+                reports,
+                running: false,
+            });
+            let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
+        }
+    };
+
+    let _ = join(device.run(), hid_fut).await;
+}
+
+#[cfg(target_arch = "xtensa")]
 async fn handle_input_event(
     event: InputEvent,
     dash: &mut DashboardState,
@@ -1243,6 +1651,22 @@ async fn handle_input_event(
                         }
                     }
                 }
+                ActiveView::UsbDucky => {
+                    dash.ducky_reports_sent = 0;
+                    dash.ducky_lines = 0;
+                    dash.ducky_running = true;
+                    dash.dirty_body = true;
+                    if dash.ducky_script_name.as_str() == "QUICK_TEST.TXT" {
+                        let _ = USB_COMMANDS.try_send(UsbCommand::RunQuickTest);
+                    } else if let Ok(fname) =
+                        String::<64>::try_from(dash.ducky_script_name.as_str())
+                    {
+                        let _ = STORAGE_COMMANDS.try_send(StorageCommand::LoadDuckyForHid {
+                            path: dash.dir_path.clone(),
+                            filename: fname,
+                        });
+                    }
+                }
                 ActiveView::FilePreview => {
                     if matches_ext(dash.file_preview.name.as_str(), "SUB") {
                         dash.last_input_label = "TX .SUB";
@@ -1256,6 +1680,15 @@ async fn handle_input_event(
                             path: dash.dir_path.clone(),
                             filename: dash.file_preview.name.clone(),
                         });
+                    } else if matches_ext(dash.file_preview.name.as_str(), "TXT") {
+                        dash.last_input_label = "RUN HID";
+                        let fname = dash.file_preview.name.clone();
+                        let fpath = dash.dir_path.clone();
+                        dash.enter_ducky_view(fname.as_str());
+                        let _ = STORAGE_COMMANDS.try_send(StorageCommand::LoadDuckyForHid {
+                            path: fpath,
+                            filename: fname,
+                        });
                     }
                 }
                 ActiveView::SdInfo => {
@@ -1267,11 +1700,15 @@ async fn handle_input_event(
                             MenuAction::SubGhzRead => {
                                 let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
                                 let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::StopScan);
+                                let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
                                 let _ = RF_COMMANDS.try_send(RfCommand::StartRx);
                             }
                             MenuAction::SubGhzFreqAnalyzer => {
                                 let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
                                 let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::StopScan);
+                                let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
                                 let _ = RF_COMMANDS.try_send(RfCommand::StartAnalyzer);
                             }
                             MenuAction::SubGhzCycleFreq => {
@@ -1280,24 +1717,69 @@ async fn handle_input_event(
                             MenuAction::IrRead => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                                 let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::StopScan);
+                                let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
                                 let _ = IR_COMMANDS.try_send(IrCommand::StartRx);
                             }
                             MenuAction::IrTvBGone => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                                 let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::StopScan);
+                                let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
                                 dash.tvbgone_total = TVBGONE_CODES.len() as u8;
                                 let _ = IR_COMMANDS.try_send(IrCommand::StartTvBGone);
                             }
                             MenuAction::NfcReadTag => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                                 let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::StopScan);
+                                let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
                                 let _ = NFC_COMMANDS
                                     .try_send(NfcCommand::StartPoll { dump: false });
                             }
                             MenuAction::NfcMifareDump => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                                 let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::StopScan);
+                                let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
                                 let _ = NFC_COMMANDS.try_send(NfcCommand::StartPoll { dump: true });
+                            }
+                            MenuAction::WifiScanAps => {
+                                let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
+                                let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
+                                let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
+                                let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::StartScan {
+                                    hop_all: dash.wifi_hop_all,
+                                });
+                            }
+                            MenuAction::WifiToggleHopMode => {
+                                let _ = WIFI_COMMANDS
+                                    .try_send(WifiCommand::SetHopMode(dash.wifi_hop_all));
+                            }
+                            MenuAction::BleScan => {
+                                let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
+                                let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
+                                let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::StopScan);
+                                let _ = BLE_COMMANDS.try_send(BleCommand::StartScan);
+                            }
+                            MenuAction::BleAdvertIBeacon => {
+                                let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
+                                let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
+                                let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::StopScan);
+                                let _ = BLE_COMMANDS.try_send(BleCommand::StartAdvertIBeacon);
+                            }
+                            MenuAction::BleAdvertSwiftPair => {
+                                let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
+                                let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
+                                let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::StopScan);
+                                let _ = BLE_COMMANDS.try_send(BleCommand::StartAdvertSwiftPair);
+                            }
+                            MenuAction::UsbQuickTest => {
+                                let _ = USB_COMMANDS.try_send(UsbCommand::RunQuickTest);
                             }
                             MenuAction::ConfigLedColor | MenuAction::ConfigLedBrightness => {
                                 let _ = LED_COMMANDS.try_send(LedCommand::SetUser {
@@ -1311,7 +1793,8 @@ async fn handle_input_event(
                             | MenuAction::FilesNfc
                             | MenuAction::FilesScripts
                             | MenuAction::IrSaved
-                            | MenuAction::NfcSaved => {
+                            | MenuAction::NfcSaved
+                            | MenuAction::UsbRunScript => {
                                 let _ = STORAGE_COMMANDS.try_send(StorageCommand::ListPath {
                                     path: dash.dir_path.clone(),
                                     page: 0,
@@ -1373,6 +1856,15 @@ async fn handle_input_event(
                 ActiveView::NfcLive => {
                     let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
                 }
+                ActiveView::WifiScan => {
+                    let _ = WIFI_COMMANDS.try_send(WifiCommand::StopScan);
+                }
+                ActiveView::BleLive { .. } => {
+                    let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
+                }
+                ActiveView::UsbDucky => {
+                    let _ = USB_COMMANDS.try_send(UsbCommand::Abort);
+                }
                 _ => {}
             }
             let was_browser = matches!(dash.active_view, ActiveView::FileBrowser(_));
@@ -1392,10 +1884,14 @@ async fn handle_input_event(
             let _ = RF_COMMANDS.try_send(RfCommand::Sleep);
             let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
             let _ = NFC_COMMANDS.try_send(NfcCommand::PowerDown);
+            let _ = WIFI_COMMANDS.try_send(WifiCommand::StopScan);
+            let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
+            let _ = USB_COMMANDS.try_send(UsbCommand::Abort);
             let _ = embassy_time::with_timeout(Duration::from_millis(250), RF_SLEEP_DONE.wait())
                 .await;
             let _ = embassy_time::with_timeout(Duration::from_millis(250), NFC_SLEEP_DONE.wait())
                 .await;
+            Timer::after(Duration::from_millis(80)).await;
             let _ = LED_COMMANDS.try_send(LedCommand::SetUser {
                 color: dash.led_color,
                 brightness: LedBrightness::Pct0,
@@ -1408,6 +1904,107 @@ async fn handle_input_event(
 }
 
 #[cfg(target_arch = "xtensa")]
+async fn handle_app_event(app_ev: AppEvent, dash: &mut DashboardState) {
+    match app_ev {
+        AppEvent::DirReady => {
+            let page_opt = { DIR_PAGE_STAGING.lock().await.take() };
+            if let Some(page) = page_opt {
+                dash.set_dir_page(page);
+            }
+        }
+        AppEvent::PreviewReady => {
+            let preview_opt = { FILE_PREVIEW_STAGING.lock().await.take() };
+            if let Some(preview) = preview_opt {
+                dash.set_file_preview(preview);
+            }
+        }
+        AppEvent::SdCapacity(bytes) => {
+            dash.set_sd_capacity(bytes);
+        }
+        AppEvent::SavedFile(lbl) => {
+            dash.last_input_label = lbl;
+        }
+        AppEvent::TvBGoneProgress {
+            sent,
+            total,
+            proto,
+            done,
+        } => {
+            dash.tvbgone_sent = sent;
+            dash.tvbgone_total = total;
+            dash.tvbgone_proto = proto;
+            dash.tvbgone_running = !done;
+            if dash.active_view == ActiveView::IrTvBGone {
+                dash.dirty_body = true;
+            }
+        }
+        AppEvent::NfcStatus {
+            ok,
+            ver,
+            rev,
+            irq_low,
+        } => {
+            dash.nfc_hw_ok = Some(ok);
+            dash.nfc_fw_ver = (ver, rev);
+            dash.nfc_irq_low = irq_low;
+            if dash.active_view == ActiveView::NfcLive {
+                dash.dirty_body = true;
+            }
+        }
+        AppEvent::NfcTag {
+            device_type,
+            uid,
+            atqa,
+            sak,
+            blocks,
+            pages,
+        } => {
+            dash.last_nfc_type = Some(device_type);
+            dash.last_nfc_uid = uid;
+            dash.last_nfc_atqa = atqa;
+            dash.last_nfc_sak = sak;
+            dash.nfc_blocks = blocks;
+            dash.nfc_pages = pages;
+            if dash.active_view == ActiveView::NfcLive {
+                dash.dirty_body = true;
+            }
+        }
+        AppEvent::WifiAp(ap) => {
+            dash.wifi_aps.upsert(ap);
+            dash.wifi_aps.sort_by_rssi();
+            if dash.active_view == ActiveView::WifiScan {
+                dash.dirty_body = true;
+            }
+        }
+        AppEvent::BleDevice(dev) => {
+            dash.ble_devices.upsert(dev);
+            dash.ble_devices.sort_by_rssi();
+            if dash.active_view == (ActiveView::BleLive { advert_mode: false }) {
+                dash.dirty_body = true;
+            }
+        }
+        AppEvent::BleAdvertTick => {
+            dash.ble_advert_count = dash.ble_advert_count.saturating_add(1);
+            if dash.active_view == (ActiveView::BleLive { advert_mode: true }) {
+                dash.dirty_body = true;
+            }
+        }
+        AppEvent::UsbProgress {
+            lines,
+            reports,
+            running,
+        } => {
+            dash.ducky_lines = lines;
+            dash.ducky_reports_sent = reports;
+            dash.ducky_running = running;
+            if dash.active_view == ActiveView::UsbDucky {
+                dash.dirty_body = true;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
 #[embassy_executor::task]
 async fn ui_task(display_dev: DisplayDevice) {
     let mut display = St7789::new(display_dev);
@@ -1415,6 +2012,7 @@ async fn ui_task(display_dev: DisplayDevice) {
 
     let mut dash = DashboardState::new();
     dash.render_dirty(&mut display).await;
+    UI_FIRST_FRAME.signal(());
 
     loop {
         match select6(
@@ -1488,71 +2086,12 @@ async fn ui_task(display_dev: DisplayDevice) {
                     dash.dirty_body = true;
                 }
             }
-            Either6::Sixth(app_ev) => match app_ev {
-                AppEvent::DirReady => {
-                    let page_opt = { DIR_PAGE_STAGING.lock().await.take() };
-                    if let Some(page) = page_opt {
-                        dash.set_dir_page(page);
-                    }
+            Either6::Sixth(app_ev) => {
+                handle_app_event(app_ev, &mut dash).await;
+                while let Ok(queued) = APP_EVENTS.try_receive() {
+                    handle_app_event(queued, &mut dash).await;
                 }
-                AppEvent::PreviewReady => {
-                    let preview_opt = { FILE_PREVIEW_STAGING.lock().await.take() };
-                    if let Some(preview) = preview_opt {
-                        dash.set_file_preview(preview);
-                    }
-                }
-                AppEvent::SdCapacity(bytes) => {
-                    dash.set_sd_capacity(bytes);
-                }
-                AppEvent::SavedFile(lbl) => {
-                    dash.last_input_label = lbl;
-                }
-                AppEvent::TvBGoneProgress {
-                    sent,
-                    total,
-                    proto,
-                    done,
-                } => {
-                    dash.tvbgone_sent = sent;
-                    dash.tvbgone_total = total;
-                    dash.tvbgone_proto = proto;
-                    dash.tvbgone_running = !done;
-                    if dash.active_view == ActiveView::IrTvBGone {
-                        dash.dirty_body = true;
-                    }
-                }
-                AppEvent::NfcStatus {
-                    ok,
-                    ver,
-                    rev,
-                    irq_low,
-                } => {
-                    dash.nfc_hw_ok = Some(ok);
-                    dash.nfc_fw_ver = (ver, rev);
-                    dash.nfc_irq_low = irq_low;
-                    if dash.active_view == ActiveView::NfcLive {
-                        dash.dirty_body = true;
-                    }
-                }
-                AppEvent::NfcTag {
-                    device_type,
-                    uid,
-                    atqa,
-                    sak,
-                    blocks,
-                    pages,
-                } => {
-                    dash.last_nfc_type = Some(device_type);
-                    dash.last_nfc_uid = uid;
-                    dash.last_nfc_atqa = atqa;
-                    dash.last_nfc_sak = sak;
-                    dash.nfc_blocks = blocks;
-                    dash.nfc_pages = pages;
-                    if dash.active_view == ActiveView::NfcLive {
-                        dash.dirty_body = true;
-                    }
-                }
-            },
+            }
         }
 
         dash.render_dirty(&mut display).await;
@@ -1564,10 +2103,18 @@ async fn ui_task(display_dev: DisplayDevice) {
 async fn main(spawner: Spawner) {
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
-    println!("[boot] ether-rs esp32s3 phase4 init");
+    println!("[boot] ether-rs esp32s3 phase5 init");
 
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     esp_hal_embassy::init(timg0.timer0);
+
+    esp_alloc::heap_allocator!(#[unsafe(link_section = ".dram2_uninit")] size: 65536);
+
+    let timg1 = TimerGroup::new(peripherals.TIMG1);
+    let rng = Rng::new(peripherals.RNG);
+    let wifi_ctrl: &'static EspWifiController<'static> = ESP_WIFI_CTRL.init(
+        esp_wifi::init(timg1.timer0, rng).expect("esp-wifi init"),
+    );
 
     let sw_int = SoftwareInterruptControl::new(peripherals.SW_INTERRUPT);
     let hp_exec = HP_EXECUTOR.init(InterruptExecutor::new(sw_int.software_interrupt0));
@@ -1602,6 +2149,9 @@ async fn main(spawner: Spawner) {
         ir_tx: peripherals.GPIO2,
         ir_rx: peripherals.GPIO1,
         rgb_led: peripherals.GPIO14,
+        usb0: peripherals.USB0,
+        usb_dp: peripherals.GPIO20,
+        usb_dm: peripherals.GPIO19,
     })
     .await;
 
@@ -1640,6 +2190,15 @@ async fn main(spawner: Spawner) {
     spawner
         .spawn(nfc_task(board.pn532))
         .expect("spawn nfc_task");
+    spawner
+        .spawn(wifi_task(wifi_ctrl, peripherals.WIFI))
+        .expect("spawn wifi_task");
+    spawner
+        .spawn(ble_task(wifi_ctrl, peripherals.BT))
+        .expect("spawn ble_task");
+    spawner
+        .spawn(usb_hid_task(board.usb))
+        .expect("spawn usb_hid_task");
     spawner
         .spawn(ui_task(board.display))
         .expect("spawn ui_task");

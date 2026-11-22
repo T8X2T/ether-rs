@@ -8,6 +8,7 @@ pub const AD_TYPE_COMPLETE_UUID16: u8 = 0x03;
 pub const AD_TYPE_SHORT_NAME: u8 = 0x08;
 pub const AD_TYPE_COMPLETE_NAME: u8 = 0x09;
 pub const AD_TYPE_TX_POWER: u8 = 0x0A;
+#[allow(dead_code)]
 pub const AD_TYPE_SERVICE_DATA_16: u8 = 0x16;
 pub const AD_TYPE_MANUFACTURER_DATA: u8 = 0xFF;
 
@@ -46,6 +47,7 @@ impl BleAdvBuilder {
         self.len
     }
 
+    #[allow(dead_code)]
     pub const fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -54,6 +56,7 @@ impl BleAdvBuilder {
         MAX_BLE_ADV_LEN - self.len
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn as_slice(&self) -> &[u8] {
         &self.data[..self.len]
     }
@@ -79,6 +82,7 @@ impl BleAdvBuilder {
         self.push_ad(AD_TYPE_FLAGS, &[flags])
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn add_name(&mut self, name: &str, complete: bool) -> Result<(), BleAdvError> {
         let ad_type = if complete {
             AD_TYPE_COMPLETE_NAME
@@ -88,10 +92,12 @@ impl BleAdvBuilder {
         self.push_ad(ad_type, name.as_bytes())
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn add_tx_power(&mut self, tx_power_dbm: i8) -> Result<(), BleAdvError> {
         self.push_ad(AD_TYPE_TX_POWER, &[tx_power_dbm as u8])
     }
 
+    #[allow(dead_code)]
     pub fn add_uuid16(&mut self, uuid: u16, complete: bool) -> Result<(), BleAdvError> {
         let ad_type = if complete {
             AD_TYPE_COMPLETE_UUID16
@@ -298,6 +304,115 @@ impl<const N: usize> BleScanTable<N> {
     }
 }
 
+pub const HCI_PKT_CMD: u8 = 0x01;
+pub const HCI_PKT_EVENT: u8 = 0x04;
+
+#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
+pub const HCI_EVT_CMD_COMPLETE: u8 = 0x0E;
+pub const HCI_EVT_LE_META: u8 = 0x3E;
+pub const HCI_LE_SUBEVT_ADV_REPORT: u8 = 0x02;
+
+#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
+pub const HCI_CMD_SET_EVENT_MASK: u16 = 0x0C01;
+pub const HCI_CMD_RESET: u16 = 0x0C03;
+#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
+pub const HCI_CMD_LE_SET_EVENT_MASK: u16 = 0x2001;
+#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
+pub const HCI_CMD_LE_SET_RANDOM_ADDRESS: u16 = 0x2005;
+#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
+pub const HCI_CMD_LE_SET_ADV_PARAMS: u16 = 0x2006;
+#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
+pub const HCI_CMD_LE_SET_ADV_DATA: u16 = 0x2008;
+#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
+pub const HCI_CMD_LE_SET_ADV_ENABLE: u16 = 0x200A;
+#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
+pub const HCI_CMD_LE_SET_SCAN_PARAMS: u16 = 0x200B;
+#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
+pub const HCI_CMD_LE_SET_SCAN_ENABLE: u16 = 0x200C;
+
+pub fn build_hci_command(opcode: u16, params: &[u8]) -> Vec<u8, 40> {
+    let mut pkt: Vec<u8, 40> = Vec::new();
+    let [lo, hi] = opcode.to_le_bytes();
+    let _ = pkt.push(HCI_PKT_CMD);
+    let _ = pkt.push(lo);
+    let _ = pkt.push(hi);
+    let _ = pkt.push(params.len() as u8);
+    let _ = pkt.extend_from_slice(params);
+    pkt
+}
+
+#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
+pub fn build_ibeacon_adv(major: u16, minor: u16) -> BleAdvBuilder {
+    let mut b = BleAdvBuilder::new();
+    let _ = b.add_flags(ADV_FLAGS_LE_GENERAL_NO_BREDR);
+    let uuid = [
+        0xE2, 0xC5, 0x6D, 0xB5, 0xDF, 0xFB, 0x48, 0xD2, 0xB0, 0x60, 0xD0, 0xF5, 0xA7, 0x10, 0x96,
+        0xE0,
+    ];
+    let _ = b.add_ibeacon(&uuid, major, minor, -59);
+    b
+}
+
+#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
+pub fn build_swiftpair_adv(name: &str) -> BleAdvBuilder {
+    let mut b = BleAdvBuilder::new();
+    let _ = b.add_flags(ADV_FLAGS_LE_GENERAL_NO_BREDR);
+    let _ = b.add_swift_pair(name);
+    b
+}
+
+/// Parses an H4 HCI Event packet (`[0x04, evt_code, param_len, ...]`).
+/// Extracts all `LE Advertising Report` (`0x3E` / subevent `0x02`) records into `out`.
+pub fn parse_hci_adv_event<const N: usize>(
+    pkt: &[u8],
+    out: &mut Vec<BleScanRecord, N>,
+) -> usize {
+    if pkt.len() < 6 || pkt[0] != HCI_PKT_EVENT || pkt[1] != HCI_EVT_LE_META {
+        return 0;
+    }
+    let param_len = pkt[2] as usize;
+    if 3 + param_len > pkt.len() || param_len < 2 || pkt[3] != HCI_LE_SUBEVT_ADV_REPORT {
+        return 0;
+    }
+    let num_reports = pkt[4] as usize;
+    if num_reports == 0 {
+        return 0;
+    }
+
+    // Standard single/sequential HCI LE Advertising Report layout
+    let mut pos = 5usize;
+    let end = 3 + param_len;
+    let mut count = 0usize;
+    for _ in 0..num_reports {
+        if pos + 9 > end {
+            break;
+        }
+        let _evt_type = pkt[pos];
+        let addr_type = pkt[pos + 1];
+        let mac = [
+            pkt[pos + 7],
+            pkt[pos + 6],
+            pkt[pos + 5],
+            pkt[pos + 4],
+            pkt[pos + 3],
+            pkt[pos + 2],
+        ];
+        let data_len = pkt[pos + 8] as usize;
+        if data_len > MAX_BLE_ADV_LEN || pos + 9 + data_len + 1 > end {
+            break;
+        }
+        let adv_slice = &pkt[pos + 9..pos + 9 + data_len];
+        let rssi = pkt[pos + 9 + data_len] as i8;
+        if let Ok(rec) = parse_ble_adv(mac, addr_type, rssi, adv_slice)
+            && out.push(rec).is_ok()
+        {
+            count += 1;
+        }
+        pos += 9 + data_len + 1;
+    }
+    count
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -352,5 +467,45 @@ mod tests {
         assert_eq!(table.as_slice()[0].name.as_str(), "BeaconA");
         assert_eq!(table.as_slice()[0].manufacturer_id, Some(COMPANY_ID_APPLE));
         assert_eq!(table.as_slice()[1].mac, mac_b);
+    }
+
+    #[test]
+    fn ble_hci_command_and_adv_report_roundtrip() {
+        let reset = build_hci_command(HCI_CMD_RESET, &[]);
+        assert_eq!(reset.as_slice(), &[0x01, 0x03, 0x0C, 0x00]);
+
+        let ibeacon = build_ibeacon_adv(1, 2);
+        let swift = build_swiftpair_adv("EtherRS");
+        assert_eq!(ibeacon.len(), 30);
+        assert!(swift.len() <= MAX_BLE_ADV_LEN);
+
+        // H4 LE Meta Event (0x3E), subevent 0x02, num_reports=1, evt_type=0, addr_type=1, LE mac, adv
+        let adv = swift.as_slice();
+        let mut h4: Vec<u8, 64> = Vec::new();
+        let param_len = 2 + 9 + adv.len() + 1;
+        let _ = h4.extend_from_slice(&[
+            HCI_PKT_EVENT,
+            HCI_EVT_LE_META,
+            param_len as u8,
+            HCI_LE_SUBEVT_ADV_REPORT,
+            0x01,
+            0x00,
+            0x01,
+            0xEF,
+            0xBE,
+            0xAD,
+            0xDE,
+            0x02,
+            0x01,
+            adv.len() as u8,
+        ]);
+        let _ = h4.extend_from_slice(adv);
+        let _ = h4.push((-61i8) as u8);
+
+        let mut out: Vec<BleScanRecord, 4> = Vec::new();
+        assert_eq!(parse_hci_adv_event(&h4, &mut out), 1);
+        assert_eq!(out[0].mac, [0x01, 0x02, 0xDE, 0xAD, 0xBE, 0xEF]);
+        assert_eq!(out[0].rssi, -61);
+        assert_eq!(out[0].manufacturer_id, Some(COMPANY_ID_MICROSOFT));
     }
 }
