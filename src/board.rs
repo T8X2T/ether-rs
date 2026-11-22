@@ -1,0 +1,291 @@
+use embassy_embedded_hal::shared_bus::asynch::{i2c::I2cDevice, spi::SpiDevice};
+use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, mutex::Mutex};
+use embassy_time::Timer;
+use esp_hal::{
+    Async,
+    dma::{DmaRxBuf, DmaTxBuf},
+    dma_buffers,
+    gpio::{DriveMode, Flex, Input, InputConfig, Level, Output, OutputConfig, Pull},
+    i2c::master::{Config as I2cConfig, I2c},
+    peripherals::{GPIO0, GPIO1, GPIO2, GPIO3, GPIO4, GPIO5, GPIO6, GPIO8, GPIO9, GPIO10, GPIO11, GPIO12, GPIO13, GPIO14, GPIO15, GPIO16, GPIO17, GPIO18, GPIO21, GPIO38, GPIO40, GPIO41, GPIO45, GPIO47, GPIO48, I2C0, LEDC, RMT, SPI2, DMA_CH0},
+    rmt::{ChannelCreator, Rmt},
+    spi::{
+        Mode as SpiMode,
+        master::{Config as SpiConfig, Spi, SpiDmaBus},
+    },
+    time::Rate,
+};
+use static_cell::StaticCell;
+
+pub const PN532_I2C_ADDR: u8 = 0x24;
+pub const BQ25896_I2C_ADDR: u8 = 0x6B;
+pub const BQ27220_I2C_ADDR: u8 = 0x55;
+
+pub const SPI_DMA_BUF_SIZE: usize = 2048;
+
+pub type SharedSpiBus = Mutex<CriticalSectionRawMutex, SpiDmaBus<'static, Async>>;
+pub type SharedSpiDevice =
+    SpiDevice<'static, CriticalSectionRawMutex, SpiDmaBus<'static, Async>, Output<'static>>;
+
+pub type SharedI2cBus = Mutex<CriticalSectionRawMutex, I2c<'static, Async>>;
+pub type SharedI2cDevice = I2cDevice<'static, CriticalSectionRawMutex, I2c<'static, Async>>;
+
+pub static SPI_BUS: StaticCell<SharedSpiBus> = StaticCell::new();
+pub static I2C_BUS: StaticCell<SharedI2cBus> = StaticCell::new();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RfBand {
+    Mhz315,
+    Mhz433,
+    Mhz868Or915,
+}
+
+pub struct DisplayDevice {
+    pub spi: SharedSpiDevice,
+    pub dc: Output<'static>,
+    pub rst: Output<'static>,
+    pub bl: GPIO21<'static>,
+    pub ledc: LEDC<'static>,
+}
+
+pub struct Cc1101Device {
+    pub spi: SharedSpiDevice,
+    pub gdo0_pin: GPIO3<'static>,
+    pub gdo2: Input<'static>,
+    pub sw1: Output<'static>,
+    pub sw0: Output<'static>,
+}
+
+impl Cc1101Device {
+    pub fn set_antenna_band(&mut self, band: RfBand) {
+        match band {
+            RfBand::Mhz315 => {
+                self.sw1.set_high();
+                self.sw0.set_low();
+            }
+            RfBand::Mhz433 => {
+                self.sw1.set_high();
+                self.sw0.set_high();
+            }
+            RfBand::Mhz868Or915 => {
+                self.sw1.set_low();
+                self.sw0.set_high();
+            }
+        }
+    }
+}
+
+pub struct SdCardDevice {
+    pub spi: SharedSpiDevice,
+}
+
+pub struct Pn532Device {
+    pub i2c: SharedI2cDevice,
+    pub irq: Input<'static>,
+    pub rst: Output<'static>,
+}
+
+pub struct PowerGaugeDevices {
+    pub pmic: SharedI2cDevice,
+    pub gauge: SharedI2cDevice,
+}
+
+pub struct EncoderInputs {
+    pub ina: Input<'static>,
+    pub inb: Input<'static>,
+    pub key: Input<'static>,
+    pub back: Input<'static>,
+}
+
+pub struct RmtChannels {
+    pub ir_tx: ChannelCreator<Async, 0>,
+    pub cc1101_tx: ChannelCreator<Async, 1>,
+    pub rgb_led_tx: ChannelCreator<Async, 2>,
+    pub ir_rx: ChannelCreator<Async, 4>,
+    pub cc1101_rx: ChannelCreator<Async, 5>,
+    pub ir_tx_pin: GPIO2<'static>,
+    pub ir_rx_pin: GPIO1<'static>,
+    pub rgb_led_pin: GPIO14<'static>,
+}
+
+pub struct PowerHold {
+    pub power_on: Output<'static>,
+}
+
+impl PowerHold {
+    pub fn latch_on(&mut self) {
+        self.power_on.set_high();
+    }
+
+    pub fn power_off(&mut self) {
+        self.power_on.set_low();
+    }
+}
+
+pub struct BoardPeripherals {
+    pub power: PowerHold,
+    pub display: DisplayDevice,
+    pub cc1101: Cc1101Device,
+    pub sdcard: SdCardDevice,
+    pub pn532: Pn532Device,
+    pub power_gauge: PowerGaugeDevices,
+    pub encoder: EncoderInputs,
+    pub rmt: RmtChannels,
+}
+
+pub struct BoardResources {
+    pub spi2: SPI2<'static>,
+    pub dma_ch0: DMA_CH0<'static>,
+    pub sck: GPIO11<'static>,
+    pub miso: GPIO10<'static>,
+    pub mosi: GPIO9<'static>,
+    pub tft_cs: GPIO41<'static>,
+    pub tft_dc: GPIO16<'static>,
+    pub tft_rst: GPIO40<'static>,
+    pub tft_bl: GPIO21<'static>,
+    pub ledc: LEDC<'static>,
+    pub cc_cs: GPIO12<'static>,
+    pub cc_gdo0: GPIO3<'static>,
+    pub cc_gdo2: GPIO38<'static>,
+    pub cc_sw1: GPIO47<'static>,
+    pub cc_sw0: GPIO48<'static>,
+    pub sd_cs: GPIO13<'static>,
+    pub i2c0: I2C0<'static>,
+    pub sda: GPIO8<'static>,
+    pub scl: GPIO18<'static>,
+    pub pn532_irq: GPIO17<'static>,
+    pub pn532_rst: GPIO45<'static>,
+    pub enc_a: GPIO4<'static>,
+    pub enc_b: GPIO5<'static>,
+    pub enc_key: GPIO0<'static>,
+    pub back_btn: GPIO6<'static>,
+    pub power_on: GPIO15<'static>,
+    pub rmt: RMT<'static>,
+    pub ir_tx: GPIO2<'static>,
+    pub ir_rx: GPIO1<'static>,
+    pub rgb_led: GPIO14<'static>,
+}
+
+pub async fn recover_i2c_bus(sda_pin: &mut GPIO8<'static>, scl_pin: &mut GPIO18<'static>) {
+    let od_cfg = OutputConfig::default().with_drive_mode(DriveMode::OpenDrain);
+    let mut sda = Flex::new(sda_pin.reborrow());
+    let mut scl = Flex::new(scl_pin.reborrow());
+    sda.apply_output_config(&od_cfg);
+    scl.apply_output_config(&od_cfg);
+    sda.set_output_enable(true);
+    scl.set_output_enable(true);
+    sda.set_input_enable(true);
+    scl.set_input_enable(true);
+
+    sda.set_high();
+    scl.set_high();
+    Timer::after_micros(5).await;
+
+    for _ in 0..9 {
+        if sda.is_high() {
+            break;
+        }
+        scl.set_low();
+        Timer::after_micros(5).await;
+        scl.set_high();
+        Timer::after_micros(5).await;
+    }
+
+    sda.set_low();
+    Timer::after_micros(5).await;
+    scl.set_high();
+    Timer::after_micros(5).await;
+    sda.set_high();
+    Timer::after_micros(5).await;
+}
+
+pub async fn init_board(mut res: BoardResources) -> BoardPeripherals {
+    let power_on = Output::new(res.power_on, Level::High, OutputConfig::default());
+
+    let tft_cs = Output::new(res.tft_cs, Level::High, OutputConfig::default());
+    let cc_cs = Output::new(res.cc_cs, Level::High, OutputConfig::default());
+    let sd_cs = Output::new(res.sd_cs, Level::High, OutputConfig::default());
+
+    let (rx_buffer, rx_descriptors, tx_buffer, tx_descriptors) = dma_buffers!(SPI_DMA_BUF_SIZE);
+    let dma_rx_buf = DmaRxBuf::new(rx_descriptors, rx_buffer).expect("valid SPI RX DMA buf");
+    let dma_tx_buf = DmaTxBuf::new(tx_descriptors, tx_buffer).expect("valid SPI TX DMA buf");
+
+    let spi_bus = Spi::new(
+        res.spi2,
+        SpiConfig::default()
+            .with_frequency(Rate::from_mhz(80))
+            .with_mode(SpiMode::_0),
+    )
+    .expect("SPI2 init")
+    .with_sck(res.sck)
+    .with_miso(res.miso)
+    .with_mosi(res.mosi)
+    .with_dma(res.dma_ch0)
+    .with_buffers(dma_rx_buf, dma_tx_buf)
+    .into_async();
+
+    let spi_mutex = SPI_BUS.init(Mutex::new(spi_bus));
+
+    recover_i2c_bus(&mut res.sda, &mut res.scl).await;
+
+    let i2c_bus = I2c::new(
+        res.i2c0,
+        I2cConfig::default().with_frequency(Rate::from_khz(400)),
+    )
+    .expect("I2C0 init")
+    .with_sda(res.sda)
+    .with_scl(res.scl)
+    .into_async();
+
+    let i2c_mutex = I2C_BUS.init(Mutex::new(i2c_bus));
+
+    let rmt = Rmt::new(res.rmt, Rate::from_mhz(80))
+        .expect("RMT init")
+        .into_async();
+
+    BoardPeripherals {
+        power: PowerHold { power_on },
+        display: DisplayDevice {
+            spi: SpiDevice::new(spi_mutex, tft_cs),
+            dc: Output::new(res.tft_dc, Level::Low, OutputConfig::default()),
+            rst: Output::new(res.tft_rst, Level::High, OutputConfig::default()),
+            bl: res.tft_bl,
+            ledc: res.ledc,
+        },
+        cc1101: Cc1101Device {
+            spi: SpiDevice::new(spi_mutex, cc_cs),
+            gdo0_pin: res.cc_gdo0,
+            gdo2: Input::new(res.cc_gdo2, InputConfig::default().with_pull(Pull::None)),
+            sw1: Output::new(res.cc_sw1, Level::High, OutputConfig::default()),
+            sw0: Output::new(res.cc_sw0, Level::High, OutputConfig::default()),
+        },
+        sdcard: SdCardDevice {
+            spi: SpiDevice::new(spi_mutex, sd_cs),
+        },
+        pn532: Pn532Device {
+            i2c: I2cDevice::new(i2c_mutex),
+            irq: Input::new(res.pn532_irq, InputConfig::default().with_pull(Pull::Up)),
+            rst: Output::new(res.pn532_rst, Level::High, OutputConfig::default()),
+        },
+        power_gauge: PowerGaugeDevices {
+            pmic: I2cDevice::new(i2c_mutex),
+            gauge: I2cDevice::new(i2c_mutex),
+        },
+        encoder: EncoderInputs {
+            ina: Input::new(res.enc_a, InputConfig::default().with_pull(Pull::Up)),
+            inb: Input::new(res.enc_b, InputConfig::default().with_pull(Pull::Up)),
+            key: Input::new(res.enc_key, InputConfig::default().with_pull(Pull::Up)),
+            back: Input::new(res.back_btn, InputConfig::default().with_pull(Pull::Up)),
+        },
+        rmt: RmtChannels {
+            ir_tx: rmt.channel0,
+            cc1101_tx: rmt.channel1,
+            rgb_led_tx: rmt.channel2,
+            ir_rx: rmt.channel4,
+            cc1101_rx: rmt.channel5,
+            ir_tx_pin: res.ir_tx,
+            ir_rx_pin: res.ir_rx,
+            rgb_led_pin: res.rgb_led,
+        },
+    }
+}

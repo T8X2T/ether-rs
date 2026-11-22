@@ -1,0 +1,6 @@
+/target
+*.bin
+*.elf
+.DS_Store
+.vscode
+.idea
