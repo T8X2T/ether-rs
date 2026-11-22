@@ -1,5 +1,6 @@
 use heapless::Vec;
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuId {
     Root,
@@ -16,7 +17,7 @@ pub enum MenuId {
 impl MenuId {
     pub const fn title(self) -> &'static str {
         match self {
-            Self::Root => "BRUCE // ETHER-RS",
+            Self::Root => "ETHER-RS // HAL P1",
             Self::SubGhz => "Sub-GHz",
             Self::Infrared => "Infrared",
             Self::Nfc => "RFID / NFC",
@@ -29,6 +30,7 @@ impl MenuId {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuAction {
     OpenSubmenu(MenuId),
@@ -60,6 +62,7 @@ pub enum MenuAction {
 pub struct OptionItem {
     pub label: &'static str,
     pub action: MenuAction,
+    #[allow(dead_code)]
     pub enabled: bool,
 }
 
@@ -94,14 +97,11 @@ pub fn build_menu(id: MenuId) -> OptionList<8> {
     let mut list = OptionList::new(id.title());
     match id {
         MenuId::Root => {
-            list.push("Sub-GHz", MenuAction::OpenSubmenu(MenuId::SubGhz))
-                .push("Infrared", MenuAction::OpenSubmenu(MenuId::Infrared))
-                .push("RFID / NFC", MenuAction::OpenSubmenu(MenuId::Nfc))
-                .push("Wi-Fi", MenuAction::OpenSubmenu(MenuId::Wifi))
-                .push("BLE", MenuAction::OpenSubmenu(MenuId::Ble))
-                .push("USB HID", MenuAction::OpenSubmenu(MenuId::UsbHid))
-                .push("Files (SD)", MenuAction::OpenSubmenu(MenuId::Files))
-                .push("Config / Info", MenuAction::OpenSubmenu(MenuId::Config));
+            // Phase 1 Core HAL verification menu.
+            list.push("Battery & PMIC", MenuAction::ConfigBatteryPmic)
+                .push("LED Color / Bright", MenuAction::ConfigLedBrightness)
+                .push("Device Info & I/O", MenuAction::ConfigDeviceInfo)
+                .push("Deep Sleep (GPIO6)", MenuAction::ConfigDeepSleep);
         }
         MenuId::SubGhz => {
             list.push("Read / Sniff", MenuAction::SubGhzRead)
@@ -137,9 +137,9 @@ pub fn build_menu(id: MenuId) -> OptionList<8> {
         }
         MenuId::Config => {
             list.push("Battery & PMIC", MenuAction::ConfigBatteryPmic)
-                .push("LED Brightness", MenuAction::ConfigLedBrightness)
-                .push("Device Info", MenuAction::ConfigDeviceInfo)
-                .push("Deep Sleep", MenuAction::ConfigDeepSleep);
+                .push("LED Color / Bright", MenuAction::ConfigLedBrightness)
+                .push("Device Info & I/O", MenuAction::ConfigDeviceInfo)
+                .push("Deep Sleep (GPIO6)", MenuAction::ConfigDeepSleep);
         }
     }
     list
@@ -175,6 +175,7 @@ impl MenuNavigator {
         self.list.items[idx]
     }
 
+    #[allow(dead_code)]
     pub fn enter_submenu(&mut self, id: MenuId) {
         let _ = self.stack.push((self.current, self.selected));
         self.current = id;
@@ -201,10 +202,10 @@ mod tests {
     fn option_list_builder_and_navigator() {
         let mut nav = MenuNavigator::new();
         assert_eq!(nav.current, MenuId::Root);
-        assert_eq!(nav.list.as_slice().len(), 8);
+        assert_eq!(nav.list.as_slice().len(), 4);
 
         nav.move_by(-1);
-        assert_eq!(nav.selected_item().label, "Config / Info");
+        assert_eq!(nav.selected_item().label, "Deep Sleep (GPIO6)");
 
         nav.enter_submenu(MenuId::Config);
         assert_eq!(nav.current, MenuId::Config);
@@ -212,11 +213,11 @@ mod tests {
         assert_eq!(nav.selected_item().label, "Battery & PMIC");
 
         nav.move_by(1);
-        assert_eq!(nav.selected_item().label, "LED Brightness");
+        assert_eq!(nav.selected_item().label, "LED Color / Bright");
 
         assert!(nav.pop());
         assert_eq!(nav.current, MenuId::Root);
-        assert_eq!(nav.selected, 7);
+        assert_eq!(nav.selected, 3);
 
         let wifi = build_menu(MenuId::Wifi);
         assert_eq!(wifi.as_slice().len(), 1);

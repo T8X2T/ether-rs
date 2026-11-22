@@ -7,6 +7,7 @@ const KNOB_DIR: [i8; 16] = [
     0, 1, -1, 0, // old = 3
 ];
 
+#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputEvent {
     EncoderStep(i8),

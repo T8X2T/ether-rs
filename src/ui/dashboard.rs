@@ -1,10 +1,14 @@
+use crate::hal::led::LedPreset;
 #[cfg(target_arch = "xtensa")]
 use core::fmt::Write;
 use crate::modules::{
+    ble::advert::BleScanTable,
     ir::protocols::IrFrame,
     nfc::protocols::NfcDeviceType,
     rf::protocols::DecodedSubGhz,
+    wifi::scan::WifiApTable,
 };
+use crate::storage::sd_browser::{DirEntry, DirPage, EtherFolder};
 #[cfg(target_arch = "xtensa")]
 use crate::hal::display::{SCREEN_HEIGHT, SCREEN_WIDTH, STRIP_HEIGHT, St7789};
 #[cfg(target_arch = "xtensa")]
@@ -15,23 +19,36 @@ use embedded_graphics::{
     primitives::{Line, PrimitiveStyle, Rectangle},
     text::Text,
 };
-use heapless::{Deque, Vec};
-#[cfg(target_arch = "xtensa")]
-use heapless::String;
+use heapless::{Deque, String, Vec};
 
 use super::menu::{MenuAction, MenuId, MenuNavigator};
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActiveView {
     Menu,
     SubGhzLive,
     SubGhzAnalyzer,
     IrLive,
+    IrTvBGone,
     NfcLive,
+    WifiScan,
+    BleLive { advert_mode: bool },
+    UsbDucky,
+    FileBrowser(EtherFolder),
     BatteryPmic,
     DeviceInfo,
 }
 
+fn wrap_index(idx: &mut usize, len: usize, delta: i8) {
+    if len == 0 {
+        *idx = 0;
+        return;
+    }
+    *idx = (*idx as isize + delta as isize).rem_euclid(len as isize) as usize;
+}
+
+#[allow(dead_code)]
 pub struct DashboardState {
     pub nav: MenuNavigator,
     pub active_view: ActiveView,
@@ -41,8 +58,24 @@ pub struct DashboardState {
     pub pulse_count: u32,
     pub last_decoded: Option<DecodedSubGhz>,
     pub last_ir: Option<IrFrame>,
+    pub tvbgone_sent: u8,
+    pub tvbgone_total: u8,
+    pub tvbgone_proto: &'static str,
+    pub tvbgone_running: bool,
     pub last_nfc_type: Option<NfcDeviceType>,
     pub last_nfc_uid: Vec<u8, 10>,
+    pub wifi_aps: WifiApTable<16>,
+    pub wifi_selected: usize,
+    pub ble_devices: BleScanTable<16>,
+    pub ble_selected: usize,
+    pub ble_advert_count: u32,
+    pub ble_advert_label: &'static str,
+    pub ducky_script_name: String<32>,
+    pub ducky_reports_sent: u32,
+    pub ducky_lines: u16,
+    pub ducky_running: bool,
+    pub dir_page: DirPage,
+    pub dir_selected: usize,
     pub analyzer_rssi: [i16; 7],
     pub analyzer_peak_idx: usize,
     pub analyzer_peak_dbm: i16,
@@ -51,7 +84,9 @@ pub struct DashboardState {
     pub battery_ma: i16,
     pub battery_charging: bool,
     pub sd_mounted: bool,
-    pub led_brightness_pct: u8,
+    pub led_preset: LedPreset,
+    pub encoder_ticks: i32,
+    pub last_input_label: &'static str,
     pub sleep_countdown: Option<u8>,
     pub dirty_status: bool,
     pub dirty_body: bool,
@@ -70,8 +105,30 @@ impl DashboardState {
             pulse_count: 0,
             last_decoded: None,
             last_ir: None,
+            tvbgone_sent: 0,
+            tvbgone_total: 0,
+            tvbgone_proto: "Ready",
+            tvbgone_running: false,
             last_nfc_type: None,
             last_nfc_uid: Vec::new(),
+            wifi_aps: WifiApTable::new(),
+            wifi_selected: 0,
+            ble_devices: BleScanTable::new(),
+            ble_selected: 0,
+            ble_advert_count: 0,
+            ble_advert_label: "iBeacon / SwiftPair",
+            ducky_script_name: String::new(),
+            ducky_reports_sent: 0,
+            ducky_lines: 0,
+            ducky_running: false,
+            dir_page: DirPage {
+                folder: EtherFolder::SubGhz,
+                entries: Vec::new(),
+                page: 0,
+                page_size: 16,
+                total_entries: 0,
+            },
+            dir_selected: 0,
             analyzer_rssi: [-120; 7],
             analyzer_peak_idx: 4,
             analyzer_peak_dbm: -120,
@@ -80,13 +137,16 @@ impl DashboardState {
             battery_ma: 0,
             battery_charging: false,
             sd_mounted: false,
-            led_brightness_pct: 25,
+            led_preset: LedPreset::Teal25,
+            encoder_ticks: 0,
+            last_input_label: "READY",
             sleep_countdown: None,
             dirty_status: true,
             dirty_body: true,
         }
     }
 
+    #[allow(dead_code)]
     pub fn push_rssi(&mut self, rssi_dbm: i16) {
         if self.rssi_history.is_full() {
             let _ = self.rssi_history.pop_front();
@@ -97,12 +157,51 @@ impl DashboardState {
         }
     }
 
-    pub fn move_selection(&mut self, delta: i8) {
-        if self.active_view != ActiveView::Menu {
-            return;
+    #[allow(dead_code)]
+    pub fn set_dir_page(&mut self, page: DirPage) {
+        self.dir_page = page;
+        if self.dir_selected >= self.dir_page.entries.len() {
+            self.dir_selected = 0;
         }
-        self.nav.move_by(delta);
-        self.dirty_body = true;
+        if matches!(self.active_view, ActiveView::FileBrowser(_)) {
+            self.dirty_body = true;
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn selected_dir_entry(&self) -> Option<&DirEntry> {
+        self.dir_page.entries.get(self.dir_selected)
+    }
+
+    pub fn record_input(&mut self, delta: i8, label: &'static str) {
+        self.encoder_ticks = self.encoder_ticks.saturating_add(delta as i32);
+        self.last_input_label = label;
+        if self.active_view == ActiveView::DeviceInfo {
+            self.dirty_body = true;
+        }
+    }
+
+    pub fn move_selection(&mut self, delta: i8) {
+        self.record_input(delta, if delta > 0 { "ENC CW" } else { "ENC CCW" });
+        match self.active_view {
+            ActiveView::Menu => {
+                self.nav.move_by(delta);
+                self.dirty_body = true;
+            }
+            ActiveView::FileBrowser(_) => {
+                wrap_index(&mut self.dir_selected, self.dir_page.entries.len(), delta);
+                self.dirty_body = true;
+            }
+            ActiveView::WifiScan => {
+                wrap_index(&mut self.wifi_selected, self.wifi_aps.as_slice().len(), delta);
+                self.dirty_body = true;
+            }
+            ActiveView::BleLive { advert_mode: false } => {
+                wrap_index(&mut self.ble_selected, self.ble_devices.as_slice().len(), delta);
+                self.dirty_body = true;
+            }
+            _ => {}
+        }
     }
 
     pub fn select(&mut self) -> Option<MenuAction> {
@@ -137,11 +236,76 @@ impl DashboardState {
                 self.dirty_body = true;
                 Some(entry.action)
             }
+            MenuAction::IrTvBGone => {
+                self.active_view = ActiveView::IrTvBGone;
+                self.active_title = "IR TV-B-Gone";
+                self.tvbgone_sent = 0;
+                self.tvbgone_proto = "Starting";
+                self.tvbgone_running = true;
+                self.dirty_status = true;
+                self.dirty_body = true;
+                Some(entry.action)
+            }
             MenuAction::NfcReadTag | MenuAction::NfcMifareDump | MenuAction::NfcSaved => {
                 self.active_view = ActiveView::NfcLive;
                 self.active_title = "NFC Reader";
                 self.dirty_status = true;
                 self.dirty_body = true;
+                Some(entry.action)
+            }
+            MenuAction::WifiScanAps => {
+                self.active_view = ActiveView::WifiScan;
+                self.active_title = "Wi-Fi Scan";
+                self.wifi_aps.clear();
+                self.wifi_selected = 0;
+                self.dirty_status = true;
+                self.dirty_body = true;
+                Some(entry.action)
+            }
+            MenuAction::BleScan => {
+                self.active_view = ActiveView::BleLive { advert_mode: false };
+                self.active_title = "BLE Scan";
+                self.ble_devices.clear();
+                self.ble_selected = 0;
+                self.dirty_status = true;
+                self.dirty_body = true;
+                Some(entry.action)
+            }
+            MenuAction::BleAdvert => {
+                self.active_view = ActiveView::BleLive { advert_mode: true };
+                self.active_title = "BLE Advert";
+                self.ble_advert_count = 0;
+                self.ble_advert_label = "iBeacon / SwiftPair";
+                self.dirty_status = true;
+                self.dirty_body = true;
+                Some(entry.action)
+            }
+            MenuAction::UsbRunScript => {
+                self.active_view = ActiveView::UsbDucky;
+                self.active_title = "USB Ducky";
+                self.ducky_script_name.clear();
+                let _ = self.ducky_script_name.push_str("PAYLOAD.TXT");
+                self.ducky_reports_sent = 0;
+                self.ducky_lines = 0;
+                self.ducky_running = true;
+                self.dirty_status = true;
+                self.dirty_body = true;
+                Some(entry.action)
+            }
+            MenuAction::FilesSubghz => {
+                self.enter_file_browser(EtherFolder::SubGhz, "Files /subghz");
+                Some(entry.action)
+            }
+            MenuAction::FilesInfrared => {
+                self.enter_file_browser(EtherFolder::Infrared, "Files /infrared");
+                Some(entry.action)
+            }
+            MenuAction::FilesNfc => {
+                self.enter_file_browser(EtherFolder::Nfc, "Files /nfc");
+                Some(entry.action)
+            }
+            MenuAction::FilesScripts => {
+                self.enter_file_browser(EtherFolder::Scripts, "Files /scripts");
                 Some(entry.action)
             }
             MenuAction::ConfigBatteryPmic => {
@@ -159,17 +323,39 @@ impl DashboardState {
                 Some(entry.action)
             }
             MenuAction::ConfigLedBrightness => {
-                self.led_brightness_pct = match self.led_brightness_pct {
-                    0 => 25,
-                    25 => 50,
-                    50 => 100,
-                    _ => 0,
-                };
+                self.led_preset = self.led_preset.next();
                 self.dirty_body = true;
                 Some(entry.action)
             }
+            MenuAction::ConfigDeepSleep => Some(entry.action),
             other => Some(other),
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn enter_file_browser(&mut self, folder: EtherFolder, title: &'static str) {
+        self.active_view = ActiveView::FileBrowser(folder);
+        self.active_title = title;
+        self.dir_page.folder = folder;
+        self.dir_page.entries.clear();
+        self.dir_page.page = 0;
+        self.dir_page.total_entries = 0;
+        self.dir_selected = 0;
+        self.dirty_status = true;
+        self.dirty_body = true;
+    }
+
+    #[allow(dead_code)]
+    pub fn enter_ducky_view(&mut self, script_name: &str) {
+        self.active_view = ActiveView::UsbDucky;
+        self.active_title = "USB Ducky";
+        self.ducky_script_name.clear();
+        let _ = self.ducky_script_name.push_str(script_name);
+        self.ducky_reports_sent = 0;
+        self.ducky_lines = 0;
+        self.ducky_running = true;
+        self.dirty_status = true;
+        self.dirty_body = true;
     }
 
     pub fn back(&mut self) -> bool {
@@ -295,14 +481,13 @@ impl DashboardState {
                             .draw(display);
                     }
                     if matches!(entry.action, MenuAction::ConfigLedBrightness) {
-                        let mut pct: String<8> = String::new();
-                        let _ = write!(pct, "{}%", self.led_brightness_pct);
                         let st = if row == self.nav.selected {
                             text_sel
                         } else {
                             text_pri
                         };
-                        let _ = Text::new(&pct, Point::new(274, y + 14), st).draw(display);
+                        let _ = Text::new(self.led_preset.label(), Point::new(236, y + 14), st)
+                            .draw(display);
                     }
                 }
             }
@@ -439,6 +624,199 @@ impl DashboardState {
                         .draw(display);
                 }
             }
+            ActiveView::IrTvBGone => {
+                let mut hdr: String<40> = String::new();
+                let state_str = if self.tvbgone_running {
+                    "SWEEPING"
+                } else {
+                    "DONE"
+                };
+                let _ = write!(hdr, "TV-B-Gone: {} ({})", self.tvbgone_proto, state_str);
+                let _ = Text::new(&hdr, Point::new(14, 48), text_pri).draw(display);
+
+                let total = self.tvbgone_total.max(1) as i32;
+                let fill_w = (((self.tvbgone_sent as i32) * 290) / total).clamp(2, 290);
+                let _ = Rectangle::new(Point::new(14, 66), Size::new(292, 12))
+                    .into_styled(PrimitiveStyle::with_stroke(dim, 1))
+                    .draw(display);
+                let _ = Rectangle::new(Point::new(15, 67), Size::new(fill_w as u32, 10))
+                    .into_styled(PrimitiveStyle::with_fill(pri))
+                    .draw(display);
+
+                let mut prog: String<32> = String::new();
+                let _ = write!(prog, "Code: {} / {}", self.tvbgone_sent, self.tvbgone_total);
+                let _ = Text::new(&prog, Point::new(14, 102), text_sec).draw(display);
+                let _ = Text::new("[BACK: Abort]", Point::new(14, 134), text_sec).draw(display);
+            }
+            ActiveView::WifiScan => {
+                let aps = self.wifi_aps.as_slice();
+                let mut hdr: String<36> = String::new();
+                let _ = write!(hdr, "Wi-Fi APs: {} (ch 1/6/11)", aps.len());
+                let _ = Text::new(&hdr, Point::new(10, 36), text_pri).draw(display);
+                if aps.is_empty() {
+                    let _ = Text::new("Passive scan waiting...", Point::new(10, 66), text_sec)
+                        .draw(display);
+                } else {
+                    const ROWS: usize = 5;
+                    let start = if self.wifi_selected >= ROWS {
+                        self.wifi_selected + 1 - ROWS
+                    } else {
+                        0
+                    };
+                    for (idx, ap) in aps.iter().enumerate().skip(start).take(ROWS) {
+                        let y = 54 + ((idx - start) as i32 * 22);
+                        let rect = Rectangle::new(Point::new(8, y - 12), Size::new(304, 18));
+                        let st = if idx == self.wifi_selected {
+                            let _ = rect
+                                .into_styled(PrimitiveStyle::with_fill(pri))
+                                .draw(display);
+                            text_sel
+                        } else {
+                            text_sec
+                        };
+                        let name = if ap.hidden_ssid {
+                            "<hidden>"
+                        } else {
+                            ap.ssid.as_str()
+                        };
+                        let mut line: String<52> = String::new();
+                        let _ = write!(
+                            line,
+                            "{:<16} c{:02} {:>3} {}",
+                            &name[..name.len().min(16)],
+                            ap.channel,
+                            ap.rssi,
+                            ap.auth.as_str()
+                        );
+                        let _ = Text::new(&line, Point::new(12, y), st).draw(display);
+                    }
+                }
+            }
+            ActiveView::BleLive { advert_mode } => {
+                if advert_mode {
+                    let _ = Text::new("BLE Advertising Active", Point::new(14, 48), text_pri)
+                        .draw(display);
+                    let _ = Text::new(self.ble_advert_label, Point::new(14, 72), text_sec)
+                        .draw(display);
+                    let mut cnt: String<32> = String::new();
+                    let _ = write!(cnt, "PDUs Built: {}", self.ble_advert_count);
+                    let _ = Text::new(&cnt, Point::new(14, 96), text_sec).draw(display);
+                    let _ = Text::new("[BACK: Stop Advert]", Point::new(14, 134), text_sec)
+                        .draw(display);
+                } else {
+                    let devs = self.ble_devices.as_slice();
+                    let mut hdr: String<32> = String::new();
+                    let _ = write!(hdr, "BLE Devices: {}", devs.len());
+                    let _ = Text::new(&hdr, Point::new(10, 36), text_pri).draw(display);
+                    if devs.is_empty() {
+                        let _ = Text::new("Listening ADV_IND...", Point::new(10, 66), text_sec)
+                            .draw(display);
+                    } else {
+                        const ROWS: usize = 5;
+                        let start = if self.ble_selected >= ROWS {
+                            self.ble_selected + 1 - ROWS
+                        } else {
+                            0
+                        };
+                        for (idx, dev) in devs.iter().enumerate().skip(start).take(ROWS) {
+                            let y = 54 + ((idx - start) as i32 * 22);
+                            let rect = Rectangle::new(Point::new(8, y - 12), Size::new(304, 18));
+                            let st = if idx == self.ble_selected {
+                                let _ = rect
+                                    .into_styled(PrimitiveStyle::with_fill(pri))
+                                    .draw(display);
+                                text_sel
+                            } else {
+                                text_sec
+                            };
+                            let mut line: String<52> = String::new();
+                            let _ = write!(
+                                line,
+                                "{:02X}:{:02X}:{:02X} {:>3} {}",
+                                dev.mac[3],
+                                dev.mac[4],
+                                dev.mac[5],
+                                dev.rssi,
+                                if dev.name.is_empty() {
+                                    "<unnamed>"
+                                } else {
+                                    dev.name.as_str()
+                                }
+                            );
+                            let _ = Text::new(&line, Point::new(12, y), st).draw(display);
+                        }
+                    }
+                }
+            }
+            ActiveView::UsbDucky => {
+                let mut l1: String<48> = String::new();
+                let mut l2: String<40> = String::new();
+                let mut l3: String<40> = String::new();
+                let _ = write!(l1, "Script: {}", self.ducky_script_name);
+                let _ = write!(
+                    l2,
+                    "State : {}",
+                    if self.ducky_running { "RUNNING" } else { "IDLE" }
+                );
+                let _ = write!(
+                    l3,
+                    "Lines : {}  HID Reports: {}",
+                    self.ducky_lines, self.ducky_reports_sent
+                );
+                let _ = Text::new(&l1, Point::new(14, 48), text_pri).draw(display);
+                let _ = Text::new(&l2, Point::new(14, 72), text_chg).draw(display);
+                let _ = Text::new(&l3, Point::new(14, 96), text_sec).draw(display);
+                let _ = Text::new("[SEL: Run  BACK: Menu]", Point::new(14, 134), text_sec)
+                    .draw(display);
+            }
+            ActiveView::FileBrowser(folder) => {
+                let mut hdr: String<48> = String::new();
+                let _ = write!(
+                    hdr,
+                    "{}  Pg {}/{}",
+                    folder.full_path(),
+                    self.dir_page.page + 1,
+                    self.dir_page.total_pages()
+                );
+                let _ = Text::new(&hdr, Point::new(10, 36), text_pri).draw(display);
+                if self.dir_page.entries.is_empty() {
+                    let _ = Text::new("No files / SD unmounted", Point::new(10, 68), text_sec)
+                        .draw(display);
+                } else {
+                    const ROWS: usize = 5;
+                    let start = if self.dir_selected >= ROWS {
+                        self.dir_selected + 1 - ROWS
+                    } else {
+                        0
+                    };
+                    for (idx, item) in self
+                        .dir_page
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .skip(start)
+                        .take(ROWS)
+                    {
+                        let y = 54 + ((idx - start) as i32 * 22);
+                        let rect = Rectangle::new(Point::new(8, y - 12), Size::new(304, 18));
+                        let st = if idx == self.dir_selected {
+                            let _ = rect
+                                .into_styled(PrimitiveStyle::with_fill(pri))
+                                .draw(display);
+                            text_sel
+                        } else {
+                            text_sec
+                        };
+                        let mut line: String<52> = String::new();
+                        if item.is_dir {
+                            let _ = write!(line, "[D] {}", item.name);
+                        } else {
+                            let _ = write!(line, "{} ({}B)", item.name, item.size_bytes);
+                        }
+                        let _ = Text::new(&line, Point::new(12, y), st).draw(display);
+                    }
+                }
+            }
             ActiveView::BatteryPmic => {
                 let mut line1: String<40> = String::new();
                 let mut line2: String<40> = String::new();
@@ -457,13 +835,21 @@ impl DashboardState {
                 let _ = Text::new(chg_str, Point::new(14, 114), text_chg).draw(display);
             }
             ActiveView::DeviceInfo => {
-                let _ = Text::new("Board : LilyGO T-Embed CC1101", Point::new(14, 48), text_pri)
+                let _ = Text::new("Board : LilyGO T-Embed CC1101", Point::new(14, 44), text_pri)
                     .draw(display);
-                let _ = Text::new("MCU   : ESP32-S3 (no_std Rust)", Point::new(14, 70), text_sec)
+                let _ = Text::new("MCU   : ESP32-S3 | ST7789 320x170", Point::new(14, 66), text_sec)
                     .draw(display);
-                let _ = Text::new("RF    : CC1101 + RMT CH1/CH6", Point::new(14, 92), text_sec)
-                    .draw(display);
-                let _ = Text::new("NFC/IR: PN532 I2C + RMT CH0/CH4", Point::new(14, 114), text_sec)
+                let mut led_line: String<40> = String::new();
+                let _ = write!(led_line, "LED   : 8x WS2812B ({})", self.led_preset.label());
+                let _ = Text::new(&led_line, Point::new(14, 88), text_sec).draw(display);
+                let mut io_line: String<44> = String::new();
+                let _ = write!(
+                    io_line,
+                    "Input : {} (ticks: {})",
+                    self.last_input_label, self.encoder_ticks
+                );
+                let _ = Text::new(&io_line, Point::new(14, 110), text_chg).draw(display);
+                let _ = Text::new("Power : GPIO15 HOLD | GPIO6 Sleep", Point::new(14, 134), text_sec)
                     .draw(display);
             }
         }
@@ -481,10 +867,10 @@ mod tests {
         assert_eq!(dash.nav.selected, 0);
 
         dash.move_selection(-1);
-        assert_eq!(dash.nav.selected, 7);
-        assert_eq!(dash.nav.selected_item().label, "Config / Info");
+        assert_eq!(dash.nav.selected, 3);
+        assert_eq!(dash.nav.selected_item().label, "Deep Sleep (GPIO6)");
 
-        assert_eq!(dash.select(), None);
+        dash.nav.enter_submenu(MenuId::Config);
         assert_eq!(dash.nav.current, MenuId::Config);
         assert_eq!(dash.nav.selected, 0);
 
@@ -497,8 +883,25 @@ mod tests {
 
         assert!(dash.back());
         assert_eq!(dash.nav.current, MenuId::Root);
-        assert_eq!(dash.nav.selected, 7);
+        assert_eq!(dash.nav.selected, 3);
         assert!(!dash.back());
+    }
+
+    #[test]
+    fn led_preset_cycles_through_all_colors() {
+        let mut dash = DashboardState::new();
+        assert_eq!(dash.led_preset, LedPreset::Teal25);
+        dash.move_selection(1);
+        assert_eq!(dash.select(), Some(MenuAction::ConfigLedBrightness));
+        assert_eq!(dash.led_preset, LedPreset::Purple25);
+        assert_eq!(dash.select(), Some(MenuAction::ConfigLedBrightness));
+        assert_eq!(dash.led_preset, LedPreset::Amber25);
+        assert_eq!(dash.select(), Some(MenuAction::ConfigLedBrightness));
+        assert_eq!(dash.led_preset, LedPreset::White25);
+        assert_eq!(dash.select(), Some(MenuAction::ConfigLedBrightness));
+        assert_eq!(dash.led_preset, LedPreset::Off);
+        assert_eq!(dash.select(), Some(MenuAction::ConfigLedBrightness));
+        assert_eq!(dash.led_preset, LedPreset::Teal25);
     }
 
     #[test]
@@ -510,5 +913,53 @@ mod tests {
         assert_eq!(dash.rssi_history.len(), 64);
         assert_eq!(dash.rssi_history.front().copied(), Some(-94));
         assert_eq!(dash.rssi_history.back().copied(), Some(-31));
+    }
+
+    #[test]
+    fn interactive_views_select_scroll_and_back() {
+        let mut dash = DashboardState::new();
+        dash.nav.enter_submenu(MenuId::Wifi);
+        assert_eq!(dash.select(), Some(MenuAction::WifiScanAps));
+        assert_eq!(dash.active_view, ActiveView::WifiScan);
+        assert!(dash.back());
+        assert_eq!(dash.active_view, ActiveView::Menu);
+        assert!(dash.back());
+
+        dash.nav.enter_submenu(MenuId::Ble);
+        assert_eq!(dash.select(), Some(MenuAction::BleScan));
+        assert_eq!(dash.active_view, ActiveView::BleLive { advert_mode: false });
+        assert!(dash.back());
+        dash.move_selection(1);
+        assert_eq!(dash.select(), Some(MenuAction::BleAdvert));
+        assert_eq!(dash.active_view, ActiveView::BleLive { advert_mode: true });
+        assert!(dash.back());
+        assert!(dash.back());
+
+        dash.nav.enter_submenu(MenuId::UsbHid);
+        assert_eq!(dash.select(), Some(MenuAction::UsbRunScript));
+        assert_eq!(dash.active_view, ActiveView::UsbDucky);
+        assert!(dash.back());
+        assert!(dash.back());
+
+        dash.nav.enter_submenu(MenuId::Files);
+        dash.move_selection(3);
+        assert_eq!(dash.select(), Some(MenuAction::FilesScripts));
+        assert_eq!(dash.active_view, ActiveView::FileBrowser(EtherFolder::Scripts));
+        let mut entries = Vec::new();
+        let _ = entries.push(DirEntry::new("A.TXT", false, 10).unwrap());
+        let _ = entries.push(DirEntry::new("B.TXT", false, 20).unwrap());
+        dash.set_dir_page(DirPage {
+            folder: EtherFolder::Scripts,
+            entries,
+            page: 0,
+            page_size: 16,
+            total_entries: 2,
+        });
+        dash.move_selection(1);
+        assert_eq!(dash.selected_dir_entry().unwrap().name.as_str(), "B.TXT");
+        dash.enter_ducky_view("B.TXT");
+        assert_eq!(dash.active_view, ActiveView::UsbDucky);
+        assert_eq!(dash.ducky_script_name.as_str(), "B.TXT");
+        assert!(dash.back());
     }
 }

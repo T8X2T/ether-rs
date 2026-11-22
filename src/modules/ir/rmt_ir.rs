@@ -1,3 +1,4 @@
+#[cfg(target_arch = "xtensa")]
 use super::protocols::{IrFrame, IrProtocol, decode_ir, encode_ir};
 #[cfg(target_arch = "xtensa")]
 use esp_hal::{
@@ -9,6 +10,7 @@ use esp_hal::{
         RxChannelCreator, Tx, TxChannelAsync, TxChannelConfig, TxChannelCreator,
     },
 };
+#[cfg(target_arch = "xtensa")]
 use heapless::Vec;
 
 pub const MAX_IR_TIMINGS: usize = 256;
@@ -113,6 +115,7 @@ impl IrTransceiver {
             .await
     }
 
+    #[allow(dead_code)]
     pub async fn transmit_nec(&mut self, address: u16, command: u8) -> Result<(), esp_hal::rmt::Error> {
         let protocol = if address <= 0xFF {
             IrProtocol::Nec

@@ -17,6 +17,7 @@ use esp_hal::{
 };
 use static_cell::StaticCell;
 
+#[allow(dead_code)]
 pub const PN532_I2C_ADDR: u8 = 0x24;
 pub const BQ25896_I2C_ADDR: u8 = 0x6B;
 pub const BQ27220_I2C_ADDR: u8 = 0x55;
@@ -33,6 +34,7 @@ pub type SharedI2cDevice = I2cDevice<'static, CriticalSectionRawMutex, I2c<'stat
 pub static SPI_BUS: StaticCell<SharedSpiBus> = StaticCell::new();
 pub static I2C_BUS: StaticCell<SharedI2cBus> = StaticCell::new();
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RfBand {
     Mhz315,
@@ -46,6 +48,7 @@ pub struct DisplayDevice {
     pub bl: Output<'static>,
 }
 
+#[allow(dead_code)]
 pub struct Cc1101Device {
     pub spi: SharedSpiDevice,
     pub gdo0_pin: GPIO3<'static>,
@@ -54,10 +57,12 @@ pub struct Cc1101Device {
     pub sw0: Output<'static>,
 }
 
+#[allow(dead_code)]
 pub struct SdCardDevice {
     pub spi: SharedSpiDevice,
 }
 
+#[allow(dead_code)]
 pub struct Pn532Device {
     pub i2c: SharedI2cDevice,
     pub irq: Input<'static>,
@@ -77,12 +82,8 @@ pub struct EncoderInputs {
 }
 
 pub struct RmtChannels {
-    pub ir_tx: ChannelCreator<Async, 0>,
-    pub cc1101_tx: ChannelCreator<Async, 1>,
-    pub ir_rx: ChannelCreator<Async, 4>,
-    pub cc1101_rx: ChannelCreator<Async, 6>,
-    pub ir_tx_pin: GPIO2<'static>,
-    pub ir_rx_pin: GPIO1<'static>,
+    pub rgb_led_tx: ChannelCreator<Async, 0>,
+    pub rgb_led_pin: GPIO14<'static>,
 }
 
 pub struct PowerHold {
@@ -102,13 +103,15 @@ impl PowerHold {
 pub struct BoardPeripherals {
     pub power: PowerHold,
     pub display: DisplayDevice,
+    #[allow(dead_code)]
     pub cc1101: Cc1101Device,
+    #[allow(dead_code)]
     pub sdcard: SdCardDevice,
+    #[allow(dead_code)]
     pub pn532: Pn532Device,
     pub power_gauge: PowerGaugeDevices,
     pub encoder: EncoderInputs,
     pub rmt: RmtChannels,
-    pub rgb_led: Output<'static>,
 }
 
 pub struct BoardResources {
@@ -137,7 +140,9 @@ pub struct BoardResources {
     pub back_btn: GPIO6<'static>,
     pub power_on: GPIO15<'static>,
     pub rmt: RMT<'static>,
+    #[allow(dead_code)]
     pub ir_tx: GPIO2<'static>,
+    #[allow(dead_code)]
     pub ir_rx: GPIO1<'static>,
     pub rgb_led: GPIO14<'static>,
 }
@@ -177,6 +182,8 @@ pub async fn recover_i2c_bus(sda_pin: &mut GPIO8<'static>, scl_pin: &mut GPIO18<
 
 pub async fn init_board(mut res: BoardResources) -> BoardPeripherals {
     let power_on = Output::new(res.power_on, Level::High, OutputConfig::default());
+    // Allow GPIO15 (BOARD_PWR_EN) rail to settle (>= 20 ms per architecture spec) before peripherals and LEDs.
+    Timer::after_millis(20).await;
     let tft_bl = Output::new(res.tft_bl, Level::Low, OutputConfig::default());
 
     let tft_cs = Output::new(res.tft_cs, Level::High, OutputConfig::default());
@@ -254,13 +261,8 @@ pub async fn init_board(mut res: BoardResources) -> BoardPeripherals {
             back: Input::new(res.back_btn, InputConfig::default().with_pull(Pull::Up)),
         },
         rmt: RmtChannels {
-            ir_tx: rmt.channel0,
-            cc1101_tx: rmt.channel1,
-            ir_rx: rmt.channel4,
-            cc1101_rx: rmt.channel6,
-            ir_tx_pin: res.ir_tx,
-            ir_rx_pin: res.ir_rx,
+            rgb_led_tx: rmt.channel0,
+            rgb_led_pin: res.rgb_led,
         },
-        rgb_led: Output::new(res.rgb_led, Level::Low, OutputConfig::default()),
     }
 }

@@ -3,7 +3,6 @@ pub mod board;
 #[cfg(target_arch = "xtensa")]
 pub mod display;
 pub mod input;
-#[cfg(target_arch = "xtensa")]
 pub mod led;
 #[cfg(target_arch = "xtensa")]
 pub mod power;

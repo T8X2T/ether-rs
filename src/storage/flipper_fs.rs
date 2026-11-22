@@ -1,11 +1,15 @@
 use core::fmt::Write;
 #[cfg(target_arch = "xtensa")]
+use super::sd_browser::{DirPage, EtherFolder, SdBrowser};
+#[cfg(target_arch = "xtensa")]
 use crate::hal::board::{SdCardDevice, SharedSpiDevice};
 use crate::modules::{
     ir::protocols::{IrFrame, IrProtocol},
     nfc::protocols::{NfcDeviceType, NfcDump},
     rf::protocols::{DecodedSubGhz, SubGhzProtocol},
 };
+#[cfg(target_arch = "xtensa")]
+use crate::modules::usb::ducky::{DuckyEvent, DuckyParser};
 #[cfg(target_arch = "xtensa")]
 use embassy_futures::block_on;
 #[cfg(target_arch = "xtensa")]
@@ -569,6 +573,74 @@ impl StorageManager {
         }
 
         Ok(out)
+    }
+
+    pub fn list_ether_folder(
+        &mut self,
+        folder: EtherFolder,
+        page: usize,
+        page_size: usize,
+    ) -> Result<DirPage, StorageError> {
+        let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
+        let root = volume.open_root_dir()?;
+        let ether = root.open_dir("ether")?;
+        let dir = ether.open_dir(folder.dir_name())?;
+
+        let mut browser = SdBrowser::new(folder);
+        let allowed = folder.default_ext();
+        let mut name_buf: String<64> = String::new();
+        dir.iterate_dir(|entry| {
+            name_buf.clear();
+            let _ = write!(name_buf, "{}", entry.name);
+            browser.push_filtered(
+                name_buf.as_str(),
+                entry.attributes.is_directory(),
+                entry.size,
+                allowed,
+            );
+            core::ops::ControlFlow::Continue(())
+        })?;
+        browser.finalize_sorted();
+        Ok(browser.page(page, page_size))
+    }
+
+    pub fn stream_ducky_script<F: FnMut(DuckyEvent)>(
+        &mut self,
+        filename: &str,
+        mut on_event: F,
+    ) -> Result<u16, StorageError> {
+        let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
+        let root = volume.open_root_dir()?;
+        let ether = root.open_dir("ether")?;
+        let scripts = ether.open_dir("scripts")?;
+        let file = scripts.open_file_in_dir(filename, Mode::ReadOnly)?;
+
+        let mut parser = DuckyParser::new();
+        let mut buf = [0u8; 128];
+        let mut line: String<160> = String::new();
+        let mut lines_executed: u16 = 0;
+
+        while !file.is_eof() {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            for &b in &buf[..n] {
+                if b == b'\n' {
+                    if parser.parse_line_with(line.as_str(), &mut on_event).is_ok() {
+                        lines_executed = lines_executed.saturating_add(1);
+                    }
+                    line.clear();
+                } else if b != b'\r' {
+                    let _ = line.push(b as char);
+                }
+            }
+        }
+        if !line.is_empty() && parser.parse_line_with(line.as_str(), &mut on_event).is_ok() {
+            lines_executed = lines_executed.saturating_add(1);
+        }
+
+        Ok(lines_executed)
     }
 }
 
