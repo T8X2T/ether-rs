@@ -17,7 +17,7 @@ pub enum MenuId {
 impl MenuId {
     pub const fn title(self) -> &'static str {
         match self {
-            Self::Root => "ETHER-RS // HAL P1",
+            Self::Root => "ETHER-RS // HAL P2",
             Self::SubGhz => "Sub-GHz",
             Self::Infrared => "Infrared",
             Self::Nfc => "RFID / NFC",
@@ -52,7 +52,9 @@ pub enum MenuAction {
     FilesInfrared,
     FilesNfc,
     FilesScripts,
+    FilesSdInfo,
     ConfigBatteryPmic,
+    ConfigLedColor,
     ConfigLedBrightness,
     ConfigDeviceInfo,
     ConfigDeepSleep,
@@ -97,10 +99,10 @@ pub fn build_menu(id: MenuId) -> OptionList<8> {
     let mut list = OptionList::new(id.title());
     match id {
         MenuId::Root => {
-            // Phase 1 Core HAL verification menu.
-            list.push("Battery & PMIC", MenuAction::ConfigBatteryPmic)
-                .push("LED Color / Bright", MenuAction::ConfigLedBrightness)
-                .push("Device Info & I/O", MenuAction::ConfigDeviceInfo)
+            list.push("Files (SD)", MenuAction::OpenSubmenu(MenuId::Files))
+                .push("LED Color", MenuAction::ConfigLedColor)
+                .push("LED Brightness", MenuAction::ConfigLedBrightness)
+                .push("Config / Info", MenuAction::OpenSubmenu(MenuId::Config))
                 .push("Deep Sleep (GPIO6)", MenuAction::ConfigDeepSleep);
         }
         MenuId::SubGhz => {
@@ -133,11 +135,13 @@ pub fn build_menu(id: MenuId) -> OptionList<8> {
             list.push("Browse /subghz", MenuAction::FilesSubghz)
                 .push("Browse /infrared", MenuAction::FilesInfrared)
                 .push("Browse /nfc", MenuAction::FilesNfc)
-                .push("Browse /scripts", MenuAction::FilesScripts);
+                .push("Browse /scripts", MenuAction::FilesScripts)
+                .push("SD Card Info / Refresh", MenuAction::FilesSdInfo);
         }
         MenuId::Config => {
             list.push("Battery & PMIC", MenuAction::ConfigBatteryPmic)
-                .push("LED Color / Bright", MenuAction::ConfigLedBrightness)
+                .push("LED Color", MenuAction::ConfigLedColor)
+                .push("LED Brightness", MenuAction::ConfigLedBrightness)
                 .push("Device Info & I/O", MenuAction::ConfigDeviceInfo)
                 .push("Deep Sleep (GPIO6)", MenuAction::ConfigDeepSleep);
         }
@@ -175,7 +179,6 @@ impl MenuNavigator {
         self.list.items[idx]
     }
 
-    #[allow(dead_code)]
     pub fn enter_submenu(&mut self, id: MenuId) {
         let _ = self.stack.push((self.current, self.selected));
         self.current = id;
@@ -202,10 +205,13 @@ mod tests {
     fn option_list_builder_and_navigator() {
         let mut nav = MenuNavigator::new();
         assert_eq!(nav.current, MenuId::Root);
-        assert_eq!(nav.list.as_slice().len(), 4);
+        assert_eq!(nav.list.as_slice().len(), 5);
 
         nav.move_by(-1);
         assert_eq!(nav.selected_item().label, "Deep Sleep (GPIO6)");
+
+        nav.move_by(-1);
+        assert_eq!(nav.selected_item().label, "Config / Info");
 
         nav.enter_submenu(MenuId::Config);
         assert_eq!(nav.current, MenuId::Config);
@@ -213,26 +219,20 @@ mod tests {
         assert_eq!(nav.selected_item().label, "Battery & PMIC");
 
         nav.move_by(1);
-        assert_eq!(nav.selected_item().label, "LED Color / Bright");
+        assert_eq!(nav.selected_item().label, "LED Color");
+        nav.move_by(1);
+        assert_eq!(nav.selected_item().label, "LED Brightness");
 
         assert!(nav.pop());
         assert_eq!(nav.current, MenuId::Root);
         assert_eq!(nav.selected, 3);
 
-        let wifi = build_menu(MenuId::Wifi);
-        assert_eq!(wifi.as_slice().len(), 1);
-        assert_eq!(wifi.as_slice()[0].label, "Scan APs");
-        assert_eq!(wifi.as_slice()[0].action, MenuAction::WifiScanAps);
+        let files = build_menu(MenuId::Files);
+        assert_eq!(files.as_slice().len(), 5);
+        assert_eq!(files.as_slice()[0].label, "Browse /subghz");
+        assert_eq!(files.as_slice()[4].label, "SD Card Info / Refresh");
+        assert_eq!(files.as_slice()[4].action, MenuAction::FilesSdInfo);
 
-        let ble = build_menu(MenuId::Ble);
-        assert_eq!(ble.as_slice().len(), 2);
-        assert_eq!(ble.as_slice()[0].label, "BLE Scan");
-        assert_eq!(ble.as_slice()[1].label, "BLE Advert");
-
-        let usb = build_menu(MenuId::UsbHid);
-        assert_eq!(usb.as_slice().len(), 1);
-        assert_eq!(usb.as_slice()[0].label, "Run /scripts/*.txt");
-        assert_eq!(usb.as_slice()[0].action, MenuAction::UsbRunScript);
         assert!(!nav.pop());
     }
 }

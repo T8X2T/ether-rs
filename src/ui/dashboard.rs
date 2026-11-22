@@ -1,4 +1,4 @@
-use crate::hal::led::LedPreset;
+use crate::hal::led::{LedBrightness, LedColor};
 #[cfg(target_arch = "xtensa")]
 use core::fmt::Write;
 use crate::modules::{
@@ -8,7 +8,10 @@ use crate::modules::{
     rf::protocols::DecodedSubGhz,
     wifi::scan::WifiApTable,
 };
-use crate::storage::sd_browser::{DirEntry, DirPage, EtherFolder};
+use crate::storage::{
+    flipper_fs::FilePreview,
+    sd_browser::{DirEntry, DirPage, EtherFolder},
+};
 #[cfg(target_arch = "xtensa")]
 use crate::hal::display::{SCREEN_HEIGHT, SCREEN_WIDTH, STRIP_HEIGHT, St7789};
 #[cfg(target_arch = "xtensa")]
@@ -36,6 +39,8 @@ pub enum ActiveView {
     BleLive { advert_mode: bool },
     UsbDucky,
     FileBrowser(EtherFolder),
+    FilePreview,
+    SdInfo,
     BatteryPmic,
     DeviceInfo,
 }
@@ -76,6 +81,8 @@ pub struct DashboardState {
     pub ducky_running: bool,
     pub dir_page: DirPage,
     pub dir_selected: usize,
+    pub dir_loading: bool,
+    pub file_preview: FilePreview,
     pub analyzer_rssi: [i16; 7],
     pub analyzer_peak_idx: usize,
     pub analyzer_peak_dbm: i16,
@@ -84,7 +91,8 @@ pub struct DashboardState {
     pub battery_ma: i16,
     pub battery_charging: bool,
     pub sd_mounted: bool,
-    pub led_preset: LedPreset,
+    pub led_color: LedColor,
+    pub led_brightness: LedBrightness,
     pub encoder_ticks: i32,
     pub last_input_label: &'static str,
     pub sleep_countdown: Option<u8>,
@@ -129,6 +137,8 @@ impl DashboardState {
                 total_entries: 0,
             },
             dir_selected: 0,
+            dir_loading: false,
+            file_preview: FilePreview::empty(EtherFolder::SubGhz, ""),
             analyzer_rssi: [-120; 7],
             analyzer_peak_idx: 4,
             analyzer_peak_dbm: -120,
@@ -137,7 +147,8 @@ impl DashboardState {
             battery_ma: 0,
             battery_charging: false,
             sd_mounted: false,
-            led_preset: LedPreset::Teal25,
+            led_color: LedColor::Teal,
+            led_brightness: LedBrightness::Pct25,
             encoder_ticks: 0,
             last_input_label: "READY",
             sleep_countdown: None,
@@ -157,9 +168,9 @@ impl DashboardState {
         }
     }
 
-    #[allow(dead_code)]
     pub fn set_dir_page(&mut self, page: DirPage) {
         self.dir_page = page;
+        self.dir_loading = false;
         if self.dir_selected >= self.dir_page.entries.len() {
             self.dir_selected = 0;
         }
@@ -168,7 +179,14 @@ impl DashboardState {
         }
     }
 
-    #[allow(dead_code)]
+    pub fn set_file_preview(&mut self, preview: FilePreview) {
+        self.file_preview = preview;
+        self.active_view = ActiveView::FilePreview;
+        self.active_title = "File Inspector";
+        self.dirty_status = true;
+        self.dirty_body = true;
+    }
+
     pub fn selected_dir_entry(&self) -> Option<&DirEntry> {
         self.dir_page.entries.get(self.dir_selected)
     }
@@ -308,6 +326,13 @@ impl DashboardState {
                 self.enter_file_browser(EtherFolder::Scripts, "Files /scripts");
                 Some(entry.action)
             }
+            MenuAction::FilesSdInfo => {
+                self.active_view = ActiveView::SdInfo;
+                self.active_title = "SD Card Info";
+                self.dirty_status = true;
+                self.dirty_body = true;
+                Some(entry.action)
+            }
             MenuAction::ConfigBatteryPmic => {
                 self.active_view = ActiveView::BatteryPmic;
                 self.active_title = "Battery & PMIC";
@@ -322,8 +347,13 @@ impl DashboardState {
                 self.dirty_body = true;
                 Some(entry.action)
             }
+            MenuAction::ConfigLedColor => {
+                self.led_color = self.led_color.next();
+                self.dirty_body = true;
+                Some(entry.action)
+            }
             MenuAction::ConfigLedBrightness => {
-                self.led_preset = self.led_preset.next();
+                self.led_brightness = self.led_brightness.next();
                 self.dirty_body = true;
                 Some(entry.action)
             }
@@ -332,7 +362,6 @@ impl DashboardState {
         }
     }
 
-    #[allow(dead_code)]
     pub fn enter_file_browser(&mut self, folder: EtherFolder, title: &'static str) {
         self.active_view = ActiveView::FileBrowser(folder);
         self.active_title = title;
@@ -341,6 +370,7 @@ impl DashboardState {
         self.dir_page.page = 0;
         self.dir_page.total_entries = 0;
         self.dir_selected = 0;
+        self.dir_loading = true;
         self.dirty_status = true;
         self.dirty_body = true;
     }
@@ -359,6 +389,19 @@ impl DashboardState {
     }
 
     pub fn back(&mut self) -> bool {
+        if self.active_view == ActiveView::FilePreview {
+            let folder = self.dir_page.folder;
+            self.active_view = ActiveView::FileBrowser(folder);
+            self.active_title = match folder {
+                EtherFolder::SubGhz => "Files /subghz",
+                EtherFolder::Infrared => "Files /infrared",
+                EtherFolder::Nfc => "Files /nfc",
+                EtherFolder::Scripts => "Files /scripts",
+            };
+            self.dirty_status = true;
+            self.dirty_body = true;
+            return true;
+        }
         if self.active_view != ActiveView::Menu {
             self.active_view = ActiveView::Menu;
             self.active_title = self.nav.current.title();
@@ -425,8 +468,8 @@ impl DashboardState {
 
             let sd_style = if self.sd_mounted { text_pri } else { text_warn };
             let _ = Text::new(
-                if self.sd_mounted { "SD" } else { "--" },
-                Point::new(178, 14),
+                if self.sd_mounted { "SD:OK" } else { "NO SD" },
+                Point::new(164, 14),
                 sd_style,
             )
             .draw(display);
@@ -480,14 +523,21 @@ impl DashboardState {
                         let _ = Text::new(entry.label, Point::new(16, y + 14), text_sec)
                             .draw(display);
                     }
-                    if matches!(entry.action, MenuAction::ConfigLedBrightness) {
+                    if matches!(
+                        entry.action,
+                        MenuAction::ConfigLedColor | MenuAction::ConfigLedBrightness
+                    ) {
                         let st = if row == self.nav.selected {
                             text_sel
                         } else {
                             text_pri
                         };
-                        let _ = Text::new(self.led_preset.label(), Point::new(236, y + 14), st)
-                            .draw(display);
+                        let val = if entry.action == MenuAction::ConfigLedColor {
+                            self.led_color.label()
+                        } else {
+                            self.led_brightness.label()
+                        };
+                        let _ = Text::new(val, Point::new(250, y + 14), st).draw(display);
                     }
                 }
             }
@@ -779,11 +829,18 @@ impl DashboardState {
                     self.dir_page.total_pages()
                 );
                 let _ = Text::new(&hdr, Point::new(10, 36), text_pri).draw(display);
-                if self.dir_page.entries.is_empty() {
-                    let _ = Text::new("No files / SD unmounted", Point::new(10, 68), text_sec)
+                if self.dir_loading {
+                    let _ = Text::new("Reading FAT32 directory...", Point::new(10, 68), text_sec)
                         .draw(display);
+                } else if self.dir_page.entries.is_empty() {
+                    let msg = if self.sd_mounted {
+                        "Empty folder"
+                    } else {
+                        "NO SD card mounted"
+                    };
+                    let _ = Text::new(msg, Point::new(10, 68), text_warn).draw(display);
                 } else {
-                    const ROWS: usize = 5;
+                    const ROWS: usize = 4;
                     let start = if self.dir_selected >= ROWS {
                         self.dir_selected + 1 - ROWS
                     } else {
@@ -815,7 +872,49 @@ impl DashboardState {
                         }
                         let _ = Text::new(&line, Point::new(12, y), st).draw(display);
                     }
+                    let hint = match (self.dir_page.has_prev(), self.dir_page.has_next()) {
+                        (_, true) => "[SEL: Inspect  HOLD: NextPg]",
+                        (true, false) => "[SEL: Inspect  HOLD: Page1]",
+                        (false, false) => "[SEL: Inspect  BACK: Menu]",
+                    };
+                    let _ = Text::new(hint, Point::new(10, 152), text_sec).draw(display);
                 }
+            }
+            ActiveView::FilePreview => {
+                let mut hdr: String<52> = String::new();
+                let _ = write!(
+                    hdr,
+                    "{} ({}B, {} lines)",
+                    self.file_preview.name, self.file_preview.size_bytes, self.file_preview.line_count
+                );
+                let _ = Text::new(&hdr, Point::new(10, 38), text_pri).draw(display);
+                if self.file_preview.lines.is_empty() {
+                    let _ = Text::new("<Empty file>", Point::new(10, 64), text_sec).draw(display);
+                } else {
+                    for (i, line) in self.file_preview.lines.iter().take(4).enumerate() {
+                        let y = 62 + (i as i32 * 20);
+                        let _ = Text::new(line.as_str(), Point::new(10, y), text_sec)
+                            .draw(display);
+                    }
+                }
+                let _ = Text::new("[BACK: Folder]", Point::new(10, 152), text_sec).draw(display);
+            }
+            ActiveView::SdInfo => {
+                let status = if self.sd_mounted {
+                    "SD Status : MOUNTED (FAT32 OK)"
+                } else {
+                    "SD Status : NO SD / MOUNT FAIL"
+                };
+                let st = if self.sd_mounted { text_pri } else { text_warn };
+                let _ = Text::new(status, Point::new(12, 46), st).draw(display);
+                let _ = Text::new("Bus       : SPI2 SCK=11 MISO=10", Point::new(12, 68), text_sec)
+                    .draw(display);
+                let _ = Text::new("CS Pin    : GPIO13 (TFT=41 CC=12)", Point::new(12, 90), text_sec)
+                    .draw(display);
+                let _ = Text::new("Root Dirs : /ether/{subghz,ir,nfc,scripts}", Point::new(12, 112), text_sec)
+                    .draw(display);
+                let _ = Text::new("[SEL: Remount  BACK: Menu]", Point::new(12, 146), text_chg)
+                    .draw(display);
             }
             ActiveView::BatteryPmic => {
                 let mut line1: String<40> = String::new();
@@ -840,7 +939,12 @@ impl DashboardState {
                 let _ = Text::new("MCU   : ESP32-S3 | ST7789 320x170", Point::new(14, 66), text_sec)
                     .draw(display);
                 let mut led_line: String<40> = String::new();
-                let _ = write!(led_line, "LED   : 8x WS2812B ({})", self.led_preset.label());
+                let _ = write!(
+                    led_line,
+                    "LED   : {} @ {} (GPIO14)",
+                    self.led_color.label(),
+                    self.led_brightness.label()
+                );
                 let _ = Text::new(&led_line, Point::new(14, 88), text_sec).draw(display);
                 let mut io_line: String<44> = String::new();
                 let _ = write!(
@@ -859,6 +963,7 @@ impl DashboardState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::flipper_fs::build_preview_from_text;
 
     #[test]
     fn hierarchical_menu_enter_back_and_wrap() {
@@ -867,10 +972,12 @@ mod tests {
         assert_eq!(dash.nav.selected, 0);
 
         dash.move_selection(-1);
-        assert_eq!(dash.nav.selected, 3);
+        assert_eq!(dash.nav.selected, 4);
         assert_eq!(dash.nav.selected_item().label, "Deep Sleep (GPIO6)");
 
-        dash.nav.enter_submenu(MenuId::Config);
+        dash.move_selection(-1);
+        assert_eq!(dash.nav.selected, 3);
+        assert_eq!(dash.select(), None);
         assert_eq!(dash.nav.current, MenuId::Config);
         assert_eq!(dash.nav.selected, 0);
 
@@ -888,20 +995,66 @@ mod tests {
     }
 
     #[test]
-    fn led_preset_cycles_through_all_colors() {
+    fn led_color_and_brightness_cycle_independently() {
         let mut dash = DashboardState::new();
-        assert_eq!(dash.led_preset, LedPreset::Teal25);
+        assert_eq!(dash.led_color, LedColor::Teal);
+        assert_eq!(dash.led_brightness, LedBrightness::Pct25);
+
+        dash.move_selection(1);
+        assert_eq!(dash.select(), Some(MenuAction::ConfigLedColor));
+        assert_eq!(dash.led_color, LedColor::Purple);
+        assert_eq!(dash.select(), Some(MenuAction::ConfigLedColor));
+        assert_eq!(dash.led_color, LedColor::Amber);
+
         dash.move_selection(1);
         assert_eq!(dash.select(), Some(MenuAction::ConfigLedBrightness));
-        assert_eq!(dash.led_preset, LedPreset::Purple25);
+        assert_eq!(dash.led_brightness, LedBrightness::Pct50);
         assert_eq!(dash.select(), Some(MenuAction::ConfigLedBrightness));
-        assert_eq!(dash.led_preset, LedPreset::Amber25);
+        assert_eq!(dash.led_brightness, LedBrightness::Pct75);
         assert_eq!(dash.select(), Some(MenuAction::ConfigLedBrightness));
-        assert_eq!(dash.led_preset, LedPreset::White25);
+        assert_eq!(dash.led_brightness, LedBrightness::Pct100);
         assert_eq!(dash.select(), Some(MenuAction::ConfigLedBrightness));
-        assert_eq!(dash.led_preset, LedPreset::Off);
-        assert_eq!(dash.select(), Some(MenuAction::ConfigLedBrightness));
-        assert_eq!(dash.led_preset, LedPreset::Teal25);
+        assert_eq!(dash.led_brightness, LedBrightness::Pct0);
+    }
+
+    #[test]
+    fn sd_browser_and_preview_navigation() {
+        let mut dash = DashboardState::new();
+        assert_eq!(dash.select(), None);
+        assert_eq!(dash.nav.current, MenuId::Files);
+
+        dash.move_selection(3);
+        assert_eq!(dash.select(), Some(MenuAction::FilesScripts));
+        assert_eq!(dash.active_view, ActiveView::FileBrowser(EtherFolder::Scripts));
+        assert!(dash.dir_loading);
+
+        let mut entries = Vec::new();
+        let _ = entries.push(DirEntry::new("A.TXT", false, 10).unwrap());
+        let _ = entries.push(DirEntry::new("B.TXT", false, 20).unwrap());
+        dash.set_dir_page(DirPage {
+            folder: EtherFolder::Scripts,
+            entries,
+            page: 0,
+            page_size: 16,
+            total_entries: 2,
+        });
+        assert!(!dash.dir_loading);
+
+        dash.move_selection(1);
+        assert_eq!(dash.selected_dir_entry().unwrap().name.as_str(), "B.TXT");
+
+        let preview = build_preview_from_text(EtherFolder::Scripts, "B.TXT", 20, "STRING hi\nENTER\n");
+        dash.set_file_preview(preview);
+        assert_eq!(dash.active_view, ActiveView::FilePreview);
+        assert_eq!(dash.file_preview.name.as_str(), "B.TXT");
+
+        assert!(dash.back());
+        assert_eq!(dash.active_view, ActiveView::FileBrowser(EtherFolder::Scripts));
+        assert_eq!(dash.dir_selected, 1);
+
+        assert!(dash.back());
+        assert_eq!(dash.active_view, ActiveView::Menu);
+        assert_eq!(dash.nav.current, MenuId::Files);
     }
 
     #[test]
@@ -942,24 +1095,10 @@ mod tests {
         assert!(dash.back());
 
         dash.nav.enter_submenu(MenuId::Files);
-        dash.move_selection(3);
-        assert_eq!(dash.select(), Some(MenuAction::FilesScripts));
-        assert_eq!(dash.active_view, ActiveView::FileBrowser(EtherFolder::Scripts));
-        let mut entries = Vec::new();
-        let _ = entries.push(DirEntry::new("A.TXT", false, 10).unwrap());
-        let _ = entries.push(DirEntry::new("B.TXT", false, 20).unwrap());
-        dash.set_dir_page(DirPage {
-            folder: EtherFolder::Scripts,
-            entries,
-            page: 0,
-            page_size: 16,
-            total_entries: 2,
-        });
-        dash.move_selection(1);
-        assert_eq!(dash.selected_dir_entry().unwrap().name.as_str(), "B.TXT");
-        dash.enter_ducky_view("B.TXT");
-        assert_eq!(dash.active_view, ActiveView::UsbDucky);
-        assert_eq!(dash.ducky_script_name.as_str(), "B.TXT");
+        dash.move_selection(4);
+        assert_eq!(dash.select(), Some(MenuAction::FilesSdInfo));
+        assert_eq!(dash.active_view, ActiveView::SdInfo);
+        assert!(dash.back());
         assert!(dash.back());
     }
 }

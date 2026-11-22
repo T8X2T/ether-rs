@@ -32,6 +32,7 @@ pub type SharedI2cBus = Mutex<CriticalSectionRawMutex, I2c<'static, Async>>;
 pub type SharedI2cDevice = I2cDevice<'static, CriticalSectionRawMutex, I2c<'static, Async>>;
 
 pub static SPI_BUS: StaticCell<SharedSpiBus> = StaticCell::new();
+pub static SPI_TRANSACTION_GATE: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
 pub static I2C_BUS: StaticCell<SharedI2cBus> = StaticCell::new();
 
 #[allow(dead_code)]
@@ -57,7 +58,6 @@ pub struct Cc1101Device {
     pub sw0: Output<'static>,
 }
 
-#[allow(dead_code)]
 pub struct SdCardDevice {
     pub spi: SharedSpiDevice,
 }
@@ -105,7 +105,6 @@ pub struct BoardPeripherals {
     pub display: DisplayDevice,
     #[allow(dead_code)]
     pub cc1101: Cc1101Device,
-    #[allow(dead_code)]
     pub sdcard: SdCardDevice,
     #[allow(dead_code)]
     pub pn532: Pn532Device,
@@ -198,7 +197,7 @@ pub async fn init_board(mut res: BoardResources) -> BoardPeripherals {
     let spi_bus = Spi::new(
         res.spi2,
         SpiConfig::default()
-            .with_frequency(Rate::from_mhz(40))
+            .with_frequency(Rate::from_mhz(16))
             .with_mode(SpiMode::_0),
     )
     .expect("SPI2 init")

@@ -51,46 +51,116 @@ impl LedStatus {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LedPreset {
-    Off,
-    Teal25,
-    Purple25,
-    Amber25,
-    White25,
+pub enum LedColor {
+    Teal,
+    Purple,
+    Amber,
+    Red,
+    Green,
+    White,
 }
 
-impl LedPreset {
+impl LedColor {
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Off => "Off",
-            Self::Teal25 => "Teal 25%",
-            Self::Purple25 => "Purple 25%",
-            Self::Amber25 => "Amber 25%",
-            Self::White25 => "White 25%",
+            Self::Teal => "Teal",
+            Self::Purple => "Purple",
+            Self::Amber => "Amber",
+            Self::Red => "Red",
+            Self::Green => "Green",
+            Self::White => "White",
         }
     }
 
-    pub const fn color(self) -> Rgb {
+    pub const fn base_color(self) -> Rgb {
         match self {
-            Self::Off => Rgb { r: 0, g: 0, b: 0 },
-            Self::Teal25 => Rgb { r: 0, g: 64, b: 64 },
-            Self::Purple25 => Rgb { r: 48, g: 0, b: 64 },
-            Self::Amber25 => Rgb { r: 64, g: 36, b: 0 },
-            Self::White25 => Rgb {
-                r: 64,
-                g: 64,
-                b: 64,
+            Self::Teal => Rgb {
+                r: 0,
+                g: 192,
+                b: 255,
+            },
+            Self::Purple => Rgb {
+                r: 160,
+                g: 0,
+                b: 255,
+            },
+            Self::Amber => Rgb { r: 255, g: 128, b: 0 },
+            Self::Red => Rgb { r: 255, g: 0, b: 0 },
+            Self::Green => Rgb { r: 0, g: 255, b: 0 },
+            Self::White => Rgb {
+                r: 255,
+                g: 255,
+                b: 255,
             },
         }
     }
 
     pub const fn next(self) -> Self {
         match self {
-            Self::Teal25 => Self::Purple25,
-            Self::Purple25 => Self::Amber25,
-            Self::Amber25 => Self::White25,
-            Self::White25 => Self::Off,
-            Self::Off => Self::Teal25,
+            Self::Teal => Self::Purple,
+            Self::Purple => Self::Amber,
+            Self::Amber => Self::Red,
+            Self::Red => Self::Green,
+            Self::Green => Self::White,
+            Self::White => Self::Teal,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LedBrightness {
+    Pct0,
+    Pct10,
+    Pct25,
+    Pct50,
+    Pct75,
+    Pct100,
+}
+
+impl LedBrightness {
+    pub const fn pct(self) -> u8 {
+        match self {
+            Self::Pct0 => 0,
+            Self::Pct10 => 10,
+            Self::Pct25 => 25,
+            Self::Pct50 => 50,
+            Self::Pct75 => 75,
+            Self::Pct100 => 100,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Pct0 => "0%",
+            Self::Pct10 => "10%",
+            Self::Pct25 => "25%",
+            Self::Pct50 => "50%",
+            Self::Pct75 => "75%",
+            Self::Pct100 => "100%",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Pct0 => Self::Pct10,
+            Self::Pct10 => Self::Pct25,
+            Self::Pct25 => Self::Pct50,
+            Self::Pct50 => Self::Pct75,
+            Self::Pct75 => Self::Pct100,
+            Self::Pct100 => Self::Pct0,
+        }
+    }
+
+    /// Quadratic perceptual gamma (~2.0) mapped from 0..=100% into 0..=255.
+    #[inline]
+    pub const fn gamma_scale(self) -> u8 {
+        let p = self.pct() as u32;
+        if p == 0 {
+            0
+        } else if p >= 100 {
+            255
+        } else {
+            ((p * p * 255 + 5_000) / 10_000) as u8
         }
     }
 }
@@ -103,13 +173,32 @@ pub struct Rgb {
 }
 
 impl Rgb {
-    #[allow(dead_code)]
+    #[inline]
     pub const fn scaled(self, brightness: u8) -> Self {
         Self {
             r: ((self.r as u16 * brightness as u16) / 255) as u8,
             g: ((self.g as u16 * brightness as u16) / 255) as u8,
             b: ((self.b as u16 * brightness as u16) / 255) as u8,
         }
+    }
+
+    #[inline]
+    pub const fn scaled_brightness(self, brightness: LedBrightness) -> Self {
+        let scale = brightness.gamma_scale();
+        if scale == 0 {
+            return Rgb { r: 0, g: 0, b: 0 };
+        }
+        let mut out = self.scaled(scale);
+        if self.r > 0 && out.r == 0 {
+            out.r = 1;
+        }
+        if self.g > 0 && out.g == 0 {
+            out.g = 1;
+        }
+        if self.b > 0 && out.b == 0 {
+            out.b = 1;
+        }
+        out
     }
 }
 
@@ -193,8 +282,9 @@ impl Ws2812Ring {
         self.write_all([scaled; LED_COUNT]).await
     }
 
-    pub async fn set_preset(&mut self, preset: LedPreset) -> bool {
-        self.write_all([preset.color(); LED_COUNT]).await
+    pub async fn set_color(&mut self, color: LedColor, brightness: LedBrightness) -> bool {
+        let scaled = color.base_color().scaled_brightness(brightness);
+        self.write_all([scaled; LED_COUNT]).await
     }
 
     pub async fn write_all(&mut self, leds: [Rgb; LED_COUNT]) -> bool {
@@ -270,7 +360,59 @@ mod tests {
             LedStatus::TxActive.base_color().scaled(64),
             Rgb { r: 55, g: 6, b: 0 }
         );
-        assert_eq!(LedPreset::Teal25.next(), LedPreset::Purple25);
-        assert_eq!(LedPreset::Off.next(), LedPreset::Teal25);
+    }
+
+    #[test]
+    fn led_color_and_brightness_scaling() {
+        let colors = [
+            LedColor::Teal,
+            LedColor::Purple,
+            LedColor::Amber,
+            LedColor::Red,
+            LedColor::Green,
+            LedColor::White,
+        ];
+        let steps = [
+            LedBrightness::Pct0,
+            LedBrightness::Pct10,
+            LedBrightness::Pct25,
+            LedBrightness::Pct50,
+            LedBrightness::Pct75,
+            LedBrightness::Pct100,
+        ];
+
+        assert_eq!(LedColor::Teal.next(), LedColor::Purple);
+        assert_eq!(LedColor::White.next(), LedColor::Teal);
+        assert_eq!(LedBrightness::Pct0.next(), LedBrightness::Pct10);
+        assert_eq!(LedBrightness::Pct100.next(), LedBrightness::Pct0);
+
+        for color in colors {
+            let base = color.base_color();
+            assert_eq!(
+                base.scaled_brightness(LedBrightness::Pct0),
+                Rgb { r: 0, g: 0, b: 0 }
+            );
+            assert_eq!(base.scaled_brightness(LedBrightness::Pct100), base);
+
+            let mut prev_sum = 0u16;
+            for step in steps {
+                let c = base.scaled_brightness(step);
+                let sum = c.r as u16 + c.g as u16 + c.b as u16;
+                assert!(sum >= prev_sum);
+                if step.pct() > 0 {
+                    assert!(sum > 0);
+                    if base.r > 0 {
+                        assert!(c.r > 0);
+                    }
+                    if base.g > 0 {
+                        assert!(c.g > 0);
+                    }
+                    if base.b > 0 {
+                        assert!(c.b > 0);
+                    }
+                }
+                prev_sum = sum;
+            }
+        }
     }
 }

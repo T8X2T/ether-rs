@@ -141,14 +141,17 @@ impl SdBrowser {
         }
     }
 
+    #[allow(dead_code)]
     pub const fn folder(&self) -> EtherFolder {
         self.folder
     }
 
+    #[allow(dead_code)]
     pub fn clear(&mut self) {
         self.entries.clear();
     }
 
+    #[allow(dead_code)]
     pub fn reset_folder(&mut self, folder: EtherFolder) {
         self.folder = folder;
         self.entries.clear();

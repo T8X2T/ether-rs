@@ -1,4 +1,4 @@
-use crate::hal::board::{DisplayDevice, SharedSpiDevice};
+use crate::hal::board::{DisplayDevice, SPI_TRANSACTION_GATE, SharedSpiDevice};
 use embassy_time::{Duration, Timer};
 use embedded_graphics_core::{
     Pixel,
@@ -56,13 +56,20 @@ impl St7789 {
         self.write_cmd(cmd::SLPOUT).await;
         Timer::after(Duration::from_millis(120)).await;
 
-        self.write_cmd(cmd::NORON).await;
-        self.write_cmd_data(cmd::MADCTL, &[0xA0]).await;
-        self.write_cmd_data(cmd::COLMOD, &[0x55]).await;
+        {
+            let _gate = SPI_TRANSACTION_GATE.lock().await;
+            self.write_cmd_locked(cmd::NORON).await;
+            self.write_cmd_data_locked(cmd::MADCTL, &[0xA0]).await;
+            self.write_cmd_data_locked(cmd::COLMOD, &[0x55]).await;
+        }
         Timer::after(Duration::from_millis(10)).await;
 
-        self.write_cmd(cmd::INVON).await;
-        self.set_window(0, 0, SCREEN_WIDTH - 1, SCREEN_HEIGHT - 1).await;
+        {
+            let _gate = SPI_TRANSACTION_GATE.lock().await;
+            self.write_cmd_locked(cmd::INVON).await;
+            self.set_window_locked(0, 0, SCREEN_WIDTH - 1, SCREEN_HEIGHT - 1)
+                .await;
+        }
         Timer::after(Duration::from_millis(120)).await;
 
         self.write_cmd(cmd::DISPON).await;
@@ -92,21 +99,24 @@ impl St7789 {
         if rows == 0 {
             return;
         }
-        self.set_window(0, y0, SCREEN_WIDTH - 1, y0 + rows - 1).await;
+
+        let _gate = SPI_TRANSACTION_GATE.lock().await;
+        self.set_window_locked(0, y0, SCREEN_WIDTH - 1, y0 + rows - 1)
+            .await;
 
         let byte_len = SCREEN_WIDTH as usize * rows as usize * 2;
-        self.write_cmd(cmd::RAMWR).await;
+        self.write_cmd_locked(cmd::RAMWR).await;
         self.dc.set_high();
         let _ = self.spi.write(&self.strip_buf[..byte_len]).await;
     }
 
-    async fn set_window(&mut self, x0: u16, y0: u16, x1: u16, y1: u16) {
+    async fn set_window_locked(&mut self, x0: u16, y0: u16, x1: u16, y1: u16) {
         let cx0 = X_OFFSET + x0;
         let cx1 = X_OFFSET + x1;
         let ry0 = Y_OFFSET + y0;
         let ry1 = Y_OFFSET + y1;
 
-        self.write_cmd_data(
+        self.write_cmd_data_locked(
             cmd::CASET,
             &[
                 (cx0 >> 8) as u8,
@@ -116,7 +126,7 @@ impl St7789 {
             ],
         )
         .await;
-        self.write_cmd_data(
+        self.write_cmd_data_locked(
             cmd::RASET,
             &[
                 (ry0 >> 8) as u8,
@@ -129,11 +139,16 @@ impl St7789 {
     }
 
     async fn write_cmd(&mut self, c: u8) {
+        let _gate = SPI_TRANSACTION_GATE.lock().await;
+        self.write_cmd_locked(c).await;
+    }
+
+    async fn write_cmd_locked(&mut self, c: u8) {
         self.dc.set_low();
         let _ = self.spi.write(&[c]).await;
     }
 
-    async fn write_cmd_data(&mut self, c: u8, data: &[u8]) {
+    async fn write_cmd_data_locked(&mut self, c: u8, data: &[u8]) {
         self.dc.set_low();
         let _ = self.spi.write(&[c]).await;
         if !data.is_empty() {

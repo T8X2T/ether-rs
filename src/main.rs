@@ -9,10 +9,10 @@ mod ui;
 #[cfg(target_arch = "xtensa")]
 use embassy_executor::Spawner;
 #[cfg(target_arch = "xtensa")]
-use embassy_futures::select::{Either, select};
+use embassy_futures::select::{Either4, select4};
 #[cfg(target_arch = "xtensa")]
 use embassy_sync::{
-    blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel, signal::Signal,
+    blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel, mutex::Mutex, signal::Signal,
 };
 #[cfg(target_arch = "xtensa")]
 use embassy_time::{Duration, Instant, Timer};
@@ -38,15 +38,23 @@ use esp_println::println;
 #[cfg(target_arch = "xtensa")]
 use hal::{
     board::{
-        BoardResources, DisplayDevice, EncoderInputs, PowerGaugeDevices, RmtChannels, init_board,
+        BoardResources, DisplayDevice, EncoderInputs, PowerGaugeDevices, RmtChannels,
+        SPI_TRANSACTION_GATE, SdCardDevice, init_board,
     },
     display::St7789,
     input::{InputEvent, QuadratureDecoder},
-    led::{LedPreset, Ws2812Ring},
+    led::{LedBrightness, LedColor, Ws2812Ring},
     power::{BatteryMonitor, BatteryTelemetry, ChargeState},
 };
 #[cfg(target_arch = "xtensa")]
+use heapless::{String, Vec};
+#[cfg(target_arch = "xtensa")]
 use static_cell::StaticCell;
+#[cfg(target_arch = "xtensa")]
+use storage::{
+    flipper_fs::{FilePreview, StorageManager},
+    sd_browser::{DirPage, EtherFolder},
+};
 #[cfg(target_arch = "xtensa")]
 use ui::{
     dashboard::{ActiveView, DashboardState},
@@ -62,7 +70,31 @@ static HP_EXECUTOR: StaticCell<InterruptExecutor<0>> = StaticCell::new();
 #[cfg(target_arch = "xtensa")]
 #[derive(Clone, Copy, Debug)]
 enum LedCommand {
-    SetPreset(LedPreset),
+    Set {
+        color: LedColor,
+        brightness: LedBrightness,
+    },
+}
+
+#[cfg(target_arch = "xtensa")]
+#[derive(Clone, Debug)]
+enum StorageCommand {
+    MountRefresh,
+    ListDir {
+        folder: EtherFolder,
+        page: usize,
+    },
+    InspectFile {
+        folder: EtherFolder,
+        filename: String<64>,
+    },
+}
+
+#[cfg(target_arch = "xtensa")]
+#[derive(Clone, Copy, Debug)]
+enum AppEvent {
+    DirReady,
+    PreviewReady,
 }
 
 #[cfg(target_arch = "xtensa")]
@@ -71,6 +103,16 @@ static INPUT_EVENTS: Channel<CriticalSectionRawMutex, InputEvent, 16> = Channel:
 static BATTERY_TELEMETRY: Channel<CriticalSectionRawMutex, BatteryTelemetry, 4> = Channel::new();
 #[cfg(target_arch = "xtensa")]
 static LED_COMMANDS: Channel<CriticalSectionRawMutex, LedCommand, 4> = Channel::new();
+#[cfg(target_arch = "xtensa")]
+static STORAGE_COMMANDS: Channel<CriticalSectionRawMutex, StorageCommand, 8> = Channel::new();
+#[cfg(target_arch = "xtensa")]
+static SD_STATUS: Signal<CriticalSectionRawMutex, bool> = Signal::new();
+#[cfg(target_arch = "xtensa")]
+static APP_EVENTS: Channel<CriticalSectionRawMutex, AppEvent, 8> = Channel::new();
+#[cfg(target_arch = "xtensa")]
+static DIR_PAGE_STAGING: Mutex<CriticalSectionRawMutex, Option<DirPage>> = Mutex::new(None);
+#[cfg(target_arch = "xtensa")]
+static FILE_PREVIEW_STAGING: Mutex<CriticalSectionRawMutex, Option<FilePreview>> = Mutex::new(None);
 #[cfg(target_arch = "xtensa")]
 static SLEEP_READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
@@ -163,16 +205,92 @@ async fn rgb_led_task(pin: GPIO14<'static>, tx_creator: ChannelCreator<Async, 0>
     let mut ring = Ws2812Ring::new(pin, tx_creator);
     // Hold idle LOW briefly after RMT channel setup so WS2812B resets cleanly before first frame.
     Timer::after(Duration::from_millis(10)).await;
-    if ring.set_preset(LedPreset::Teal25).await {
+    if ring
+        .set_color(LedColor::Teal, LedBrightness::Pct25)
+        .await
+    {
         println!("[led] init ok (8x WS2812B on GPIO14)");
     }
 
     loop {
         match LED_COMMANDS.receive().await {
-            LedCommand::SetPreset(preset) => {
-                if ring.set_preset(preset).await {
-                    println!("[led] preset={}", preset.label());
+            LedCommand::Set { color, brightness } => {
+                if ring.set_color(color, brightness).await {
+                    println!("[led] {} @ {}", color.label(), brightness.label());
                 }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+#[embassy_executor::task]
+async fn storage_task(dev: SdCardDevice) {
+    // Allow ST7789 initialization sequence to finish before probing SD on shared SPI2.
+    Timer::after(Duration::from_millis(200)).await;
+    let mut storage = StorageManager::new(dev);
+
+    {
+        let _gate = SPI_TRANSACTION_GATE.lock().await;
+        match storage.init_dirs() {
+            Ok(()) => {
+                println!("[sd] mounted ok (/ether ready)");
+                SD_STATUS.signal(true);
+            }
+            Err(_) => {
+                println!("[sd] not mounted");
+                SD_STATUS.signal(false);
+            }
+        }
+    }
+
+    loop {
+        match STORAGE_COMMANDS.receive().await {
+            StorageCommand::MountRefresh => {
+                let _gate = SPI_TRANSACTION_GATE.lock().await;
+                let ok = storage.init_dirs().is_ok();
+                println!("[sd] refresh={}", ok);
+                SD_STATUS.signal(ok);
+            }
+            StorageCommand::ListDir { folder, page } => {
+                let page_res = {
+                    let _gate = SPI_TRANSACTION_GATE.lock().await;
+                    storage.list_ether_folder(folder, page, 16)
+                };
+                let dir_page = match page_res {
+                    Ok(p) => {
+                        SD_STATUS.signal(true);
+                        p
+                    }
+                    Err(_) => {
+                        SD_STATUS.signal(false);
+                        DirPage {
+                            folder,
+                            entries: Vec::new(),
+                            page: 0,
+                            page_size: 16,
+                            total_entries: 0,
+                        }
+                    }
+                };
+                {
+                    let mut slot = DIR_PAGE_STAGING.lock().await;
+                    *slot = Some(dir_page);
+                }
+                let _ = APP_EVENTS.try_send(AppEvent::DirReady);
+            }
+            StorageCommand::InspectFile { folder, filename } => {
+                let preview = {
+                    let _gate = SPI_TRANSACTION_GATE.lock().await;
+                    storage
+                        .inspect_file(folder, filename.as_str())
+                        .unwrap_or_else(|_| FilePreview::empty(folder, filename.as_str()))
+                };
+                {
+                    let mut slot = FILE_PREVIEW_STAGING.lock().await;
+                    *slot = Some(preview);
+                }
+                let _ = APP_EVENTS.try_send(AppEvent::PreviewReady);
             }
         }
     }
@@ -188,30 +306,104 @@ async fn ui_task(display_dev: DisplayDevice) {
     dash.render_dirty(&mut display).await;
 
     loop {
-        match select(INPUT_EVENTS.receive(), BATTERY_TELEMETRY.receive()).await {
-            Either::First(event) => match event {
+        match select4(
+            INPUT_EVENTS.receive(),
+            BATTERY_TELEMETRY.receive(),
+            SD_STATUS.wait(),
+            APP_EVENTS.receive(),
+        )
+        .await
+        {
+            Either4::First(event) => match event {
                 InputEvent::EncoderStep(step) => {
                     dash.move_selection(step);
                 }
                 InputEvent::SelectShort => {
                     dash.record_input(0, "SEL");
-                    if dash.active_view == ActiveView::Menu
-                        && let Some(action) = dash.select()
-                    {
-                        match action {
-                            MenuAction::ConfigLedBrightness => {
-                                let _ =
-                                    LED_COMMANDS.try_send(LedCommand::SetPreset(dash.led_preset));
+                    match dash.active_view {
+                        ActiveView::FileBrowser(folder) => {
+                            if let Some(entry) = dash.selected_dir_entry().cloned()
+                                && !entry.is_dir
+                            {
+                                let _ = STORAGE_COMMANDS.try_send(StorageCommand::InspectFile {
+                                    folder,
+                                    filename: entry.name,
+                                });
                             }
-                            MenuAction::ConfigDeepSleep => {
-                                let _ = INPUT_EVENTS.try_send(InputEvent::DeepSleepRequested);
-                            }
-                            _ => {}
                         }
+                        ActiveView::SdInfo => {
+                            let _ = STORAGE_COMMANDS.try_send(StorageCommand::MountRefresh);
+                        }
+                        ActiveView::Menu => {
+                            if let Some(action) = dash.select() {
+                                match action {
+                                    MenuAction::ConfigLedColor
+                                    | MenuAction::ConfigLedBrightness => {
+                                        let _ = LED_COMMANDS.try_send(LedCommand::Set {
+                                            color: dash.led_color,
+                                            brightness: dash.led_brightness,
+                                        });
+                                    }
+                                    MenuAction::FilesSubghz => {
+                                        let _ = STORAGE_COMMANDS.try_send(
+                                            StorageCommand::ListDir {
+                                                folder: EtherFolder::SubGhz,
+                                                page: 0,
+                                            },
+                                        );
+                                    }
+                                    MenuAction::FilesInfrared => {
+                                        let _ = STORAGE_COMMANDS.try_send(
+                                            StorageCommand::ListDir {
+                                                folder: EtherFolder::Infrared,
+                                                page: 0,
+                                            },
+                                        );
+                                    }
+                                    MenuAction::FilesNfc => {
+                                        let _ = STORAGE_COMMANDS.try_send(
+                                            StorageCommand::ListDir {
+                                                folder: EtherFolder::Nfc,
+                                                page: 0,
+                                            },
+                                        );
+                                    }
+                                    MenuAction::FilesScripts => {
+                                        let _ = STORAGE_COMMANDS.try_send(
+                                            StorageCommand::ListDir {
+                                                folder: EtherFolder::Scripts,
+                                                page: 0,
+                                            },
+                                        );
+                                    }
+                                    MenuAction::FilesSdInfo => {
+                                        let _ =
+                                            STORAGE_COMMANDS.try_send(StorageCommand::MountRefresh);
+                                    }
+                                    MenuAction::ConfigDeepSleep => {
+                                        let _ = INPUT_EVENTS
+                                            .try_send(InputEvent::DeepSleepRequested);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 InputEvent::SelectLong => {
                     dash.record_input(0, "SEL LONG");
+                    if let ActiveView::FileBrowser(folder) = dash.active_view
+                        && dash.dir_page.total_pages() > 1
+                    {
+                        let next_page = (dash.dir_page.page + 1) % dash.dir_page.total_pages();
+                        dash.dir_loading = true;
+                        dash.dirty_body = true;
+                        let _ = STORAGE_COMMANDS.try_send(StorageCommand::ListDir {
+                            folder,
+                            page: next_page,
+                        });
+                    }
                 }
                 InputEvent::BackShort => {
                     dash.record_input(0, "BACK");
@@ -223,13 +415,16 @@ async fn ui_task(display_dev: DisplayDevice) {
                     dash.dirty_status = true;
                 }
                 InputEvent::DeepSleepRequested => {
-                    let _ = LED_COMMANDS.try_send(LedCommand::SetPreset(LedPreset::Off));
+                    let _ = LED_COMMANDS.try_send(LedCommand::Set {
+                        color: dash.led_color,
+                        brightness: LedBrightness::Pct0,
+                    });
                     Timer::after(Duration::from_millis(25)).await;
                     display.sleep().await;
                     SLEEP_READY.signal(());
                 }
             },
-            Either::Second(bat) => {
+            Either4::Second(bat) => {
                 dash.battery_soc = bat.soc_pct;
                 dash.battery_mv = bat.voltage_mv;
                 dash.battery_ma = bat.current_ma;
@@ -242,6 +437,30 @@ async fn ui_task(display_dev: DisplayDevice) {
                     dash.dirty_body = true;
                 }
             }
+            Either4::Third(mounted) => {
+                dash.sd_mounted = mounted;
+                dash.dirty_status = true;
+                if matches!(
+                    dash.active_view,
+                    ActiveView::SdInfo | ActiveView::FileBrowser(_)
+                ) {
+                    dash.dirty_body = true;
+                }
+            }
+            Either4::Fourth(app_ev) => match app_ev {
+                AppEvent::DirReady => {
+                    let page_opt = { DIR_PAGE_STAGING.lock().await.take() };
+                    if let Some(page) = page_opt {
+                        dash.set_dir_page(page);
+                    }
+                }
+                AppEvent::PreviewReady => {
+                    let preview_opt = { FILE_PREVIEW_STAGING.lock().await.take() };
+                    if let Some(preview) = preview_opt {
+                        dash.set_file_preview(preview);
+                    }
+                }
+            },
         }
 
         dash.render_dirty(&mut display).await;
@@ -253,7 +472,7 @@ async fn ui_task(display_dev: DisplayDevice) {
 async fn main(spawner: Spawner) {
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
-    println!("[boot] ether-rs esp32s3 phase1 hal init");
+    println!("[boot] ether-rs esp32s3 phase2 hal+sd init");
 
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     esp_hal_embassy::init(timg0.timer0);
@@ -309,6 +528,9 @@ async fn main(spawner: Spawner) {
     spawner
         .spawn(rgb_led_task(rgb_led_pin, rgb_led_tx))
         .expect("spawn rgb_led_task");
+    spawner
+        .spawn(storage_task(board.sdcard))
+        .expect("spawn storage_task");
     spawner
         .spawn(ui_task(board.display))
         .expect("spawn ui_task");

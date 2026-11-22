@@ -1,5 +1,4 @@
 use core::fmt::Write;
-#[cfg(target_arch = "xtensa")]
 use super::sd_browser::{DirPage, EtherFolder, SdBrowser};
 #[cfg(target_arch = "xtensa")]
 use crate::hal::board::{SdCardDevice, SharedSpiDevice};
@@ -65,6 +64,7 @@ impl TimeSource for DummyTimeSource {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubGhzRawFile {
     pub frequency_hz: u32,
+    #[allow(dead_code)]
     pub preset: String<40>,
     pub protocol: Option<SubGhzProtocol>,
     pub bits: u8,
@@ -83,6 +83,7 @@ pub struct IrSignalFile {
     pub raw_data: Vec<i32, 256>,
 }
 
+#[allow(dead_code)]
 pub fn format_sub_raw_header(freq_hz: u32, out: &mut String<128>) {
     out.clear();
     let _ = write!(
@@ -92,6 +93,7 @@ pub fn format_sub_raw_header(freq_hz: u32, out: &mut String<128>) {
     );
 }
 
+#[allow(dead_code)]
 pub fn format_sub_raw_chunk(chunk: &[i32], out: &mut String<128>) {
     out.clear();
     let _ = out.push_str("RAW_Data:");
@@ -101,6 +103,7 @@ pub fn format_sub_raw_chunk(chunk: &[i32], out: &mut String<128>) {
     let _ = out.push('\n');
 }
 
+#[allow(dead_code)]
 pub fn format_sub_decoded(freq_hz: u32, dec: &DecodedSubGhz, out: &mut String<256>) {
     out.clear();
     let _ = write!(
@@ -153,6 +156,7 @@ pub fn parse_sub_line(line: &str, out: &mut SubGhzRawFile) {
     }
 }
 
+#[allow(dead_code)]
 pub fn format_ir_parsed(name: &str, frame: &IrFrame, out: &mut String<192>) {
     out.clear();
     let _ = write!(
@@ -166,6 +170,7 @@ pub fn format_ir_parsed(name: &str, frame: &IrFrame, out: &mut String<192>) {
     );
 }
 
+#[allow(dead_code)]
 pub fn format_ir_raw_header(name: &str, freq_hz: u32, out: &mut String<160>) {
     out.clear();
     let _ = write!(
@@ -214,6 +219,7 @@ pub fn parse_ir_line(line: &str, out: &mut IrSignalFile) {
     }
 }
 
+#[allow(dead_code)]
 pub fn format_nfc_header(dump: &NfcDump, out: &mut String<192>) {
     out.clear();
     let _ = write!(
@@ -231,6 +237,7 @@ pub fn format_nfc_header(dump: &NfcDump, out: &mut String<192>) {
     );
 }
 
+#[allow(dead_code)]
 pub fn format_nfc_block(idx: usize, block: &[u8; 16], out: &mut String<96>) {
     out.clear();
     let _ = write!(out, "Block {}:", idx);
@@ -240,6 +247,7 @@ pub fn format_nfc_block(idx: usize, block: &[u8; 16], out: &mut String<96>) {
     let _ = out.push('\n');
 }
 
+#[allow(dead_code)]
 pub fn format_nfc_page(idx: usize, page: &[u8; 4], out: &mut String<64>) {
     out.clear();
     let _ = writeln!(
@@ -302,12 +310,165 @@ pub fn parse_nfc_line(line: &str, out: &mut NfcDump) {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilePreview {
+    pub folder: EtherFolder,
+    pub name: String<64>,
+    pub size_bytes: u32,
+    pub line_count: u16,
+    pub lines: Vec<String<44>, 4>,
+}
+
+impl FilePreview {
+    pub fn empty(folder: EtherFolder, name: &str) -> Self {
+        let mut s = String::new();
+        let _ = s.push_str(name);
+        Self {
+            folder,
+            name: s,
+            size_bytes: 0,
+            line_count: 0,
+            lines: Vec::new(),
+        }
+    }
+}
+
+pub fn build_preview_from_text(
+    folder: EtherFolder,
+    filename: &str,
+    size_bytes: u32,
+    content: &str,
+) -> FilePreview {
+    let mut preview = FilePreview::empty(folder, filename);
+    preview.size_bytes = size_bytes;
+
+    match folder {
+        EtherFolder::SubGhz => {
+            let mut sub = SubGhzRawFile {
+                frequency_hz: 433_920_000,
+                preset: String::new(),
+                protocol: None,
+                bits: 0,
+                key: 0,
+                te_us: 0,
+                raw_data: Vec::new(),
+            };
+            for line in content.lines() {
+                preview.line_count = preview.line_count.saturating_add(1);
+                parse_sub_line(line.trim(), &mut sub);
+            }
+            let proto_str = sub
+                .protocol
+                .map(|p| p.flipper_name())
+                .unwrap_or("RAW");
+            let mut l1: String<44> = String::new();
+            let _ = write!(l1, "Proto: {}", proto_str);
+            let mut l2: String<44> = String::new();
+            let mhz = sub.frequency_hz / 1_000_000;
+            let khz2 = (sub.frequency_hz % 1_000_000) / 10_000;
+            let _ = write!(l2, "Freq : {}.{:02} MHz", mhz, khz2);
+            let mut l3: String<44> = String::new();
+            let mut l4: String<44> = String::new();
+            if sub.raw_data.is_empty() {
+                let _ = write!(l3, "Bits : {}   TE: {} us", sub.bits, sub.te_us);
+                let _ = write!(l4, "Key  : {:012X}", sub.key);
+            } else {
+                let _ = write!(l3, "Raw  : {} pulses", sub.raw_data.len());
+                let p0 = sub.raw_data.first().copied().unwrap_or(0);
+                let p1 = sub.raw_data.get(1).copied().unwrap_or(0);
+                let _ = write!(l4, "Sample: {}, {} us", p0, p1);
+            }
+            let _ = preview.lines.push(l1);
+            let _ = preview.lines.push(l2);
+            let _ = preview.lines.push(l3);
+            let _ = preview.lines.push(l4);
+        }
+        EtherFolder::Infrared => {
+            let mut ir = IrSignalFile {
+                is_raw: false,
+                protocol: IrProtocol::Nec,
+                frequency_hz: 38_000,
+                address: 0,
+                command: 0,
+                raw_data: Vec::new(),
+            };
+            for line in content.lines() {
+                preview.line_count = preview.line_count.saturating_add(1);
+                parse_ir_line(line.trim(), &mut ir);
+            }
+            let mut l1: String<44> = String::new();
+            let _ = write!(l1, "Type : {}", if ir.is_raw { "RAW" } else { "PARSED" });
+            let mut l2: String<44> = String::new();
+            let mut l3: String<44> = String::new();
+            let mut l4: String<44> = String::new();
+            if ir.is_raw {
+                let _ = write!(l2, "Freq : {} Hz", ir.frequency_hz);
+                let _ = write!(l3, "Pulses: {}", ir.raw_data.len());
+                let _ = write!(l4, "Preset: Ready to inspect");
+            } else {
+                let _ = write!(l2, "Proto: {}", ir.protocol.flipper_name());
+                let _ = write!(l3, "Addr : 0x{:04X}", ir.address);
+                let _ = write!(l4, "Cmd  : 0x{:02X}", ir.command);
+            }
+            let _ = preview.lines.push(l1);
+            let _ = preview.lines.push(l2);
+            let _ = preview.lines.push(l3);
+            let _ = preview.lines.push(l4);
+        }
+        EtherFolder::Nfc => {
+            let mut nfc = NfcDump::new(NfcDeviceType::Iso14443a, Vec::new(), [0, 0], 0);
+            for line in content.lines() {
+                preview.line_count = preview.line_count.saturating_add(1);
+                parse_nfc_line(line.trim(), &mut nfc);
+            }
+            let mut l1: String<44> = String::new();
+            let _ = write!(l1, "Type : {}", nfc.device_type.flipper_name());
+            let mut l2: String<44> = String::new();
+            let _ = l2.push_str("UID  :");
+            for &b in &nfc.uid {
+                let _ = write!(l2, " {:02X}", b);
+            }
+            let mut l3: String<44> = String::new();
+            let _ = write!(
+                l3,
+                "ATQA : {:02X} {:02X}  SAK: {:02X}",
+                nfc.atqa[0], nfc.atqa[1], nfc.sak
+            );
+            let mut l4: String<44> = String::new();
+            let _ = write!(l4, "Dump : {} blks, {} pgs", nfc.blocks.len(), nfc.pages.len());
+            let _ = preview.lines.push(l1);
+            let _ = preview.lines.push(l2);
+            let _ = preview.lines.push(l3);
+            let _ = preview.lines.push(l4);
+        }
+        EtherFolder::Scripts => {
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                preview.line_count = preview.line_count.saturating_add(1);
+                if preview.lines.len() < 4 {
+                    let mut s: String<44> = String::new();
+                    for ch in trimmed.chars().take(43) {
+                        let _ = s.push(ch);
+                    }
+                    let _ = preview.lines.push(s);
+                }
+            }
+        }
+    }
+
+    preview
+}
+
 #[cfg(target_arch = "xtensa")]
 pub struct StorageManager {
     vol_mgr: VolumeManager<SdCard<AsyncSpiBridge, Delay>, DummyTimeSource, 4, 4, 1>,
 }
 
 #[cfg(target_arch = "xtensa")]
+#[allow(dead_code)]
 impl StorageManager {
     pub fn new(dev: SdCardDevice) -> Self {
         let sdcard = SdCard::new(AsyncSpiBridge(dev.spi), Delay);
@@ -604,6 +765,43 @@ impl StorageManager {
         Ok(browser.page(page, page_size))
     }
 
+    pub fn inspect_file(
+        &mut self,
+        folder: EtherFolder,
+        filename: &str,
+    ) -> Result<FilePreview, StorageError> {
+        let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
+        let root = volume.open_root_dir()?;
+        let ether = root.open_dir("ether")?;
+        let dir = ether.open_dir(folder.dir_name())?;
+        let file = dir.open_file_in_dir(filename, Mode::ReadOnly)?;
+
+        let mut buf = [0u8; 256];
+        let mut text: String<2048> = String::new();
+        let mut size_bytes: u32 = 0;
+
+        while !file.is_eof() {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            for &b in &buf[..n] {
+                size_bytes = size_bytes.saturating_add(1);
+                if text.len() < 2048 {
+                    let ch = if b.is_ascii() { b as char } else { '?' };
+                    let _ = text.push(ch);
+                }
+            }
+        }
+
+        Ok(build_preview_from_text(
+            folder,
+            filename,
+            size_bytes,
+            text.as_str(),
+        ))
+    }
+
     pub fn stream_ducky_script<F: FnMut(DuckyEvent)>(
         &mut self,
         filename: &str,
@@ -798,5 +996,34 @@ mod tests {
             parse_nfc_line(l.trim(), &mut parsed);
         }
         assert_eq!(parsed, dump);
+    }
+
+    #[test]
+    fn file_preview_summarizes_sub_ir_nfc_and_script_lines() {
+        let sub = "Filetype: Flipper SubGhz Key File\nVersion: 1\nFrequency: 433920000\nProtocol: Princeton\nBit: 24\nKey: 0000000000A55A3C\nTE: 350\n";
+        let sub_p = build_preview_from_text(EtherFolder::SubGhz, "GATE.SUB", sub.len() as u32, sub);
+        assert_eq!(sub_p.line_count, 7);
+        assert_eq!(sub_p.lines[0].as_str(), "Proto: Princeton");
+        assert_eq!(sub_p.lines[1].as_str(), "Freq : 433.92 MHz");
+        assert_eq!(sub_p.lines[2].as_str(), "Bits : 24   TE: 350 us");
+
+        let ir = "Filetype: IR signals file\nVersion: 1\ntype: parsed\nprotocol: NEC\naddress: 04 00 00 00\ncommand: 08 00 00 00\n";
+        let ir_p = build_preview_from_text(EtherFolder::Infrared, "TV.IR", ir.len() as u32, ir);
+        assert_eq!(ir_p.lines[0].as_str(), "Type : PARSED");
+        assert_eq!(ir_p.lines[1].as_str(), "Proto: NEC");
+        assert_eq!(ir_p.lines[2].as_str(), "Addr : 0x0004");
+        assert_eq!(ir_p.lines[3].as_str(), "Cmd  : 0x08");
+
+        let nfc = "Filetype: Flipper NFC device\nDevice type: Mifare Classic\nUID: 04 A1 B2 C3\nATQA: 00 04\nSAK: 08\nBlock 0: AA AA AA AA AA AA AA AA AA AA AA AA AA AA AA AA\n";
+        let nfc_p = build_preview_from_text(EtherFolder::Nfc, "BADGE.NFC", 120, nfc);
+        assert_eq!(nfc_p.lines[0].as_str(), "Type : Mifare Classic 1K");
+        assert_eq!(nfc_p.lines[1].as_str(), "UID  : 04 A1 B2 C3");
+
+        let ducky = "REM demo\nGUI r\nDELAY 250\nSTRING calc\nENTER\n";
+        let d_p = build_preview_from_text(EtherFolder::Scripts, "RUN.TXT", ducky.len() as u32, ducky);
+        assert_eq!(d_p.line_count, 5);
+        assert_eq!(d_p.lines.len(), 4);
+        assert_eq!(d_p.lines[0].as_str(), "REM demo");
+        assert_eq!(d_p.lines[3].as_str(), "STRING calc");
     }
 }
