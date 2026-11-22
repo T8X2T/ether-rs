@@ -13,7 +13,7 @@ use heapless::Vec;
 pub const MAX_PULSE_TIMINGS: usize = 512;
 const GLITCH_THRESHOLD_US: i32 = 100;
 #[cfg(target_arch = "xtensa")]
-const RMT_RX_CODES: usize = 48;
+const RMT_RX_CODES: usize = 96;
 #[cfg(target_arch = "xtensa")]
 const RX_IDLE_THRESHOLD_US: u16 = 12_000;
 
@@ -93,14 +93,14 @@ unsafe impl Send for RmtSubGhz {}
 impl RmtSubGhz {
     pub fn new(
         mut gdo0_pin: GPIO3<'static>,
-        rx_creator: ChannelCreator<Async, 5>,
+        rx_creator: ChannelCreator<Async, 6>,
         tx_creator: ChannelCreator<Async, 1>,
     ) -> Self {
         let rx_cfg = RxChannelConfig::default()
             .with_clk_divider(80)
             .with_filter_threshold(GLITCH_THRESHOLD_US as u8)
             .with_idle_threshold(RX_IDLE_THRESHOLD_US)
-            .with_memsize(1);
+            .with_memsize(2);
 
         let tx_cfg = TxChannelConfig::default()
             .with_clk_divider(80)
