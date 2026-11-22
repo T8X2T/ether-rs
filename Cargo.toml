@@ -9,26 +9,26 @@ name = "ether-rs"
 path = "src/main.rs"
 
 [dependencies]
-esp-hal = { version = "1.0.0-rc.0", features = ["esp32s3", "unstable"] }
-esp-hal-embassy = { version = "0.9.1", features = ["esp32s3"] }
-esp-bootloader-esp-idf = { version = "0.2.0", features = ["esp32s3"] }
-esp-backtrace = { version = "0.17.0", features = ["esp32s3", "panic-handler", "println"] }
-esp-println = { version = "0.15.0", features = ["esp32s3", "auto"] }
-
-embassy-executor = { version = "0.7.0", features = ["task-arena-size-4096"] }
-embassy-futures = "0.1.2"
 embassy-sync = "0.6.2"
-embassy-time = "0.4.0"
-embassy-embedded-hal = "0.3.0"
 embedded-hal = "1.0.0"
 embedded-hal-async = "1.0.0"
 embedded-hal-bus = { version = "0.3.0", features = ["async"] }
-
 embedded-graphics = "0.8.2"
 embedded-graphics-core = "0.4.1"
 embedded-sdmmc = { version = "0.10.0", default-features = false }
 static_cell = "2.1.1"
 heapless = "0.8.0"
+
+[target.'cfg(target_arch = "xtensa")'.dependencies]
+esp-hal = { version = "1.0.0-rc.0", features = ["esp32s3", "unstable"] }
+esp-hal-embassy = { version = "0.9.1", features = ["esp32s3"] }
+esp-bootloader-esp-idf = { version = "0.2.0", features = ["esp32s3"] }
+esp-backtrace = { version = "0.17.0", features = ["esp32s3", "panic-handler", "println"] }
+esp-println = { version = "0.15.0", features = ["esp32s3", "auto"] }
+embassy-executor = { version = "0.7.0", features = ["task-arena-size-4096"] }
+embassy-futures = "0.1.2"
+embassy-time = "0.4.0"
+embassy-embedded-hal = "0.3.0"
 
 [profile.dev]
 opt-level = "s"

@@ -56,25 +56,6 @@ pub struct Cc1101Device {
     pub sw0: Output<'static>,
 }
 
-impl Cc1101Device {
-    pub fn set_antenna_band(&mut self, band: RfBand) {
-        match band {
-            RfBand::Mhz315 => {
-                self.sw1.set_high();
-                self.sw0.set_low();
-            }
-            RfBand::Mhz433 => {
-                self.sw1.set_high();
-                self.sw0.set_high();
-            }
-            RfBand::Mhz868Or915 => {
-                self.sw1.set_low();
-                self.sw0.set_high();
-            }
-        }
-    }
-}
-
 pub struct SdCardDevice {
     pub spi: SharedSpiDevice,
 }
@@ -115,10 +96,6 @@ pub struct PowerHold {
 impl PowerHold {
     pub fn latch_on(&mut self) {
         self.power_on.set_high();
-    }
-
-    pub fn power_off(&mut self) {
-        self.power_on.set_low();
     }
 }
 
@@ -206,6 +183,7 @@ pub async fn init_board(mut res: BoardResources) -> BoardPeripherals {
     let cc_cs = Output::new(res.cc_cs, Level::High, OutputConfig::default());
     let sd_cs = Output::new(res.sd_cs, Level::High, OutputConfig::default());
 
+    #[allow(clippy::manual_div_ceil)]
     let (rx_buffer, rx_descriptors, tx_buffer, tx_descriptors) = dma_buffers!(SPI_DMA_BUF_SIZE);
     let dma_rx_buf = DmaRxBuf::new(rx_descriptors, rx_buffer).expect("valid SPI RX DMA buf");
     let dma_tx_buf = DmaTxBuf::new(tx_descriptors, tx_buffer).expect("valid SPI TX DMA buf");

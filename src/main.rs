@@ -1,23 +1,33 @@
-#![no_std]
-#![no_main]
+#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(test), no_main)]
 
+#[cfg(target_arch = "xtensa")]
 mod board;
 mod ir;
+#[cfg(target_arch = "xtensa")]
 mod nfc;
+#[cfg(target_arch = "xtensa")]
 mod power;
 mod rf;
 mod storage;
 mod ui;
 
+#[cfg(target_arch = "xtensa")]
 use board::{
     BoardResources, DisplayDevice, EncoderInputs, Pn532Device, PowerGaugeDevices, RmtChannels,
     SdCardDevice, init_board,
 };
+#[cfg(target_arch = "xtensa")]
 use embassy_executor::Spawner;
+#[cfg(target_arch = "xtensa")]
 use embassy_futures::select::{Either, Either3, select, select3};
-use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel};
+#[cfg(target_arch = "xtensa")]
+use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel, mutex::Mutex};
+#[cfg(target_arch = "xtensa")]
 use embassy_time::{Duration, Timer};
+#[cfg(target_arch = "xtensa")]
 use esp_backtrace as _;
+#[cfg(target_arch = "xtensa")]
 use esp_hal::{
     Async,
     clock::CpuClock,
@@ -26,28 +36,41 @@ use esp_hal::{
     rmt::ChannelCreator,
     timer::timg::TimerGroup,
 };
+#[cfg(target_arch = "xtensa")]
 use esp_hal_embassy::InterruptExecutor;
+#[cfg(target_arch = "xtensa")]
 use esp_println::println;
+#[cfg(target_arch = "xtensa")]
 use heapless::{String, Vec};
+#[cfg(target_arch = "xtensa")]
 use ir::rmt_ir::{IrTransceiver, MAX_IR_TIMINGS};
+#[cfg(target_arch = "xtensa")]
 use nfc::pn532::Pn532;
+#[cfg(target_arch = "xtensa")]
 use power::battery::{BatteryMonitor, BatteryTelemetry, ChargeState};
+#[cfg(target_arch = "xtensa")]
 use rf::{
     cc1101::{Cc1101, ModulationProfile},
     rmt_subghz::{MAX_PULSE_TIMINGS, RmtSubGhz},
 };
+#[cfg(target_arch = "xtensa")]
 use static_cell::StaticCell;
+#[cfg(target_arch = "xtensa")]
 use storage::flipper_fs::StorageManager;
+#[cfg(target_arch = "xtensa")]
 use ui::{
     dashboard::{DashboardState, MenuItem},
     rgb_led::{LedStatus, RgbLedRing},
     st7789::St7789,
 };
 
+#[cfg(target_arch = "xtensa")]
 esp_bootloader_esp_idf::esp_app_desc!();
 
+#[cfg(target_arch = "xtensa")]
 static HP_EXECUTOR: StaticCell<InterruptExecutor<0>> = StaticCell::new();
 
+#[cfg(target_arch = "xtensa")]
 #[derive(Clone, Copy, Debug)]
 pub enum InputEvent {
     EncoderStep(i8),
@@ -55,58 +78,88 @@ pub enum InputEvent {
     BackPressed,
 }
 
-#[derive(Clone, Debug)]
+#[cfg(target_arch = "xtensa")]
+#[derive(Clone, Copy, Debug)]
 pub enum RfCommand {
     SetFreq(f64),
     StartRx,
     StopRx,
-    TransmitRaw(Vec<i32, MAX_PULSE_TIMINGS>),
+    TransmitRaw,
 }
 
+#[cfg(target_arch = "xtensa")]
 #[derive(Clone, Copy, Debug)]
 pub struct RfTelemetry {
     pub rssi_dbm: i16,
     pub pulse_count: u32,
 }
 
-#[derive(Clone, Debug)]
+#[cfg(target_arch = "xtensa")]
+#[derive(Clone, Copy, Debug)]
 pub enum IrCommand {
     StartRx,
     StopRx,
     SendNec { address: u16, command: u8 },
-    SendRaw(Vec<i32, MAX_IR_TIMINGS>),
+    SendRaw,
 }
 
+#[cfg(target_arch = "xtensa")]
 #[derive(Clone, Copy, Debug)]
 pub enum NfcCommand {
     StartPoll,
     StopPoll,
 }
 
+#[cfg(target_arch = "xtensa")]
 #[derive(Clone, Debug)]
 pub enum StorageCommand {
     SaveSubRaw {
         filename: String<12>,
         freq_hz: u32,
-        raw: Vec<i32, MAX_PULSE_TIMINGS>,
     },
     LoadAndTxSub(String<12>),
     SaveIrRaw {
         filename: String<12>,
-        raw: Vec<i32, MAX_IR_TIMINGS>,
+    },
+    SaveIrNec {
+        filename: String<12>,
+        address: u16,
+        command: u8,
     },
     LoadAndTxIr(String<12>),
 }
 
+#[cfg(target_arch = "xtensa")]
+static RF_TX_STAGING: Mutex<CriticalSectionRawMutex, Vec<i32, MAX_PULSE_TIMINGS>> =
+    Mutex::new(Vec::new());
+#[cfg(target_arch = "xtensa")]
+static SUB_SAVE_STAGING: Mutex<CriticalSectionRawMutex, Vec<i32, MAX_PULSE_TIMINGS>> =
+    Mutex::new(Vec::new());
+#[cfg(target_arch = "xtensa")]
+static IR_TX_STAGING: Mutex<CriticalSectionRawMutex, Vec<i32, MAX_IR_TIMINGS>> =
+    Mutex::new(Vec::new());
+#[cfg(target_arch = "xtensa")]
+static IR_SAVE_STAGING: Mutex<CriticalSectionRawMutex, Vec<i32, MAX_IR_TIMINGS>> =
+    Mutex::new(Vec::new());
+
+#[cfg(target_arch = "xtensa")]
 static INPUT_EVENTS: Channel<CriticalSectionRawMutex, InputEvent, 8> = Channel::new();
+#[cfg(target_arch = "xtensa")]
 static RF_COMMANDS: Channel<CriticalSectionRawMutex, RfCommand, 2> = Channel::new();
+#[cfg(target_arch = "xtensa")]
 static RF_TELEMETRY: Channel<CriticalSectionRawMutex, RfTelemetry, 4> = Channel::new();
+#[cfg(target_arch = "xtensa")]
 static IR_COMMANDS: Channel<CriticalSectionRawMutex, IrCommand, 2> = Channel::new();
+#[cfg(target_arch = "xtensa")]
 static NFC_COMMANDS: Channel<CriticalSectionRawMutex, NfcCommand, 2> = Channel::new();
+#[cfg(target_arch = "xtensa")]
 static STORAGE_COMMANDS: Channel<CriticalSectionRawMutex, StorageCommand, 2> = Channel::new();
+#[cfg(target_arch = "xtensa")]
 static BATTERY_TELEMETRY: Channel<CriticalSectionRawMutex, BatteryTelemetry, 2> = Channel::new();
+#[cfg(target_arch = "xtensa")]
 static LED_STATUS: Channel<CriticalSectionRawMutex, LedStatus, 4> = Channel::new();
 
+#[cfg(target_arch = "xtensa")]
 #[embassy_executor::task]
 async fn input_task(enc: EncoderInputs) {
     let mut prev_a = enc.ina.is_high();
@@ -138,6 +191,7 @@ async fn input_task(enc: EncoderInputs) {
     }
 }
 
+#[cfg(target_arch = "xtensa")]
 #[embassy_executor::task]
 async fn power_gauge_task(devs: PowerGaugeDevices) {
     let mut mon = BatteryMonitor::new(devs);
@@ -155,6 +209,7 @@ async fn power_gauge_task(devs: PowerGaugeDevices) {
     }
 }
 
+#[cfg(target_arch = "xtensa")]
 #[embassy_executor::task]
 async fn rf_task(mut radio: Cc1101, mut rmt: RmtSubGhz) {
     let _ = radio.reset().await;
@@ -184,12 +239,16 @@ async fn rf_task(mut radio: Cc1101, mut rmt: RmtSubGhz) {
                             pulse_count: total_pulses,
                         });
                         if count >= 12 {
+                            {
+                                let mut staging = SUB_SAVE_STAGING.lock().await;
+                                staging.clear();
+                                let _ = staging.extend_from_slice(&pulse_buf);
+                            }
                             let mut fname: String<12> = String::new();
                             let _ = fname.push_str("CAP001.SUB");
                             let _ = STORAGE_COMMANDS.try_send(StorageCommand::SaveSubRaw {
                                 filename: fname,
                                 freq_hz: 433_920_000,
-                                raw: pulse_buf.clone(),
                             });
                         }
                     }
@@ -202,6 +261,7 @@ async fn rf_task(mut radio: Cc1101, mut rmt: RmtSubGhz) {
     }
 }
 
+#[cfg(target_arch = "xtensa")]
 async fn handle_rf_cmd(
     radio: &mut Cc1101,
     rmt: &mut RmtSubGhz,
@@ -226,8 +286,9 @@ async fn handle_rf_cmd(
             let _ = LED_STATUS.try_send(LedStatus::IdleDim);
             false
         }
-        RfCommand::TransmitRaw(timings) => {
+        RfCommand::TransmitRaw => {
             let _ = LED_STATUS.try_send(LedStatus::RfTx);
+            let timings = { RF_TX_STAGING.lock().await.clone() };
             if radio.enter_tx().await.is_ok() {
                 let _ = rmt.transmit_pulses(&timings).await;
                 let _ = radio.set_idle().await;
@@ -243,6 +304,7 @@ async fn handle_rf_cmd(
     }
 }
 
+#[cfg(target_arch = "xtensa")]
 #[embassy_executor::task]
 async fn ir_task(mut ir: IrTransceiver) {
     let mut rx_active = false;
@@ -261,12 +323,25 @@ async fn ir_task(mut ir: IrTransceiver) {
                                 "[ir] NEC addr=0x{:04X} cmd=0x{:02X} rep={}",
                                 nec.address, nec.command, nec.repeat
                             );
+                            if !nec.repeat {
+                                let mut fname: String<12> = String::new();
+                                let _ = fname.push_str("NEC001.IR");
+                                let _ = STORAGE_COMMANDS.try_send(StorageCommand::SaveIrNec {
+                                    filename: fname,
+                                    address: nec.address,
+                                    command: nec.command,
+                                });
+                            }
                         } else {
+                            {
+                                let mut staging = IR_SAVE_STAGING.lock().await;
+                                staging.clear();
+                                let _ = staging.extend_from_slice(&buf);
+                            }
                             let mut fname: String<12> = String::new();
                             let _ = fname.push_str("IR001.IR");
                             let _ = STORAGE_COMMANDS.try_send(StorageCommand::SaveIrRaw {
                                 filename: fname,
-                                raw: buf.clone(),
                             });
                         }
                     }
@@ -279,6 +354,7 @@ async fn ir_task(mut ir: IrTransceiver) {
     }
 }
 
+#[cfg(target_arch = "xtensa")]
 async fn handle_ir_cmd(ir: &mut IrTransceiver, cmd: IrCommand, rx_active: bool) -> bool {
     match cmd {
         IrCommand::StartRx => {
@@ -293,13 +369,15 @@ async fn handle_ir_cmd(ir: &mut IrTransceiver, cmd: IrCommand, rx_active: bool) 
             let _ = ir.transmit_nec(address, command).await;
             rx_active
         }
-        IrCommand::SendRaw(timings) => {
+        IrCommand::SendRaw => {
+            let timings = { IR_TX_STAGING.lock().await.clone() };
             let _ = ir.transmit_raw(&timings).await;
             rx_active
         }
     }
 }
 
+#[cfg(target_arch = "xtensa")]
 #[embassy_executor::task]
 async fn nfc_task(dev: Pn532Device) {
     let mut pn532 = Pn532::new(dev);
@@ -341,6 +419,7 @@ async fn nfc_task(dev: Pn532Device) {
     }
 }
 
+#[cfg(target_arch = "xtensa")]
 #[embassy_executor::task]
 async fn storage_task(sdcard_dev: SdCardDevice) {
     let mut storage = StorageManager::new(sdcard_dev);
@@ -357,27 +436,42 @@ async fn storage_task(sdcard_dev: SdCardDevice) {
         }
 
         match cmd {
-            StorageCommand::SaveSubRaw {
-                filename,
-                freq_hz,
-                raw,
-            } => {
+            StorageCommand::SaveSubRaw { filename, freq_hz } => {
+                let raw = { SUB_SAVE_STAGING.lock().await.clone() };
                 let _ = storage.save_sub_raw(&filename, freq_hz, &raw);
             }
             StorageCommand::LoadAndTxSub(filename) => {
                 if let Ok(sub) = storage.load_sub_raw(&filename) {
                     let freq_mhz = sub.frequency_hz as f64 / 1_000_000.0;
+                    {
+                        let mut staging = RF_TX_STAGING.lock().await;
+                        staging.clear();
+                        let _ = staging.extend_from_slice(&sub.raw_data);
+                    }
                     let _ = RF_COMMANDS.try_send(RfCommand::SetFreq(freq_mhz));
-                    let _ = RF_COMMANDS.try_send(RfCommand::TransmitRaw(sub.raw_data));
+                    let _ = RF_COMMANDS.try_send(RfCommand::TransmitRaw);
                 }
             }
-            StorageCommand::SaveIrRaw { filename, raw } => {
+            StorageCommand::SaveIrRaw { filename } => {
+                let raw = { IR_SAVE_STAGING.lock().await.clone() };
                 let _ = storage.save_ir_raw(&filename, "capture", 38_000, &raw);
+            }
+            StorageCommand::SaveIrNec {
+                filename,
+                address,
+                command,
+            } => {
+                let _ = storage.save_ir_nec(&filename, "nec", address, command);
             }
             StorageCommand::LoadAndTxIr(filename) => {
                 if let Ok(sig) = storage.load_ir_signal(&filename) {
                     if sig.is_raw {
-                        let _ = IR_COMMANDS.try_send(IrCommand::SendRaw(sig.raw_data));
+                        {
+                            let mut staging = IR_TX_STAGING.lock().await;
+                            staging.clear();
+                            let _ = staging.extend_from_slice(&sig.raw_data);
+                        }
+                        let _ = IR_COMMANDS.try_send(IrCommand::SendRaw);
                     } else {
                         let _ = IR_COMMANDS.try_send(IrCommand::SendNec {
                             address: sig.address,
@@ -390,6 +484,7 @@ async fn storage_task(sdcard_dev: SdCardDevice) {
     }
 }
 
+#[cfg(target_arch = "xtensa")]
 #[embassy_executor::task]
 async fn rgb_led_task(pin: GPIO14<'static>, ch: ChannelCreator<Async, 2>) {
     let mut ring = RgbLedRing::new(pin, ch);
@@ -401,6 +496,7 @@ async fn rgb_led_task(pin: GPIO14<'static>, ch: ChannelCreator<Async, 2>) {
     }
 }
 
+#[cfg(target_arch = "xtensa")]
 #[embassy_executor::task]
 async fn ui_task(display_dev: DisplayDevice) {
     let mut display = St7789::new(display_dev);
@@ -484,6 +580,7 @@ async fn ui_task(display_dev: DisplayDevice) {
     }
 }
 
+#[cfg(target_arch = "xtensa")]
 #[esp_hal_embassy::main]
 async fn main(spawner: Spawner) {
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
@@ -572,7 +669,8 @@ async fn main(spawner: Spawner) {
         .spawn(ui_task(board.display))
         .expect("spawn ui_task");
 
-    let _keep_power = board.power;
+    let mut keep_power = board.power;
+    keep_power.latch_on();
 
     loop {
         Timer::after(Duration::from_secs(60)).await;

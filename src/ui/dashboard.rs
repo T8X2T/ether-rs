@@ -1,4 +1,6 @@
+#[cfg(target_arch = "xtensa")]
 use core::fmt::Write;
+#[cfg(target_arch = "xtensa")]
 use embedded_graphics::{
     mono_font::{MonoTextStyle, ascii::FONT_6X10},
     pixelcolor::Rgb565,
@@ -6,8 +8,11 @@ use embedded_graphics::{
     primitives::{Line, PrimitiveStyle, Rectangle},
     text::Text,
 };
-use heapless::{Deque, String};
+use heapless::Deque;
+#[cfg(target_arch = "xtensa")]
+use heapless::String;
 
+#[cfg(target_arch = "xtensa")]
 use super::st7789::{SCREEN_HEIGHT, SCREEN_WIDTH, STRIP_HEIGHT, St7789};
 
 pub const MENU_ITEMS: [MenuItem; 5] = [
@@ -81,6 +86,7 @@ impl DashboardState {
         MENU_ITEMS[self.selected]
     }
 
+    #[cfg(target_arch = "xtensa")]
     pub async fn render(&self, display: &mut St7789) {
         let bg = Rgb565::BLACK;
         let mut y = 0u16;
@@ -92,6 +98,7 @@ impl DashboardState {
         }
     }
 
+    #[cfg(target_arch = "xtensa")]
     fn draw_frame(&self, display: &mut St7789) {
         let pri = Rgb565::new(0x1F, 0x30, 0x1F);
         let accent = Rgb565::CSS_CYAN;
@@ -173,5 +180,33 @@ impl DashboardState {
             }
             prev_pt = Some(pt);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encoder_navigation_wraps() {
+        let mut dash = DashboardState::new();
+        assert_eq!(dash.selected_item(), MenuItem::SubGhzRx);
+        dash.move_selection(-1);
+        assert_eq!(dash.selected_item(), MenuItem::Settings);
+        dash.move_selection(1);
+        assert_eq!(dash.selected_item(), MenuItem::SubGhzRx);
+        dash.move_selection(2);
+        assert_eq!(dash.selected_item(), MenuItem::Ir);
+    }
+
+    #[test]
+    fn rssi_ring_buffer_evicts_oldest() {
+        let mut dash = DashboardState::new();
+        for i in 0..70 {
+            dash.push_rssi(-100 + i);
+        }
+        assert_eq!(dash.rssi_history.len(), 64);
+        assert_eq!(dash.rssi_history.front().copied(), Some(-94));
+        assert_eq!(dash.rssi_history.back().copied(), Some(-31));
     }
 }
