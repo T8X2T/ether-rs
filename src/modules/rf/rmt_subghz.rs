@@ -1,11 +1,13 @@
 #[cfg(target_arch = "xtensa")]
+use embassy_time::{Duration, Timer};
+#[cfg(target_arch = "xtensa")]
 use esp_hal::{
     Async,
     gpio::{Flex, Level},
     peripherals::GPIO3,
     rmt::{
         Channel, ChannelCreator, DynChannelAccess, PulseCode, Rx, RxChannelAsync, RxChannelConfig,
-        RxChannelCreator, Tx, TxChannelAsync, TxChannelConfig, TxChannelCreator,
+        RxChannelCreator, TxChannelAsync, TxChannelConfig, TxChannelCreator,
     },
 };
 use heapless::Vec;
@@ -62,12 +64,13 @@ pub fn decode_rmt_frames(raw: &[u32], out: &mut Vec<i32, MAX_PULSE_TIMINGS>) -> 
     out.len()
 }
 
-pub fn encode_rmt_frames(timings: &[i32]) -> Vec<u32, 256> {
-    let mut codes: Vec<u32, 256> = Vec::new();
+pub fn encode_rmt_frames(timings: &[i32]) -> Vec<u32, 192> {
+    let mut codes: Vec<u32, 192> = Vec::new();
+    let max_pairs = timings.len().min(382);
     let mut i = 0;
-    while i < timings.len() {
+    while i < max_pairs && codes.len() < 191 {
         let (lvl1, len1) = decode_signed_duration(timings[i]);
-        let (lvl2, len2) = if i + 1 < timings.len() {
+        let (lvl2, len2) = if i + 1 < max_pairs {
             decode_signed_duration(timings[i + 1])
         } else {
             (false, 0)
@@ -82,8 +85,7 @@ pub fn encode_rmt_frames(timings: &[i32]) -> Vec<u32, 256> {
 #[cfg(target_arch = "xtensa")]
 pub struct RmtSubGhz {
     gdo0_pin: GPIO3<'static>,
-    rx: Channel<Async, DynChannelAccess<Rx>>,
-    tx: Channel<Async, DynChannelAccess<Tx>>,
+    rx: Option<Channel<Async, DynChannelAccess<Rx>>>,
 }
 
 #[cfg(target_arch = "xtensa")]
@@ -91,62 +93,92 @@ unsafe impl Send for RmtSubGhz {}
 
 #[cfg(target_arch = "xtensa")]
 impl RmtSubGhz {
-    pub fn new(
-        mut gdo0_pin: GPIO3<'static>,
-        rx_creator: ChannelCreator<Async, 6>,
-        tx_creator: ChannelCreator<Async, 1>,
-    ) -> Self {
+    pub fn new(gdo0_pin: GPIO3<'static>, rx_creator: ChannelCreator<Async, 6>) -> Self {
+        let mut rf = Self { gdo0_pin, rx: None };
+        rf.reattach_rx(rx_creator);
+        rf
+    }
+
+    pub fn release_rx(&mut self) {
+        self.rx = None;
+    }
+
+    pub fn reattach_rx(&mut self, rx_creator: ChannelCreator<Async, 6>) {
+        {
+            let mut flex = Flex::new(self.gdo0_pin.reborrow());
+            flex.set_output_enable(false);
+            flex.set_input_enable(true);
+        }
+
+        // Blocks 6..=7 (memsize = 2 = 96 RX words at 1 MHz = 1 us/tick), disjoint from LED CH0 (0..=3).
         let rx_cfg = RxChannelConfig::default()
             .with_clk_divider(80)
             .with_filter_threshold(GLITCH_THRESHOLD_US as u8)
             .with_idle_threshold(RX_IDLE_THRESHOLD_US)
             .with_memsize(2);
 
-        let tx_cfg = TxChannelConfig::default()
-            .with_clk_divider(80)
-            .with_idle_output(true)
-            .with_idle_output_level(Level::Low)
-            .with_memsize(1);
-
-        let rx = rx_creator
-            .configure_rx(gdo0_pin.reborrow(), rx_cfg)
-            .expect("RMT RX config")
-            .degrade();
-
-        let tx = tx_creator
-            .configure_tx(gdo0_pin.reborrow(), tx_cfg)
-            .expect("RMT TX config")
-            .degrade();
-
-        let mut flex = Flex::new(gdo0_pin.reborrow());
-        flex.set_output_enable(false);
-        flex.set_input_enable(true);
-
-        Self { gdo0_pin, rx, tx }
+        self.rx = Some(
+            rx_creator
+                .configure_rx(self.gdo0_pin.reborrow(), rx_cfg)
+                .expect("RMT RX config")
+                .degrade(),
+        );
     }
 
     pub async fn capture_pulses(&mut self, out: &mut Vec<i32, MAX_PULSE_TIMINGS>) -> usize {
         out.clear();
-
-        let mut flex = Flex::new(self.gdo0_pin.reborrow());
-        flex.set_output_enable(false);
-        flex.set_input_enable(true);
+        let Some(rx) = &mut self.rx else {
+            return 0;
+        };
 
         let mut raw: [u32; RMT_RX_CODES] = [PulseCode::empty(); RMT_RX_CODES];
-        if self.rx.receive(&mut raw).await.is_err() {
+        if rx.receive(&mut raw).await.is_err() {
             return 0;
         }
 
         decode_rmt_frames(&raw, out)
     }
 
-    pub async fn transmit_pulses(&mut self, timings: &[i32]) -> Result<(), esp_hal::rmt::Error> {
-        let mut flex = Flex::new(self.gdo0_pin.reborrow());
-        flex.set_output_enable(true);
+    pub async fn transmit_with_ch0(
+        &mut self,
+        tx_creator: ChannelCreator<Async, 0>,
+        timings: &[i32],
+        repeats: u8,
+    ) -> Result<(), esp_hal::rmt::Error> {
+        let tx_cfg = TxChannelConfig::default()
+            .with_clk_divider(80)
+            .with_carrier_modulation(false)
+            .with_idle_output(true)
+            .with_idle_output_level(Level::Low)
+            .with_memsize(4);
 
-        let codes = encode_rmt_frames(timings);
-        let res = self.tx.transmit(&codes).await;
+        let mut tx = tx_creator
+            .configure_tx(self.gdo0_pin.reborrow(), tx_cfg)
+            .expect("RMT RF TX config")
+            .degrade();
+
+        let mut res = Ok(());
+        let reps = repeats.max(1);
+        for rep in 0..reps {
+            for chunk in timings.chunks(382) {
+                let codes = encode_rmt_frames(chunk);
+                if let Err(e) = tx.transmit(&codes).await {
+                    res = Err(e);
+                    break;
+                }
+            }
+            if res.is_err() {
+                break;
+            }
+            if rep + 1 < reps {
+                Timer::after(Duration::from_millis(8)).await;
+            }
+        }
+        drop(tx);
+
+        let mut flex = Flex::new(self.gdo0_pin.reborrow());
         flex.set_output_enable(false);
+        flex.set_input_enable(true);
         res
     }
 }

@@ -1,5 +1,5 @@
 #[cfg(target_arch = "xtensa")]
-use crate::hal::board::{Cc1101Device, RfBand, SharedSpiDevice};
+use crate::hal::board::{Cc1101Device, RfBand, SPI_TRANSACTION_GATE, SharedSpiDevice};
 #[cfg(not(target_arch = "xtensa"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RfBand {
@@ -17,7 +17,9 @@ use esp_hal::gpio::{Input, Output};
 
 const XOSC_MHZ: f64 = 26.0;
 
+#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
 pub const ISM_SCAN_FREQS_MHZ: [f64; 7] = [300.00, 303.875, 315.00, 390.00, 433.92, 868.35, 915.00];
+#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
 pub const PEAK_RSSI_THRESHOLD_DBM: i16 = -75;
 
 pub fn band_for_freq(freq_mhz: f64) -> Option<RfBand> {
@@ -49,6 +51,19 @@ pub fn sw_pins_for_band(band: RfBand) -> (bool, bool) {
     }
 }
 
+/// Bruce / SmartRC VCO calibration registers (TEST0, FSCAL2) and FSCTRL0 offset per ISM band.
+pub fn vco_cal_for_freq(freq_mhz: f64) -> (u8, u8, u8) {
+    let low_vco = (300.0..=322.8).contains(&freq_mhz)
+        || (378.0..=430.5).contains(&freq_mhz)
+        || (779.0..=861.0).contains(&freq_mhz);
+    if low_vco {
+        (0x0B, 0x0A, 0x00)
+    } else {
+        (0x09, 0x2A, 0x00)
+    }
+}
+
+#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
 pub mod reg {
     pub const IOCFG0: u8 = 0x02;
     pub const PKTCTRL1: u8 = 0x07;
@@ -85,6 +100,7 @@ pub mod reg {
     pub const PATABLE: u8 = 0x3E;
 }
 
+#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
 pub mod strobe {
     pub const SRES: u8 = 0x30;
     pub const SCAL: u8 = 0x33;
@@ -101,11 +117,13 @@ const READ_BURST: u8 = 0xC0;
 #[cfg(target_arch = "xtensa")]
 const WRITE_BURST: u8 = 0x40;
 
+#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModulationProfile {
     Ook650Khz,
 }
 
+#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cc1101Error<E> {
     Spi(E),
@@ -151,18 +169,21 @@ impl Cc1101 {
     }
 
     pub async fn strobe(&mut self, cmd: u8) -> Result<u8, Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>> {
+        let _gate = SPI_TRANSACTION_GATE.lock().await;
         let mut buf = [cmd];
         self.spi.transfer_in_place(&mut buf).await?;
         Ok(buf[0])
     }
 
     pub async fn write_reg(&mut self, addr: u8, val: u8) -> Result<(), Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>> {
+        let _gate = SPI_TRANSACTION_GATE.lock().await;
         let buf = [addr & 0x3F, val];
         self.spi.write(&buf).await?;
         Ok(())
     }
 
     pub async fn read_status(&mut self, addr: u8) -> Result<u8, Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>> {
+        let _gate = SPI_TRANSACTION_GATE.lock().await;
         let mut rx = [0u8; 1];
         let tx = [addr | READ_BURST];
         self.spi
@@ -172,6 +193,7 @@ impl Cc1101 {
     }
 
     pub async fn write_burst(&mut self, addr: u8, data: &[u8]) -> Result<(), Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>> {
+        let _gate = SPI_TRANSACTION_GATE.lock().await;
         let header = [addr | WRITE_BURST];
         self.spi
             .transaction(&mut [Operation::Write(&header), Operation::Write(data)])
@@ -222,10 +244,16 @@ impl Cc1101 {
         }
 
         self.set_idle().await?;
+        let (test0, fscal2, fsctrl0) = vco_cal_for_freq(freq_mhz);
         let (f2, f1, f0) = compute_freq_regs(freq_mhz);
+        self.write_reg(reg::FSCTRL0, fsctrl0).await?;
         self.write_reg(reg::FREQ2, f2).await?;
         self.write_reg(reg::FREQ1, f1).await?;
         self.write_reg(reg::FREQ0, f0).await?;
+        self.write_reg(reg::TEST0, test0).await?;
+        self.write_reg(reg::FSCAL2, fscal2).await?;
+        self.strobe(strobe::SCAL).await?;
+        self.wait_idle().await?;
         Ok(())
     }
 
@@ -319,5 +347,9 @@ mod tests {
         assert_eq!(sw_pins_for_band(RfBand::Mhz315), (true, false));
         assert_eq!(sw_pins_for_band(RfBand::Mhz433), (true, true));
         assert_eq!(sw_pins_for_band(RfBand::Mhz868Or915), (false, true));
+
+        assert_eq!(vco_cal_for_freq(315.0), (0x0B, 0x0A, 0x00));
+        assert_eq!(vco_cal_for_freq(433.92), (0x09, 0x2A, 0x00));
+        assert_eq!(vco_cal_for_freq(868.35), (0x09, 0x2A, 0x00));
     }
 }

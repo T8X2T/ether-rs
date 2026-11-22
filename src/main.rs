@@ -7,9 +7,11 @@ mod storage;
 mod ui;
 
 #[cfg(target_arch = "xtensa")]
+use core::fmt::Write as _;
+#[cfg(target_arch = "xtensa")]
 use embassy_executor::Spawner;
 #[cfg(target_arch = "xtensa")]
-use embassy_futures::select::{Either4, select4};
+use embassy_futures::select::{Either, Either6, select, select4, select5, select6};
 #[cfg(target_arch = "xtensa")]
 use embassy_sync::{
     blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel, mutex::Mutex, signal::Signal,
@@ -23,12 +25,13 @@ use esp_hal::{
     Async,
     clock::CpuClock,
     interrupt::{Priority, software::SoftwareInterruptControl},
-    peripherals::{GPIO6, GPIO14},
-    rmt::ChannelCreator,
+    peripherals::{GPIO6, GPIO14, RMT},
+    rmt::{ChannelCreator, Rmt},
     rtc_cntl::{
         Rtc,
         sleep::{Ext0WakeupSource, WakeupLevel},
     },
+    time::Rate,
     timer::timg::TimerGroup,
 };
 #[cfg(target_arch = "xtensa")]
@@ -38,22 +41,38 @@ use esp_println::println;
 #[cfg(target_arch = "xtensa")]
 use hal::{
     board::{
-        BoardResources, DisplayDevice, EncoderInputs, PowerGaugeDevices, RmtChannels,
+        BoardResources, DisplayDevice, EncoderInputs, Pn532Device, PowerGaugeDevices, RmtChannels,
         SPI_TRANSACTION_GATE, SdCardDevice, init_board,
     },
     display::St7789,
     input::{InputEvent, QuadratureDecoder},
-    led::{LedBrightness, LedColor, Ws2812Ring},
+    led::{LedBrightness, LedColor, Rgb, Ws2812Ring},
     power::{BatteryMonitor, BatteryTelemetry, ChargeState},
 };
 #[cfg(target_arch = "xtensa")]
 use heapless::{String, Vec};
 #[cfg(target_arch = "xtensa")]
+use modules::{
+    ir::{
+        protocols::{IrFrame, TVBGONE_CODES, encode_ir},
+        rmt_ir::{IrTransceiver, MAX_IR_TIMINGS},
+    },
+    nfc::{
+        pn532::Pn532,
+        protocols::{NfcDeviceType, NfcDump, classify_iso14443a},
+    },
+    rf::{
+        cc1101::{Cc1101, ISM_SCAN_FREQS_MHZ, ModulationProfile},
+        protocols::{DecodedSubGhz, decode_ook, encode_ook},
+        rmt_subghz::{MAX_PULSE_TIMINGS, RmtSubGhz},
+    },
+};
+#[cfg(target_arch = "xtensa")]
 use static_cell::StaticCell;
 #[cfg(target_arch = "xtensa")]
 use storage::{
     flipper_fs::{FilePreview, StorageManager},
-    sd_browser::{DirPage, EtherFolder},
+    sd_browser::{DirPage, matches_ext},
 };
 #[cfg(target_arch = "xtensa")]
 use ui::{
@@ -70,32 +89,130 @@ static HP_EXECUTOR: StaticCell<InterruptExecutor<0>> = StaticCell::new();
 #[cfg(target_arch = "xtensa")]
 #[derive(Clone, Copy, Debug)]
 enum LedCommand {
-    Set {
+    SetUser {
         color: LedColor,
         brightness: LedBrightness,
     },
+    SetOverride(Rgb),
+    RestoreUser,
+    ReleaseForTx,
+}
+
+#[cfg(target_arch = "xtensa")]
+#[derive(Clone, Copy, Debug)]
+enum RfCommand {
+    SetFreq(f64),
+    StartRx,
+    StartAnalyzer,
+    StopRx,
+    TransmitRaw,
+    TransmitTempFreq(f64),
+    Sleep,
+}
+
+#[cfg(target_arch = "xtensa")]
+#[derive(Clone, Copy, Debug)]
+enum RfTelemetry {
+    Sniffed {
+        rssi_dbm: i16,
+        pulse_count: u32,
+        decoded: Option<DecodedSubGhz>,
+    },
+    AnalyzerSweep {
+        rssi: [i16; 7],
+        peak_idx: usize,
+        peak_dbm: i16,
+    },
+}
+
+#[cfg(target_arch = "xtensa")]
+#[derive(Clone, Copy, Debug)]
+enum IrCommand {
+    StartRx,
+    StopRx,
+    StartTvBGone,
+    SendFrame(IrFrame),
+    SendRaw { freq_hz: u32 },
+}
+
+#[cfg(target_arch = "xtensa")]
+#[derive(Clone, Copy, Debug)]
+struct IrTelemetry {
+    frame: Option<IrFrame>,
+    raw_pulses: u16,
+}
+
+#[cfg(target_arch = "xtensa")]
+#[derive(Clone, Copy, Debug)]
+enum NfcCommand {
+    StartPoll { dump: bool },
+    StopPoll,
+    PowerDown,
 }
 
 #[cfg(target_arch = "xtensa")]
 #[derive(Clone, Debug)]
 enum StorageCommand {
     MountRefresh,
-    ListDir {
-        folder: EtherFolder,
+    ListPath {
+        path: String<128>,
         page: usize,
     },
-    InspectFile {
-        folder: EtherFolder,
+    InspectPath {
+        path: String<128>,
         filename: String<64>,
+    },
+    LoadSubForTx {
+        path: String<128>,
+        filename: String<64>,
+    },
+    LoadIrForTx {
+        path: String<128>,
+        filename: String<64>,
+    },
+    SaveSubCapture {
+        freq_hz: u32,
+        decoded: Option<DecodedSubGhz>,
+    },
+    SaveIrCapture {
+        frame: Option<IrFrame>,
+    },
+    SaveNfcCapture,
+}
+
+#[cfg(target_arch = "xtensa")]
+#[derive(Clone, Debug)]
+enum AppEvent {
+    DirReady,
+    PreviewReady,
+    SdCapacity(u64),
+    SavedFile(&'static str),
+    TvBGoneProgress {
+        sent: u8,
+        total: u8,
+        proto: &'static str,
+        done: bool,
+    },
+    NfcStatus {
+        ok: bool,
+        ver: u8,
+        rev: u8,
+        irq_low: bool,
+    },
+    NfcTag {
+        device_type: NfcDeviceType,
+        uid: Vec<u8, 10>,
+        atqa: [u8; 2],
+        sak: u8,
+        blocks: u16,
+        pages: u16,
     },
 }
 
 #[cfg(target_arch = "xtensa")]
-#[derive(Clone, Copy, Debug)]
-enum AppEvent {
-    DirReady,
-    PreviewReady,
-}
+struct SendCh0(ChannelCreator<Async, 0>);
+#[cfg(target_arch = "xtensa")]
+unsafe impl Send for SendCh0 {}
 
 #[cfg(target_arch = "xtensa")]
 static INPUT_EVENTS: Channel<CriticalSectionRawMutex, InputEvent, 16> = Channel::new();
@@ -104,75 +221,145 @@ static BATTERY_TELEMETRY: Channel<CriticalSectionRawMutex, BatteryTelemetry, 4> 
 #[cfg(target_arch = "xtensa")]
 static LED_COMMANDS: Channel<CriticalSectionRawMutex, LedCommand, 4> = Channel::new();
 #[cfg(target_arch = "xtensa")]
+static RF_COMMANDS: Channel<CriticalSectionRawMutex, RfCommand, 8> = Channel::new();
+#[cfg(target_arch = "xtensa")]
+static RF_TELEMETRY: Channel<CriticalSectionRawMutex, RfTelemetry, 8> = Channel::new();
+#[cfg(target_arch = "xtensa")]
+static IR_COMMANDS: Channel<CriticalSectionRawMutex, IrCommand, 8> = Channel::new();
+#[cfg(target_arch = "xtensa")]
+static IR_TELEMETRY: Channel<CriticalSectionRawMutex, IrTelemetry, 4> = Channel::new();
+#[cfg(target_arch = "xtensa")]
+static NFC_COMMANDS: Channel<CriticalSectionRawMutex, NfcCommand, 4> = Channel::new();
+#[cfg(target_arch = "xtensa")]
 static STORAGE_COMMANDS: Channel<CriticalSectionRawMutex, StorageCommand, 8> = Channel::new();
 #[cfg(target_arch = "xtensa")]
 static SD_STATUS: Signal<CriticalSectionRawMutex, bool> = Signal::new();
 #[cfg(target_arch = "xtensa")]
 static APP_EVENTS: Channel<CriticalSectionRawMutex, AppEvent, 8> = Channel::new();
+
+#[cfg(target_arch = "xtensa")]
+static RMT_TX_BORROW_GATE: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
+#[cfg(target_arch = "xtensa")]
+static LED_RMT_RELEASED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+#[cfg(target_arch = "xtensa")]
+static LED_RMT_RETURN: Signal<CriticalSectionRawMutex, SendCh0> = Signal::new();
+#[cfg(target_arch = "xtensa")]
+static RF_SLEEP_DONE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+#[cfg(target_arch = "xtensa")]
+static NFC_SLEEP_DONE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+#[cfg(target_arch = "xtensa")]
+static SLEEP_READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
 #[cfg(target_arch = "xtensa")]
 static DIR_PAGE_STAGING: Mutex<CriticalSectionRawMutex, Option<DirPage>> = Mutex::new(None);
 #[cfg(target_arch = "xtensa")]
 static FILE_PREVIEW_STAGING: Mutex<CriticalSectionRawMutex, Option<FilePreview>> = Mutex::new(None);
 #[cfg(target_arch = "xtensa")]
-static SLEEP_READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+static RF_TX_STAGING: Mutex<CriticalSectionRawMutex, Vec<i32, MAX_PULSE_TIMINGS>> =
+    Mutex::new(Vec::new());
+#[cfg(target_arch = "xtensa")]
+static SUB_SAVE_STAGING: Mutex<CriticalSectionRawMutex, Vec<i32, MAX_PULSE_TIMINGS>> =
+    Mutex::new(Vec::new());
+#[cfg(target_arch = "xtensa")]
+static IR_RAW_STAGING: Mutex<CriticalSectionRawMutex, Vec<i32, MAX_IR_TIMINGS>> =
+    Mutex::new(Vec::new());
+#[cfg(target_arch = "xtensa")]
+static NFC_SAVE_STAGING: Mutex<CriticalSectionRawMutex, Option<NfcDump>> = Mutex::new(None);
 
 #[cfg(target_arch = "xtensa")]
 #[embassy_executor::task]
-async fn input_task(enc: EncoderInputs) {
+async fn input_task(mut enc: EncoderInputs) {
     let mut decoder = QuadratureDecoder::new(enc.ina.is_high(), enc.inb.is_high());
-    let mut sel_hold_ms: u32 = 0;
+    let mut sel_down_ms: Option<u64> = None;
     let mut sel_long_sent = false;
-    let mut back_hold_ms: u32 = 0;
+    let mut sel_suppressed = false;
+    let mut back_down_ms: Option<u64> = None;
     let mut last_countdown: u8 = 0;
 
     loop {
-        let now_ms = Instant::now().as_millis();
-        let step = decoder.update(enc.ina.is_high(), enc.inb.is_high(), now_ms);
-        if step != 0 {
-            let _ = INPUT_EVENTS.try_send(InputEvent::EncoderStep(step));
-        }
+        if enc.key.is_high() && enc.back.is_high() {
+            let _ = select4(
+                enc.ina.wait_for_any_edge(),
+                enc.inb.wait_for_any_edge(),
+                enc.key.wait_for_any_edge(),
+                enc.back.wait_for_any_edge(),
+            )
+            .await;
 
-        if enc.key.is_low() {
-            sel_hold_ms = sel_hold_ms.saturating_add(5);
-            if sel_hold_ms >= 600 && !sel_long_sent {
-                sel_long_sent = true;
-                let _ = INPUT_EVENTS.try_send(InputEvent::SelectLong);
+            let now_ms = Instant::now().as_millis();
+            let step = decoder.update(enc.ina.is_high(), enc.inb.is_high(), now_ms);
+            if step != 0 {
+                let _ = INPUT_EVENTS.try_send(InputEvent::EncoderStep(step));
+            }
+            if enc.key.is_low() && sel_down_ms.is_none() {
+                sel_suppressed = decoder.is_sel_locked(now_ms);
+                sel_down_ms = Some(now_ms);
+                sel_long_sent = false;
+            }
+            if enc.back.is_low() && back_down_ms.is_none() {
+                back_down_ms = Some(now_ms);
+                last_countdown = 0;
             }
         } else {
-            if sel_hold_ms >= 25 && !sel_long_sent {
-                let _ = INPUT_EVENTS.try_send(InputEvent::SelectShort);
-            }
-            sel_hold_ms = 0;
-            sel_long_sent = false;
-        }
+            let _ = select5(
+                enc.ina.wait_for_any_edge(),
+                enc.inb.wait_for_any_edge(),
+                enc.key.wait_for_any_edge(),
+                enc.back.wait_for_any_edge(),
+                Timer::after(Duration::from_millis(20)),
+            )
+            .await;
 
-        if enc.back.is_low() {
-            back_hold_ms = back_hold_ms.saturating_add(5);
-            if back_hold_ms >= 500 {
-                let sec = (((back_hold_ms - 500) / 1000) + 1).min(3) as u8;
-                if sec != last_countdown {
-                    last_countdown = sec;
-                    let _ = INPUT_EVENTS.try_send(InputEvent::SleepCountdown(sec));
-                }
+            let now_ms = Instant::now().as_millis();
+            let step = decoder.update(enc.ina.is_high(), enc.inb.is_high(), now_ms);
+            if step != 0 {
+                let _ = INPUT_EVENTS.try_send(InputEvent::EncoderStep(step));
             }
-            if back_hold_ms >= 3000 {
-                println!("[pwr] sleep");
-                while enc.back.is_low() {
-                    Timer::after(Duration::from_millis(20)).await;
-                }
-                Timer::after(Duration::from_millis(200)).await;
-                let _ = INPUT_EVENTS.try_send(InputEvent::DeepSleepRequested);
-                return;
-            }
-        } else {
-            if (25..500).contains(&back_hold_ms) {
-                let _ = INPUT_EVENTS.try_send(InputEvent::BackShort);
-            }
-            back_hold_ms = 0;
-            last_countdown = 0;
-        }
 
-        Timer::after(Duration::from_millis(5)).await;
+            if enc.key.is_low() {
+                let down = *sel_down_ms.get_or_insert(now_ms);
+                if !sel_suppressed
+                    && !sel_long_sent
+                    && now_ms.saturating_sub(down) >= 600
+                {
+                    sel_long_sent = true;
+                    let _ = INPUT_EVENTS.try_send(InputEvent::SelectLong);
+                }
+            } else if let Some(down) = sel_down_ms.take() {
+                if !sel_suppressed && !sel_long_sent && now_ms.saturating_sub(down) >= 12 {
+                    let _ = INPUT_EVENTS.try_send(InputEvent::SelectShort);
+                }
+                sel_long_sent = false;
+                sel_suppressed = false;
+            }
+
+            if enc.back.is_low() {
+                let down = *back_down_ms.get_or_insert(now_ms);
+                let held = now_ms.saturating_sub(down);
+                if held >= 500 {
+                    let sec = (((held - 500) / 1000) + 1).min(3) as u8;
+                    if sec != last_countdown {
+                        last_countdown = sec;
+                        let _ = INPUT_EVENTS.try_send(InputEvent::SleepCountdown(sec));
+                    }
+                }
+                if held >= 3000 {
+                    println!("[pwr] sleep");
+                    while enc.back.is_low() {
+                        Timer::after(Duration::from_millis(20)).await;
+                    }
+                    Timer::after(Duration::from_millis(200)).await;
+                    let _ = INPUT_EVENTS.try_send(InputEvent::DeepSleepRequested);
+                    return;
+                }
+            } else if let Some(down) = back_down_ms.take() {
+                let held = now_ms.saturating_sub(down);
+                if (12..500).contains(&held) {
+                    let _ = INPUT_EVENTS.try_send(InputEvent::BackShort);
+                }
+                last_countdown = 0;
+            }
+        }
     }
 }
 
@@ -203,20 +390,41 @@ async fn power_gauge_task(devs: PowerGaugeDevices) {
 #[embassy_executor::task]
 async fn rgb_led_task(pin: GPIO14<'static>, tx_creator: ChannelCreator<Async, 0>) {
     let mut ring = Ws2812Ring::new(pin, tx_creator);
-    // Hold idle LOW briefly after RMT channel setup so WS2812B resets cleanly before first frame.
+    let mut user_color = LedColor::Teal;
+    let mut user_brightness = LedBrightness::Pct25;
+    let mut override_rgb: Option<Rgb> = None;
+
     Timer::after(Duration::from_millis(10)).await;
-    if ring
-        .set_color(LedColor::Teal, LedBrightness::Pct25)
-        .await
-    {
+    if ring.set_color(user_color, user_brightness).await {
         println!("[led] init ok (8x WS2812B on GPIO14)");
     }
 
     loop {
         match LED_COMMANDS.receive().await {
-            LedCommand::Set { color, brightness } => {
-                if ring.set_color(color, brightness).await {
-                    println!("[led] {} @ {}", color.label(), brightness.label());
+            LedCommand::SetUser { color, brightness } => {
+                user_color = color;
+                user_brightness = brightness;
+                override_rgb = None;
+                let _ = ring.set_color(user_color, user_brightness).await;
+            }
+            LedCommand::SetOverride(rgb) => {
+                override_rgb = Some(rgb);
+                let _ = ring.set_rgb(rgb, user_brightness).await;
+            }
+            LedCommand::RestoreUser => {
+                override_rgb = None;
+                let _ = ring.set_color(user_color, user_brightness).await;
+            }
+            LedCommand::ReleaseForTx => {
+                let _ = ring.set_rgb(LedColor::Red.base_color(), user_brightness).await;
+                ring.release_channel();
+                LED_RMT_RELEASED.signal(());
+                let SendCh0(ch0) = LED_RMT_RETURN.wait().await;
+                ring.reattach(ch0);
+                if let Some(ov) = override_rgb {
+                    let _ = ring.set_rgb(ov, user_brightness).await;
+                } else {
+                    let _ = ring.set_color(user_color, user_brightness).await;
                 }
             }
         }
@@ -226,16 +434,20 @@ async fn rgb_led_task(pin: GPIO14<'static>, tx_creator: ChannelCreator<Async, 0>
 #[cfg(target_arch = "xtensa")]
 #[embassy_executor::task]
 async fn storage_task(dev: SdCardDevice) {
-    // Allow ST7789 initialization sequence to finish before probing SD on shared SPI2.
     Timer::after(Duration::from_millis(200)).await;
     let mut storage = StorageManager::new(dev);
+    let mut sub_seq: u16 = 1;
+    let mut ir_seq: u16 = 1;
+    let mut nfc_seq: u16 = 1;
 
     {
         let _gate = SPI_TRANSACTION_GATE.lock().await;
         match storage.init_dirs() {
             Ok(()) => {
-                println!("[sd] mounted ok (/ether ready)");
+                let cap = storage.query_capacity_bytes().unwrap_or(0);
+                println!("[sd] mounted ok cap={}B", cap);
                 SD_STATUS.signal(true);
+                let _ = APP_EVENTS.try_send(AppEvent::SdCapacity(cap));
             }
             Err(_) => {
                 println!("[sd] not mounted");
@@ -248,14 +460,21 @@ async fn storage_task(dev: SdCardDevice) {
         match STORAGE_COMMANDS.receive().await {
             StorageCommand::MountRefresh => {
                 let _gate = SPI_TRANSACTION_GATE.lock().await;
-                let ok = storage.init_dirs().is_ok();
-                println!("[sd] refresh={}", ok);
-                SD_STATUS.signal(ok);
+                if storage.init_dirs().is_ok() {
+                    let cap = storage.query_capacity_bytes().unwrap_or(0);
+                    println!("[sd] refresh ok cap={}B", cap);
+                    SD_STATUS.signal(true);
+                    let _ = APP_EVENTS.try_send(AppEvent::SdCapacity(cap));
+                } else {
+                    println!("[sd] refresh fail");
+                    SD_STATUS.signal(false);
+                    let _ = APP_EVENTS.try_send(AppEvent::SdCapacity(0));
+                }
             }
-            StorageCommand::ListDir { folder, page } => {
+            StorageCommand::ListPath { path, page } => {
                 let page_res = {
                     let _gate = SPI_TRANSACTION_GATE.lock().await;
-                    storage.list_ether_folder(folder, page, 16)
+                    storage.list_path(path.as_str(), page, 16)
                 };
                 let dir_page = match page_res {
                     Ok(p) => {
@@ -265,7 +484,7 @@ async fn storage_task(dev: SdCardDevice) {
                     Err(_) => {
                         SD_STATUS.signal(false);
                         DirPage {
-                            folder,
+                            folder: storage::sd_browser::EtherFolder::SubGhz,
                             entries: Vec::new(),
                             page: 0,
                             page_size: 16,
@@ -279,12 +498,20 @@ async fn storage_task(dev: SdCardDevice) {
                 }
                 let _ = APP_EVENTS.try_send(AppEvent::DirReady);
             }
-            StorageCommand::InspectFile { folder, filename } => {
+            StorageCommand::InspectPath { path, filename } => {
                 let preview = {
                     let _gate = SPI_TRANSACTION_GATE.lock().await;
                     storage
-                        .inspect_file(folder, filename.as_str())
-                        .unwrap_or_else(|_| FilePreview::empty(folder, filename.as_str()))
+                        .inspect_path(path.as_str(), filename.as_str())
+                        .unwrap_or_else(|_| {
+                            FilePreview::empty(
+                                storage::flipper_fs::folder_for_path_and_name(
+                                    path.as_str(),
+                                    filename.as_str(),
+                                ),
+                                filename.as_str(),
+                            )
+                        })
                 };
                 {
                     let mut slot = FILE_PREVIEW_STAGING.lock().await;
@@ -292,6 +519,890 @@ async fn storage_task(dev: SdCardDevice) {
                 }
                 let _ = APP_EVENTS.try_send(AppEvent::PreviewReady);
             }
+            StorageCommand::LoadSubForTx { path, filename } => {
+                let sub_res = {
+                    let _gate = SPI_TRANSACTION_GATE.lock().await;
+                    storage.load_sub_at_path(path.as_str(), filename.as_str())
+                };
+                if let Ok(sub) = sub_res {
+                    let mut tx_buf = RF_TX_STAGING.lock().await;
+                    tx_buf.clear();
+                    if !sub.raw_data.is_empty() {
+                        let _ = tx_buf.extend_from_slice(&sub.raw_data);
+                    } else if let Some(proto) = sub.protocol {
+                        let dec = DecodedSubGhz {
+                            protocol: proto,
+                            key: sub.key,
+                            bits: sub.bits.max(12),
+                            te_us: sub.te_us.max(150),
+                        };
+                        let encoded = encode_ook(&dec);
+                        let _ = tx_buf.extend_from_slice(&encoded);
+                    }
+                    if !tx_buf.is_empty() {
+                        let freq_mhz = sub.frequency_hz as f64 / 1_000_000.0;
+                        let _ = RF_COMMANDS.try_send(RfCommand::TransmitTempFreq(freq_mhz));
+                    }
+                }
+            }
+            StorageCommand::LoadIrForTx { path, filename } => {
+                let ir_res = {
+                    let _gate = SPI_TRANSACTION_GATE.lock().await;
+                    storage.load_ir_at_path(path.as_str(), filename.as_str())
+                };
+                if let Ok(sig) = ir_res {
+                    if sig.is_raw && !sig.raw_data.is_empty() {
+                        {
+                            let mut raw = IR_RAW_STAGING.lock().await;
+                            raw.clear();
+                            let _ = raw.extend_from_slice(&sig.raw_data);
+                        }
+                        let _ = IR_COMMANDS.try_send(IrCommand::SendRaw {
+                            freq_hz: sig.frequency_hz,
+                        });
+                    } else {
+                        let frame = IrFrame {
+                            protocol: sig.protocol,
+                            address: sig.address,
+                            command: sig.command,
+                            repeat: false,
+                        };
+                        let _ = IR_COMMANDS.try_send(IrCommand::SendFrame(frame));
+                    }
+                }
+            }
+            StorageCommand::SaveSubCapture { freq_hz, decoded } => {
+                let pulses = {
+                    let guard = SUB_SAVE_STAGING.lock().await;
+                    guard.clone()
+                };
+                if pulses.is_empty() && decoded.is_none() {
+                    continue;
+                }
+                let mut fname: String<16> = String::new();
+                let _ = write!(fname, "CAP{:03}.SUB", sub_seq);
+                sub_seq = sub_seq.saturating_add(1);
+                let saved = {
+                    let _gate = SPI_TRANSACTION_GATE.lock().await;
+                    if let Some(dec) = decoded {
+                        storage.save_sub_decoded(fname.as_str(), freq_hz, &dec)
+                    } else {
+                        storage.save_sub_raw(fname.as_str(), freq_hz, &pulses)
+                    }
+                };
+                if saved.is_ok() {
+                    println!("[sd] saved {}", fname.as_str());
+                    let _ = APP_EVENTS.try_send(AppEvent::SavedFile("SAVED .SUB"));
+                }
+            }
+            StorageCommand::SaveIrCapture { frame } => {
+                let raw = {
+                    let guard = IR_RAW_STAGING.lock().await;
+                    guard.clone()
+                };
+                if frame.is_none() && raw.is_empty() {
+                    continue;
+                }
+                let mut fname: String<16> = String::new();
+                let _ = write!(fname, "IR{:03}.IR", ir_seq);
+                ir_seq = ir_seq.saturating_add(1);
+                let saved = {
+                    let _gate = SPI_TRANSACTION_GATE.lock().await;
+                    if let Some(f) = frame {
+                        storage.save_ir_parsed(fname.as_str(), "Captured", &f)
+                    } else {
+                        storage.save_ir_raw(fname.as_str(), "RawCapture", 38_000, &raw)
+                    }
+                };
+                if saved.is_ok() {
+                    println!("[sd] saved {}", fname.as_str());
+                    let _ = APP_EVENTS.try_send(AppEvent::SavedFile("SAVED .IR"));
+                }
+            }
+            StorageCommand::SaveNfcCapture => {
+                let dump_opt = { NFC_SAVE_STAGING.lock().await.clone() };
+                let Some(dump) = dump_opt else {
+                    continue;
+                };
+                let mut fname: String<16> = String::new();
+                let _ = write!(fname, "NFC{:03}.NFC", nfc_seq);
+                nfc_seq = nfc_seq.saturating_add(1);
+                let saved = {
+                    let _gate = SPI_TRANSACTION_GATE.lock().await;
+                    storage.save_nfc_dump(fname.as_str(), &dump)
+                };
+                if saved.is_ok() {
+                    println!("[sd] saved {}", fname.as_str());
+                    let _ = APP_EVENTS.try_send(AppEvent::SavedFile("SAVED .NFC"));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RfMode {
+    Idle,
+    Rx,
+    Analyzer,
+}
+
+#[cfg(target_arch = "xtensa")]
+#[embassy_executor::task]
+async fn rf_task(mut radio: Cc1101, mut rmt_rf: RmtSubGhz) {
+    let _ = radio.reset().await;
+    match radio.read_part_version().await {
+        Ok((part, ver)) => println!("[rf] CC1101 part=0x{:02X} ver=0x{:02X}", part, ver),
+        Err(_) => println!("[rf] CC1101 probe failed"),
+    }
+    let _ = radio.configure_profile(ModulationProfile::Ook650Khz).await;
+    let mut active_freq_mhz: f64 = 433.92;
+    let _ = radio.set_frequency_mhz(active_freq_mhz).await;
+
+    let mut mode = RfMode::Idle;
+    let mut total_pulses: u32 = 0;
+    let mut pulse_buf: Vec<i32, MAX_PULSE_TIMINGS> = Vec::new();
+
+    loop {
+        match mode {
+            RfMode::Rx => match select(RF_COMMANDS.receive(), rmt_rf.capture_pulses(&mut pulse_buf)).await {
+                Either::First(cmd) => {
+                    mode = handle_rf_cmd(&mut radio, &mut rmt_rf, &mut active_freq_mhz, cmd, mode)
+                        .await;
+                }
+                Either::Second(count) => {
+                    if count > 0 {
+                        total_pulses = total_pulses.saturating_add(count as u32);
+                        let rssi_dbm = radio.rssi_dbm().await.unwrap_or(-120);
+                        let decoded = decode_ook(&pulse_buf);
+                        {
+                            let mut tx_buf = RF_TX_STAGING.lock().await;
+                            tx_buf.clear();
+                            let _ = tx_buf.extend_from_slice(&pulse_buf);
+                        }
+                        {
+                            let mut save_buf = SUB_SAVE_STAGING.lock().await;
+                            save_buf.clear();
+                            let _ = save_buf.extend_from_slice(&pulse_buf);
+                        }
+                        let _ = RF_TELEMETRY.try_send(RfTelemetry::Sniffed {
+                            rssi_dbm,
+                            pulse_count: total_pulses,
+                            decoded,
+                        });
+                    }
+                }
+            },
+            RfMode::Analyzer => {
+                match select(
+                    RF_COMMANDS.receive(),
+                    Timer::after(Duration::from_millis(20)),
+                )
+                .await
+                {
+                    Either::First(cmd) => {
+                        mode = handle_rf_cmd(
+                            &mut radio,
+                            &mut rmt_rf,
+                            &mut active_freq_mhz,
+                            cmd,
+                            mode,
+                        )
+                        .await;
+                    }
+                    Either::Second(()) => {
+                        let mut rssi = [-120i16; 7];
+                        let mut peak_idx = 0usize;
+                        let mut peak_dbm = -128i16;
+                        for (i, &freq) in ISM_SCAN_FREQS_MHZ.iter().enumerate() {
+                            if !RF_COMMANDS.is_empty() {
+                                break;
+                            }
+                            if radio.set_frequency_mhz(freq).await.is_ok()
+                                && radio.enter_rx().await.is_ok()
+                            {
+                                Timer::after(Duration::from_millis(4)).await;
+                                let val = radio.rssi_dbm().await.unwrap_or(-120);
+                                rssi[i] = val;
+                                if val > peak_dbm {
+                                    peak_dbm = val;
+                                    peak_idx = i;
+                                }
+                            }
+                        }
+                        let _ = RF_TELEMETRY.try_send(RfTelemetry::AnalyzerSweep {
+                            rssi,
+                            peak_idx,
+                            peak_dbm,
+                        });
+                    }
+                }
+            }
+            RfMode::Idle => {
+                let cmd = RF_COMMANDS.receive().await;
+                mode =
+                    handle_rf_cmd(&mut radio, &mut rmt_rf, &mut active_freq_mhz, cmd, mode).await;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+async fn transmit_ook_borrowed(
+    radio: &mut Cc1101,
+    rmt_rf: &mut RmtSubGhz,
+    tx_freq_mhz: f64,
+    restore_freq_mhz: f64,
+    return_to_rx: bool,
+) {
+    let pulses = {
+        let guard = RF_TX_STAGING.lock().await;
+        guard.clone()
+    };
+    if pulses.is_empty() {
+        return;
+    }
+
+    let _tx_gate = RMT_TX_BORROW_GATE.lock().await;
+    LED_RMT_RELEASED.reset();
+    LED_COMMANDS.send(LedCommand::ReleaseForTx).await;
+    let _ = embassy_time::with_timeout(Duration::from_millis(200), LED_RMT_RELEASED.wait()).await;
+
+    rmt_rf.release_rx();
+    let rmt = Rmt::new(unsafe { RMT::steal() }, Rate::from_mhz(80))
+        .expect("RMT RF TX reacquire")
+        .into_async();
+
+    if radio.set_frequency_mhz(tx_freq_mhz).await.is_ok() && radio.enter_tx().await.is_ok() {
+        let _ = rmt_rf.transmit_with_ch0(rmt.channel0, &pulses, 3).await;
+    }
+
+    let _ = radio.set_frequency_mhz(restore_freq_mhz).await;
+    if return_to_rx {
+        let _ = radio.enter_rx().await;
+    }
+
+    let rmt_restored = Rmt::new(unsafe { RMT::steal() }, Rate::from_mhz(80))
+        .expect("RMT RX/LED restore")
+        .into_async();
+    rmt_rf.reattach_rx(rmt_restored.channel6);
+    LED_RMT_RETURN.signal(SendCh0(rmt_restored.channel0));
+}
+
+#[cfg(target_arch = "xtensa")]
+async fn handle_rf_cmd(
+    radio: &mut Cc1101,
+    rmt_rf: &mut RmtSubGhz,
+    active_freq_mhz: &mut f64,
+    cmd: RfCommand,
+    mode: RfMode,
+) -> RfMode {
+    match cmd {
+        RfCommand::SetFreq(mhz) => {
+            *active_freq_mhz = mhz;
+            let _ = radio.set_frequency_mhz(mhz).await;
+            if mode == RfMode::Rx {
+                let _ = radio.enter_rx().await;
+            }
+            mode
+        }
+        RfCommand::StartRx => {
+            let _ = radio.set_frequency_mhz(*active_freq_mhz).await;
+            let _ = radio.enter_rx().await;
+            let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
+                r: 0,
+                g: 180,
+                b: 255,
+            }));
+            RfMode::Rx
+        }
+        RfCommand::StartAnalyzer => {
+            let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
+                r: 0,
+                g: 180,
+                b: 255,
+            }));
+            RfMode::Analyzer
+        }
+        RfCommand::StopRx => {
+            let _ = radio.set_idle().await;
+            let _ = radio.set_frequency_mhz(*active_freq_mhz).await;
+            let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
+            RfMode::Idle
+        }
+        RfCommand::TransmitRaw => {
+            transmit_ook_borrowed(
+                radio,
+                rmt_rf,
+                *active_freq_mhz,
+                *active_freq_mhz,
+                mode == RfMode::Rx,
+            )
+            .await;
+            mode
+        }
+        RfCommand::TransmitTempFreq(temp_mhz) => {
+            transmit_ook_borrowed(
+                radio,
+                rmt_rf,
+                temp_mhz,
+                *active_freq_mhz,
+                mode == RfMode::Rx,
+            )
+            .await;
+            mode
+        }
+        RfCommand::Sleep => {
+            let _ = radio.sleep().await;
+            RF_SLEEP_DONE.signal(());
+            RfMode::Idle
+        }
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IrMode {
+    Idle,
+    Rx,
+}
+
+#[cfg(target_arch = "xtensa")]
+async fn transmit_ir_borrowed(ir: &mut IrTransceiver, freq_hz: u32, timings: &[i32]) {
+    if timings.is_empty() {
+        return;
+    }
+    let _tx_gate = RMT_TX_BORROW_GATE.lock().await;
+    LED_RMT_RELEASED.reset();
+    LED_COMMANDS.send(LedCommand::ReleaseForTx).await;
+    let _ = embassy_time::with_timeout(Duration::from_millis(200), LED_RMT_RELEASED.wait()).await;
+
+    let rmt = Rmt::new(unsafe { RMT::steal() }, Rate::from_mhz(80))
+        .expect("RMT IR TX acquire")
+        .into_async();
+    let _ = ir.transmit_raw_with_ch0(rmt.channel0, freq_hz, timings).await;
+
+    let rmt_restored = Rmt::new(unsafe { RMT::steal() }, Rate::from_mhz(80))
+        .expect("RMT IR LED restore")
+        .into_async();
+    LED_RMT_RETURN.signal(SendCh0(rmt_restored.channel0));
+}
+
+#[cfg(target_arch = "xtensa")]
+async fn run_tvbgone(ir: &mut IrTransceiver) -> Option<IrCommand> {
+    let total = TVBGONE_CODES.len() as u8;
+    let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb { r: 220, g: 24, b: 0 }));
+
+    for (idx, frame) in TVBGONE_CODES.iter().enumerate() {
+        if let Ok(cmd) = IR_COMMANDS.try_receive() {
+            let _ = APP_EVENTS.try_send(AppEvent::TvBGoneProgress {
+                sent: idx as u8,
+                total,
+                proto: "Aborted",
+                done: true,
+            });
+            let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
+            return Some(cmd);
+        }
+
+        let encoded = encode_ir(frame);
+        transmit_ir_borrowed(ir, frame.protocol.carrier_hz(), &encoded).await;
+
+        let _ = APP_EVENTS.try_send(AppEvent::TvBGoneProgress {
+            sent: (idx + 1) as u8,
+            total,
+            proto: frame.protocol.flipper_name(),
+            done: false,
+        });
+
+        match select(IR_COMMANDS.receive(), Timer::after(Duration::from_millis(65))).await {
+            Either::First(cmd) => {
+                let _ = APP_EVENTS.try_send(AppEvent::TvBGoneProgress {
+                    sent: (idx + 1) as u8,
+                    total,
+                    proto: "Aborted",
+                    done: true,
+                });
+                let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
+                return Some(cmd);
+            }
+            Either::Second(()) => {}
+        }
+    }
+
+    let _ = APP_EVENTS.try_send(AppEvent::TvBGoneProgress {
+        sent: total,
+        total,
+        proto: "Complete",
+        done: true,
+    });
+    let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
+    None
+}
+
+#[cfg(target_arch = "xtensa")]
+#[embassy_executor::task]
+async fn ir_task(mut ir: IrTransceiver) {
+    let mut mode = IrMode::Idle;
+    let mut ir_buf: Vec<i32, MAX_IR_TIMINGS> = Vec::new();
+    let mut pending_cmd: Option<IrCommand> = None;
+
+    loop {
+        let cmd = if let Some(c) = pending_cmd.take() {
+            c
+        } else {
+            match mode {
+                IrMode::Rx => match select(IR_COMMANDS.receive(), ir.capture_raw(&mut ir_buf)).await {
+                    Either::First(c) => c,
+                    Either::Second(count) => {
+                        if count > 0 {
+                            let frame = IrTransceiver::decode(&ir_buf);
+                            {
+                                let mut raw = IR_RAW_STAGING.lock().await;
+                                raw.clear();
+                                let _ = raw.extend_from_slice(&ir_buf);
+                            }
+                            let _ = IR_TELEMETRY.try_send(IrTelemetry {
+                                frame,
+                                raw_pulses: count as u16,
+                            });
+                        }
+                        continue;
+                    }
+                },
+                IrMode::Idle => IR_COMMANDS.receive().await,
+            }
+        };
+
+        match cmd {
+            IrCommand::StartRx => {
+                mode = IrMode::Rx;
+                let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
+                    r: 160,
+                    g: 0,
+                    b: 255,
+                }));
+            }
+            IrCommand::StopRx => {
+                mode = IrMode::Idle;
+                let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
+            }
+            IrCommand::StartTvBGone => {
+                mode = IrMode::Idle;
+                pending_cmd = run_tvbgone(&mut ir).await;
+            }
+            IrCommand::SendFrame(frame) => {
+                let encoded = encode_ir(&frame);
+                transmit_ir_borrowed(&mut ir, frame.protocol.carrier_hz(), &encoded).await;
+            }
+            IrCommand::SendRaw { freq_hz } => {
+                let raw = {
+                    let guard = IR_RAW_STAGING.lock().await;
+                    guard.clone()
+                };
+                transmit_ir_borrowed(&mut ir, freq_hz, &raw).await;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NfcMode {
+    Idle,
+    Poll { dump: bool },
+}
+
+#[cfg(target_arch = "xtensa")]
+async fn probe_and_configure_pn532(pn532: &mut Pn532) -> Option<(u8, u8)> {
+    pn532.reset().await;
+    match pn532.get_firmware_version().await {
+        Ok(fw) => {
+            let sam_ok = pn532.sam_configuration().await.is_ok();
+            let irq_low = pn532.irq_is_low();
+            println!(
+                "[nfc] PN532 fw=0x{:02X} v{}.{} irq={} sam={}",
+                fw.ic, fw.ver, fw.rev, irq_low as u8, sam_ok as u8
+            );
+            let _ = APP_EVENTS.try_send(AppEvent::NfcStatus {
+                ok: sam_ok,
+                ver: fw.ver,
+                rev: fw.rev,
+                irq_low,
+            });
+            sam_ok.then_some((fw.ver, fw.rev))
+        }
+        Err(_) => {
+            let irq_low = pn532.irq_is_low();
+            println!("[nfc] PN532 probe failed irq={}", irq_low as u8);
+            let _ = APP_EVENTS.try_send(AppEvent::NfcStatus {
+                ok: false,
+                ver: 0,
+                rev: 0,
+                irq_low,
+            });
+            None
+        }
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+#[embassy_executor::task]
+async fn nfc_task(dev: Pn532Device) {
+    let mut pn532 = Pn532::new(dev);
+    let mut fw_info = probe_and_configure_pn532(&mut pn532).await;
+    let mut mode = NfcMode::Idle;
+    let mut armed = false;
+    let mut idle_ticks: u16 = 0;
+
+    loop {
+        match mode {
+            NfcMode::Idle => match NFC_COMMANDS.receive().await {
+                NfcCommand::StartPoll { dump } => {
+                    if fw_info.is_none() || pn532.sam_configuration().await.is_err() {
+                        fw_info = probe_and_configure_pn532(&mut pn532).await;
+                    }
+                    armed = fw_info.is_some() && pn532.start_passive_target_detection().await.is_ok();
+                    if let Some((ver, rev)) = fw_info {
+                        let _ = APP_EVENTS.try_send(AppEvent::NfcStatus {
+                            ok: true,
+                            ver,
+                            rev,
+                            irq_low: pn532.irq_is_low(),
+                        });
+                    }
+                    idle_ticks = 0;
+                    let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
+                        r: 255,
+                        g: 128,
+                        b: 0,
+                    }));
+                    mode = NfcMode::Poll { dump };
+                }
+                NfcCommand::StopPoll => {
+                    armed = false;
+                    let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
+                }
+                NfcCommand::PowerDown => {
+                    armed = false;
+                    let _ = pn532.power_down().await;
+                    NFC_SLEEP_DONE.signal(());
+                }
+            },
+            NfcMode::Poll { dump } => {
+                if !armed {
+                    match select(NFC_COMMANDS.receive(), Timer::after(Duration::from_millis(250))).await {
+                        Either::First(cmd) => match cmd {
+                            NfcCommand::StartPoll { dump: d } => mode = NfcMode::Poll { dump: d },
+                            NfcCommand::StopPoll => {
+                                let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
+                                mode = NfcMode::Idle;
+                            }
+                            NfcCommand::PowerDown => {
+                                let _ = pn532.power_down().await;
+                                NFC_SLEEP_DONE.signal(());
+                                mode = NfcMode::Idle;
+                            }
+                        },
+                        Either::Second(()) => {
+                            if fw_info.is_none() || pn532.sam_configuration().await.is_err() {
+                                fw_info = probe_and_configure_pn532(&mut pn532).await;
+                            }
+                            armed =
+                                fw_info.is_some() && pn532.start_passive_target_detection().await.is_ok();
+                            idle_ticks = 0;
+                        }
+                    }
+                    continue;
+                }
+
+                match select(NFC_COMMANDS.receive(), pn532.wait_irq_low_or_tick(15)).await {
+                    Either::First(cmd) => match cmd {
+                        NfcCommand::StartPoll { dump: d } => {
+                            armed =
+                                fw_info.is_some() && pn532.start_passive_target_detection().await.is_ok();
+                            idle_ticks = 0;
+                            mode = NfcMode::Poll { dump: d };
+                        }
+                        NfcCommand::StopPoll => {
+                            armed = false;
+                            let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
+                            mode = NfcMode::Idle;
+                        }
+                        NfcCommand::PowerDown => {
+                            armed = false;
+                            let _ = pn532.power_down().await;
+                            NFC_SLEEP_DONE.signal(());
+                            mode = NfcMode::Idle;
+                        }
+                    },
+                    Either::Second(irq_ready) => {
+                        let ready = irq_ready || pn532.poll_i2c_ready().await;
+                        if ready {
+                            armed = false;
+                            if let Ok(Some(tag)) = pn532.read_detected_passive_target().await {
+                                let atqa = tag.atqa;
+                                let sak = tag.sak;
+                                let tag_dump = if dump {
+                                    pn532.dump_tag(&tag).await
+                                } else {
+                                    let dev_type = classify_iso14443a(atqa, sak, None);
+                                    NfcDump::new(dev_type, tag.uid, atqa, sak)
+                                };
+                                let blocks = tag_dump.blocks.len() as u16;
+                                let pages = tag_dump.pages.len() as u16;
+                                let device_type = tag_dump.device_type;
+                                let uid = tag_dump.uid.clone();
+                                {
+                                    let mut slot = NFC_SAVE_STAGING.lock().await;
+                                    *slot = Some(tag_dump);
+                                }
+                                let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
+                                    r: 0,
+                                    g: 220,
+                                    b: 48,
+                                }));
+                                let _ = APP_EVENTS.try_send(AppEvent::NfcTag {
+                                    device_type,
+                                    uid,
+                                    atqa,
+                                    sak,
+                                    blocks,
+                                    pages,
+                                });
+                                mode = NfcMode::Idle;
+                            } else {
+                                Timer::after(Duration::from_millis(20)).await;
+                                armed = pn532.start_passive_target_detection().await.is_ok();
+                                idle_ticks = 0;
+                            }
+                        } else {
+                            idle_ticks = idle_ticks.saturating_add(1);
+                            // Refresh InListPassiveTarget after ~900 ms idle (matching SAM 1s timeout).
+                            if idle_ticks >= 60 {
+                                idle_ticks = 0;
+                                armed = pn532.start_passive_target_detection().await.is_ok();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+async fn handle_input_event(
+    event: InputEvent,
+    dash: &mut DashboardState,
+    display: &mut St7789,
+) {
+    match event {
+        InputEvent::EncoderStep(step) => {
+            dash.move_selection(step);
+        }
+        InputEvent::SelectShort => {
+            dash.record_input(0, "SEL");
+            match dash.active_view {
+                ActiveView::SubGhzLive => {
+                    let _ = RF_COMMANDS.try_send(RfCommand::TransmitRaw);
+                }
+                ActiveView::IrLive => {
+                    if let Some(frame) = dash.last_ir {
+                        let _ = IR_COMMANDS.try_send(IrCommand::SendFrame(frame));
+                    } else if dash.ir_raw_pulses > 0 {
+                        let _ = IR_COMMANDS.try_send(IrCommand::SendRaw { freq_hz: 38_000 });
+                    }
+                }
+                ActiveView::NfcLive => {
+                    dash.last_nfc_type = None;
+                    dash.last_nfc_uid.clear();
+                    dash.last_nfc_atqa = [0; 2];
+                    dash.last_nfc_sak = 0;
+                    dash.nfc_blocks = 0;
+                    dash.nfc_pages = 0;
+                    dash.dirty_body = true;
+                    let dump = dash.active_title == "NFC Dump";
+                    let _ = NFC_COMMANDS.try_send(NfcCommand::StartPoll { dump });
+                }
+                ActiveView::FileBrowser(_) => {
+                    if let Some(entry) = dash.selected_dir_entry().cloned() {
+                        if entry.is_dir {
+                            if dash.navigate_selected_dir() {
+                                let _ = STORAGE_COMMANDS.try_send(StorageCommand::ListPath {
+                                    path: dash.dir_path.clone(),
+                                    page: 0,
+                                });
+                            }
+                        } else {
+                            let _ = STORAGE_COMMANDS.try_send(StorageCommand::InspectPath {
+                                path: dash.dir_path.clone(),
+                                filename: entry.name,
+                            });
+                        }
+                    }
+                }
+                ActiveView::FilePreview => {
+                    if matches_ext(dash.file_preview.name.as_str(), "SUB") {
+                        dash.last_input_label = "TX .SUB";
+                        let _ = STORAGE_COMMANDS.try_send(StorageCommand::LoadSubForTx {
+                            path: dash.dir_path.clone(),
+                            filename: dash.file_preview.name.clone(),
+                        });
+                    } else if matches_ext(dash.file_preview.name.as_str(), "IR") {
+                        dash.last_input_label = "TX .IR";
+                        let _ = STORAGE_COMMANDS.try_send(StorageCommand::LoadIrForTx {
+                            path: dash.dir_path.clone(),
+                            filename: dash.file_preview.name.clone(),
+                        });
+                    }
+                }
+                ActiveView::SdInfo => {
+                    let _ = STORAGE_COMMANDS.try_send(StorageCommand::MountRefresh);
+                }
+                ActiveView::Menu => {
+                    if let Some(action) = dash.select() {
+                        match action {
+                            MenuAction::SubGhzRead => {
+                                let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
+                                let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
+                                let _ = RF_COMMANDS.try_send(RfCommand::StartRx);
+                            }
+                            MenuAction::SubGhzFreqAnalyzer => {
+                                let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
+                                let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
+                                let _ = RF_COMMANDS.try_send(RfCommand::StartAnalyzer);
+                            }
+                            MenuAction::SubGhzCycleFreq => {
+                                let _ = RF_COMMANDS.try_send(RfCommand::SetFreq(dash.freq_mhz));
+                            }
+                            MenuAction::IrRead => {
+                                let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
+                                let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
+                                let _ = IR_COMMANDS.try_send(IrCommand::StartRx);
+                            }
+                            MenuAction::IrTvBGone => {
+                                let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
+                                let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
+                                dash.tvbgone_total = TVBGONE_CODES.len() as u8;
+                                let _ = IR_COMMANDS.try_send(IrCommand::StartTvBGone);
+                            }
+                            MenuAction::NfcReadTag => {
+                                let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
+                                let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
+                                let _ = NFC_COMMANDS
+                                    .try_send(NfcCommand::StartPoll { dump: false });
+                            }
+                            MenuAction::NfcMifareDump => {
+                                let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
+                                let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
+                                let _ = NFC_COMMANDS.try_send(NfcCommand::StartPoll { dump: true });
+                            }
+                            MenuAction::ConfigLedColor | MenuAction::ConfigLedBrightness => {
+                                let _ = LED_COMMANDS.try_send(LedCommand::SetUser {
+                                    color: dash.led_color,
+                                    brightness: dash.led_brightness,
+                                });
+                            }
+                            MenuAction::FilesRoot
+                            | MenuAction::FilesSubghz
+                            | MenuAction::FilesInfrared
+                            | MenuAction::FilesNfc
+                            | MenuAction::FilesScripts
+                            | MenuAction::IrSaved
+                            | MenuAction::NfcSaved => {
+                                let _ = STORAGE_COMMANDS.try_send(StorageCommand::ListPath {
+                                    path: dash.dir_path.clone(),
+                                    page: 0,
+                                });
+                            }
+                            MenuAction::FilesSdInfo => {
+                                let _ = STORAGE_COMMANDS.try_send(StorageCommand::MountRefresh);
+                            }
+                            MenuAction::ConfigDeepSleep => {
+                                let _ = INPUT_EVENTS.try_send(InputEvent::DeepSleepRequested);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        InputEvent::SelectLong => {
+            dash.record_input(0, "SEL LONG");
+            match dash.active_view {
+                ActiveView::SubGhzLive => {
+                    let freq_hz = (dash.freq_mhz * 1_000_000.0) as u32;
+                    let _ = STORAGE_COMMANDS.try_send(StorageCommand::SaveSubCapture {
+                        freq_hz,
+                        decoded: dash.last_decoded,
+                    });
+                }
+                ActiveView::IrLive => {
+                    let _ = STORAGE_COMMANDS.try_send(StorageCommand::SaveIrCapture {
+                        frame: dash.last_ir,
+                    });
+                }
+                ActiveView::NfcLive => {
+                    let _ = STORAGE_COMMANDS.try_send(StorageCommand::SaveNfcCapture);
+                }
+                ActiveView::FileBrowser(_) if dash.dir_page.total_pages() > 1 => {
+                    let next_page = (dash.dir_page.page + 1) % dash.dir_page.total_pages();
+                    dash.dir_loading = true;
+                    dash.dirty_body = true;
+                    let _ = STORAGE_COMMANDS.try_send(StorageCommand::ListPath {
+                        path: dash.dir_path.clone(),
+                        page: next_page,
+                    });
+                }
+                _ => {}
+            }
+        }
+        InputEvent::BackShort => {
+            dash.record_input(0, "BACK");
+            dash.sleep_countdown = None;
+            match dash.active_view {
+                ActiveView::SubGhzLive | ActiveView::SubGhzAnalyzer => {
+                    let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
+                }
+                ActiveView::IrLive | ActiveView::IrTvBGone => {
+                    let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
+                }
+                ActiveView::NfcLive => {
+                    let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
+                }
+                _ => {}
+            }
+            let was_browser = matches!(dash.active_view, ActiveView::FileBrowser(_));
+            dash.back();
+            if was_browser && matches!(dash.active_view, ActiveView::FileBrowser(_)) {
+                let _ = STORAGE_COMMANDS.try_send(StorageCommand::ListPath {
+                    path: dash.dir_path.clone(),
+                    page: 0,
+                });
+            }
+        }
+        InputEvent::SleepCountdown(sec) => {
+            dash.sleep_countdown = Some(sec);
+            dash.dirty_status = true;
+        }
+        InputEvent::DeepSleepRequested => {
+            let _ = RF_COMMANDS.try_send(RfCommand::Sleep);
+            let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
+            let _ = NFC_COMMANDS.try_send(NfcCommand::PowerDown);
+            let _ = embassy_time::with_timeout(Duration::from_millis(250), RF_SLEEP_DONE.wait())
+                .await;
+            let _ = embassy_time::with_timeout(Duration::from_millis(250), NFC_SLEEP_DONE.wait())
+                .await;
+            let _ = LED_COMMANDS.try_send(LedCommand::SetUser {
+                color: dash.led_color,
+                brightness: LedBrightness::Pct0,
+            });
+            Timer::after(Duration::from_millis(25)).await;
+            display.sleep().await;
+            SLEEP_READY.signal(());
         }
     }
 }
@@ -306,125 +1417,48 @@ async fn ui_task(display_dev: DisplayDevice) {
     dash.render_dirty(&mut display).await;
 
     loop {
-        match select4(
+        match select6(
             INPUT_EVENTS.receive(),
+            RF_TELEMETRY.receive(),
             BATTERY_TELEMETRY.receive(),
             SD_STATUS.wait(),
+            IR_TELEMETRY.receive(),
             APP_EVENTS.receive(),
         )
         .await
         {
-            Either4::First(event) => match event {
-                InputEvent::EncoderStep(step) => {
-                    dash.move_selection(step);
+            Either6::First(ev) => {
+                handle_input_event(ev, &mut dash, &mut display).await;
+                while let Ok(queued) = INPUT_EVENTS.try_receive() {
+                    handle_input_event(queued, &mut dash, &mut display).await;
                 }
-                InputEvent::SelectShort => {
-                    dash.record_input(0, "SEL");
-                    match dash.active_view {
-                        ActiveView::FileBrowser(folder) => {
-                            if let Some(entry) = dash.selected_dir_entry().cloned()
-                                && !entry.is_dir
-                            {
-                                let _ = STORAGE_COMMANDS.try_send(StorageCommand::InspectFile {
-                                    folder,
-                                    filename: entry.name,
-                                });
-                            }
-                        }
-                        ActiveView::SdInfo => {
-                            let _ = STORAGE_COMMANDS.try_send(StorageCommand::MountRefresh);
-                        }
-                        ActiveView::Menu => {
-                            if let Some(action) = dash.select() {
-                                match action {
-                                    MenuAction::ConfigLedColor
-                                    | MenuAction::ConfigLedBrightness => {
-                                        let _ = LED_COMMANDS.try_send(LedCommand::Set {
-                                            color: dash.led_color,
-                                            brightness: dash.led_brightness,
-                                        });
-                                    }
-                                    MenuAction::FilesSubghz => {
-                                        let _ = STORAGE_COMMANDS.try_send(
-                                            StorageCommand::ListDir {
-                                                folder: EtherFolder::SubGhz,
-                                                page: 0,
-                                            },
-                                        );
-                                    }
-                                    MenuAction::FilesInfrared => {
-                                        let _ = STORAGE_COMMANDS.try_send(
-                                            StorageCommand::ListDir {
-                                                folder: EtherFolder::Infrared,
-                                                page: 0,
-                                            },
-                                        );
-                                    }
-                                    MenuAction::FilesNfc => {
-                                        let _ = STORAGE_COMMANDS.try_send(
-                                            StorageCommand::ListDir {
-                                                folder: EtherFolder::Nfc,
-                                                page: 0,
-                                            },
-                                        );
-                                    }
-                                    MenuAction::FilesScripts => {
-                                        let _ = STORAGE_COMMANDS.try_send(
-                                            StorageCommand::ListDir {
-                                                folder: EtherFolder::Scripts,
-                                                page: 0,
-                                            },
-                                        );
-                                    }
-                                    MenuAction::FilesSdInfo => {
-                                        let _ =
-                                            STORAGE_COMMANDS.try_send(StorageCommand::MountRefresh);
-                                    }
-                                    MenuAction::ConfigDeepSleep => {
-                                        let _ = INPUT_EVENTS
-                                            .try_send(InputEvent::DeepSleepRequested);
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        _ => {}
+            }
+            Either6::Second(telem) => match telem {
+                RfTelemetry::Sniffed {
+                    rssi_dbm,
+                    pulse_count,
+                    decoded,
+                } => {
+                    dash.push_rssi(rssi_dbm);
+                    dash.pulse_count = pulse_count;
+                    if decoded.is_some() {
+                        dash.last_decoded = decoded;
                     }
                 }
-                InputEvent::SelectLong => {
-                    dash.record_input(0, "SEL LONG");
-                    if let ActiveView::FileBrowser(folder) = dash.active_view
-                        && dash.dir_page.total_pages() > 1
-                    {
-                        let next_page = (dash.dir_page.page + 1) % dash.dir_page.total_pages();
-                        dash.dir_loading = true;
+                RfTelemetry::AnalyzerSweep {
+                    rssi,
+                    peak_idx,
+                    peak_dbm,
+                } => {
+                    dash.analyzer_rssi = rssi;
+                    dash.analyzer_peak_idx = peak_idx;
+                    dash.analyzer_peak_dbm = peak_dbm;
+                    if dash.active_view == ActiveView::SubGhzAnalyzer {
                         dash.dirty_body = true;
-                        let _ = STORAGE_COMMANDS.try_send(StorageCommand::ListDir {
-                            folder,
-                            page: next_page,
-                        });
                     }
-                }
-                InputEvent::BackShort => {
-                    dash.record_input(0, "BACK");
-                    dash.sleep_countdown = None;
-                    dash.back();
-                }
-                InputEvent::SleepCountdown(sec) => {
-                    dash.sleep_countdown = Some(sec);
-                    dash.dirty_status = true;
-                }
-                InputEvent::DeepSleepRequested => {
-                    let _ = LED_COMMANDS.try_send(LedCommand::Set {
-                        color: dash.led_color,
-                        brightness: LedBrightness::Pct0,
-                    });
-                    Timer::after(Duration::from_millis(25)).await;
-                    display.sleep().await;
-                    SLEEP_READY.signal(());
                 }
             },
-            Either4::Second(bat) => {
+            Either6::Third(bat) => {
                 dash.battery_soc = bat.soc_pct;
                 dash.battery_mv = bat.voltage_mv;
                 dash.battery_ma = bat.current_ma;
@@ -437,7 +1471,7 @@ async fn ui_task(display_dev: DisplayDevice) {
                     dash.dirty_body = true;
                 }
             }
-            Either4::Third(mounted) => {
+            Either6::Fourth(mounted) => {
                 dash.sd_mounted = mounted;
                 dash.dirty_status = true;
                 if matches!(
@@ -447,7 +1481,14 @@ async fn ui_task(display_dev: DisplayDevice) {
                     dash.dirty_body = true;
                 }
             }
-            Either4::Fourth(app_ev) => match app_ev {
+            Either6::Fifth(ir_ev) => {
+                dash.last_ir = ir_ev.frame;
+                dash.ir_raw_pulses = ir_ev.raw_pulses;
+                if dash.active_view == ActiveView::IrLive {
+                    dash.dirty_body = true;
+                }
+            }
+            Either6::Sixth(app_ev) => match app_ev {
                 AppEvent::DirReady => {
                     let page_opt = { DIR_PAGE_STAGING.lock().await.take() };
                     if let Some(page) = page_opt {
@@ -458,6 +1499,57 @@ async fn ui_task(display_dev: DisplayDevice) {
                     let preview_opt = { FILE_PREVIEW_STAGING.lock().await.take() };
                     if let Some(preview) = preview_opt {
                         dash.set_file_preview(preview);
+                    }
+                }
+                AppEvent::SdCapacity(bytes) => {
+                    dash.set_sd_capacity(bytes);
+                }
+                AppEvent::SavedFile(lbl) => {
+                    dash.last_input_label = lbl;
+                }
+                AppEvent::TvBGoneProgress {
+                    sent,
+                    total,
+                    proto,
+                    done,
+                } => {
+                    dash.tvbgone_sent = sent;
+                    dash.tvbgone_total = total;
+                    dash.tvbgone_proto = proto;
+                    dash.tvbgone_running = !done;
+                    if dash.active_view == ActiveView::IrTvBGone {
+                        dash.dirty_body = true;
+                    }
+                }
+                AppEvent::NfcStatus {
+                    ok,
+                    ver,
+                    rev,
+                    irq_low,
+                } => {
+                    dash.nfc_hw_ok = Some(ok);
+                    dash.nfc_fw_ver = (ver, rev);
+                    dash.nfc_irq_low = irq_low;
+                    if dash.active_view == ActiveView::NfcLive {
+                        dash.dirty_body = true;
+                    }
+                }
+                AppEvent::NfcTag {
+                    device_type,
+                    uid,
+                    atqa,
+                    sak,
+                    blocks,
+                    pages,
+                } => {
+                    dash.last_nfc_type = Some(device_type);
+                    dash.last_nfc_uid = uid;
+                    dash.last_nfc_atqa = atqa;
+                    dash.last_nfc_sak = sak;
+                    dash.nfc_blocks = blocks;
+                    dash.nfc_pages = pages;
+                    if dash.active_view == ActiveView::NfcLive {
+                        dash.dirty_body = true;
                     }
                 }
             },
@@ -472,7 +1564,7 @@ async fn ui_task(display_dev: DisplayDevice) {
 async fn main(spawner: Spawner) {
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
-    println!("[boot] ether-rs esp32s3 phase2 hal+sd init");
+    println!("[boot] ether-rs esp32s3 phase4 init");
 
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     esp_hal_embassy::init(timg0.timer0);
@@ -515,12 +1607,23 @@ async fn main(spawner: Spawner) {
 
     let RmtChannels {
         rgb_led_tx,
+        ir_rx,
+        cc1101_rx,
+        ir_tx_pin,
+        ir_rx_pin,
         rgb_led_pin,
     } = board.rmt;
+
+    let (cc1101_radio, gdo0_pin) = Cc1101::from_board(board.cc1101);
+    let rmt_subghz = RmtSubGhz::new(gdo0_pin, cc1101_rx);
+    let ir_txrx = IrTransceiver::new(ir_tx_pin, ir_rx_pin, ir_rx);
 
     hp_spawner
         .spawn(input_task(board.encoder))
         .expect("spawn input_task");
+    hp_spawner
+        .spawn(rf_task(cc1101_radio, rmt_subghz))
+        .expect("spawn rf_task");
 
     spawner
         .spawn(power_gauge_task(board.power_gauge))
@@ -531,6 +1634,12 @@ async fn main(spawner: Spawner) {
     spawner
         .spawn(storage_task(board.sdcard))
         .expect("spawn storage_task");
+    spawner
+        .spawn(ir_task(ir_txrx))
+        .expect("spawn ir_task");
+    spawner
+        .spawn(nfc_task(board.pn532))
+        .expect("spawn nfc_task");
     spawner
         .spawn(ui_task(board.display))
         .expect("spawn ui_task");

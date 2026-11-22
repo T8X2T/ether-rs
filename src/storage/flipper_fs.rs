@@ -1,5 +1,7 @@
 use core::fmt::Write;
-use super::sd_browser::{DirPage, EtherFolder, SdBrowser};
+use super::sd_browser::EtherFolder;
+#[cfg(target_arch = "xtensa")]
+use super::sd_browser::{DirPage, SdBrowser};
 #[cfg(target_arch = "xtensa")]
 use crate::hal::board::{SdCardDevice, SharedSpiDevice};
 use crate::modules::{
@@ -19,7 +21,7 @@ use embedded_hal::spi::{ErrorType, Operation, SpiDevice as BlockingSpiDevice};
 use embedded_hal_async::spi::SpiDevice as AsyncSpiDevice;
 #[cfg(target_arch = "xtensa")]
 use embedded_sdmmc::{
-    Error as SdmmcError, Mode, SdCard, SdCardError, TimeSource, Timestamp, VolumeIdx,
+    BlockDevice, Error as SdmmcError, Mode, SdCard, SdCardError, TimeSource, Timestamp, VolumeIdx,
     VolumeManager,
 };
 use heapless::{String, Vec};
@@ -462,9 +464,28 @@ pub fn build_preview_from_text(
     preview
 }
 
+#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
+pub fn folder_for_path_and_name(path: &str, filename: &str) -> EtherFolder {
+    if super::sd_browser::matches_ext(filename, "SUB") {
+        EtherFolder::SubGhz
+    } else if super::sd_browser::matches_ext(filename, "IR") {
+        EtherFolder::Infrared
+    } else if super::sd_browser::matches_ext(filename, "NFC") {
+        EtherFolder::Nfc
+    } else if path.contains("subghz") {
+        EtherFolder::SubGhz
+    } else if path.contains("infrared") {
+        EtherFolder::Infrared
+    } else if path.contains("nfc") {
+        EtherFolder::Nfc
+    } else {
+        EtherFolder::Scripts
+    }
+}
+
 #[cfg(target_arch = "xtensa")]
 pub struct StorageManager {
-    vol_mgr: VolumeManager<SdCard<AsyncSpiBridge, Delay>, DummyTimeSource, 4, 4, 1>,
+    vol_mgr: VolumeManager<SdCard<AsyncSpiBridge, Delay>, DummyTimeSource, 8, 4, 1>,
 }
 
 #[cfg(target_arch = "xtensa")]
@@ -474,6 +495,14 @@ impl StorageManager {
         let sdcard = SdCard::new(AsyncSpiBridge(dev.spi), Delay);
         let vol_mgr = VolumeManager::new_with_limits(sdcard, DummyTimeSource, 0x1000_0000);
         Self { vol_mgr }
+    }
+
+    pub fn query_capacity_bytes(&mut self) -> Result<u64, StorageError> {
+        let blocks = self
+            .vol_mgr
+            .device(|d| d.num_blocks())
+            .map_err(SdmmcError::DeviceError)?;
+        Ok((blocks.0 as u64) * 512)
     }
 
     pub fn init_dirs(&mut self) -> Result<(), StorageError> {
@@ -584,6 +613,52 @@ impl StorageManager {
         }
         if !line.is_empty() {
             parse_sub_line(line.trim(), &mut out);
+        }
+
+        Ok(out)
+    }
+
+    pub fn load_ir_at_path(
+        &mut self,
+        path: &str,
+        filename: &str,
+    ) -> Result<IrSignalFile, StorageError> {
+        let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
+        let mut dir = volume.open_root_dir()?;
+        for seg in path.split('/').filter(|s| !s.is_empty()) {
+            let next = dir.open_dir(seg)?;
+            dir = next;
+        }
+        let file = dir.open_file_in_dir(filename, Mode::ReadOnly)?;
+
+        let mut out = IrSignalFile {
+            is_raw: false,
+            protocol: IrProtocol::Nec,
+            frequency_hz: 38_000,
+            address: 0,
+            command: 0,
+            raw_data: Vec::new(),
+        };
+
+        let mut buf = [0u8; 128];
+        let mut line: String<256> = String::new();
+
+        while !file.is_eof() {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            for &b in &buf[..n] {
+                if b == b'\n' {
+                    parse_ir_line(line.trim(), &mut out);
+                    line.clear();
+                } else if b != b'\r' {
+                    let _ = line.push(b as char);
+                }
+            }
+        }
+        if !line.is_empty() {
+            parse_ir_line(line.trim(), &mut out);
         }
 
         Ok(out)
@@ -800,6 +875,125 @@ impl StorageManager {
             size_bytes,
             text.as_str(),
         ))
+    }
+
+    pub fn list_path(
+        &mut self,
+        path: &str,
+        page: usize,
+        page_size: usize,
+    ) -> Result<DirPage, StorageError> {
+        let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
+        let mut dir = volume.open_root_dir()?;
+        for seg in path.split('/').filter(|s| !s.is_empty()) {
+            let next = dir.open_dir(seg)?;
+            dir = next;
+        }
+
+        let folder = folder_for_path_and_name(path, "");
+        let mut browser = SdBrowser::new(folder);
+        let normalized = path.trim_end_matches('/');
+        if !normalized.is_empty() {
+            browser.push_filtered("..", true, 0, "*");
+        }
+
+        let mut name_buf: String<64> = String::new();
+        dir.iterate_dir(|entry| {
+            name_buf.clear();
+            let _ = write!(name_buf, "{}", entry.name);
+            browser.push_filtered(
+                name_buf.as_str(),
+                entry.attributes.is_directory(),
+                entry.size,
+                "*",
+            );
+            core::ops::ControlFlow::Continue(())
+        })?;
+        browser.finalize_sorted();
+        Ok(browser.page(page, page_size))
+    }
+
+    pub fn inspect_path(&mut self, path: &str, filename: &str) -> Result<FilePreview, StorageError> {
+        let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
+        let mut dir = volume.open_root_dir()?;
+        for seg in path.split('/').filter(|s| !s.is_empty()) {
+            let next = dir.open_dir(seg)?;
+            dir = next;
+        }
+        let file = dir.open_file_in_dir(filename, Mode::ReadOnly)?;
+
+        let mut buf = [0u8; 256];
+        let mut text: String<2048> = String::new();
+        let mut size_bytes: u32 = 0;
+
+        while !file.is_eof() {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            for &b in &buf[..n] {
+                size_bytes = size_bytes.saturating_add(1);
+                if text.len() < 2048 {
+                    let ch = if b.is_ascii() { b as char } else { '?' };
+                    let _ = text.push(ch);
+                }
+            }
+        }
+
+        let folder = folder_for_path_and_name(path, filename);
+        Ok(build_preview_from_text(
+            folder,
+            filename,
+            size_bytes,
+            text.as_str(),
+        ))
+    }
+
+    pub fn load_sub_at_path(
+        &mut self,
+        path: &str,
+        filename: &str,
+    ) -> Result<SubGhzRawFile, StorageError> {
+        let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
+        let mut dir = volume.open_root_dir()?;
+        for seg in path.split('/').filter(|s| !s.is_empty()) {
+            let next = dir.open_dir(seg)?;
+            dir = next;
+        }
+        let file = dir.open_file_in_dir(filename, Mode::ReadOnly)?;
+
+        let mut out = SubGhzRawFile {
+            frequency_hz: 433_920_000,
+            preset: String::new(),
+            protocol: None,
+            bits: 0,
+            key: 0,
+            te_us: 0,
+            raw_data: Vec::new(),
+        };
+
+        let mut buf = [0u8; 128];
+        let mut line: String<256> = String::new();
+
+        while !file.is_eof() {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            for &b in &buf[..n] {
+                if b == b'\n' {
+                    parse_sub_line(line.trim(), &mut out);
+                    line.clear();
+                } else if b != b'\r' {
+                    let _ = line.push(b as char);
+                }
+            }
+        }
+        if !line.is_empty() {
+            parse_sub_line(line.trim(), &mut out);
+        }
+
+        Ok(out)
     }
 
     pub fn stream_ducky_script<F: FnMut(DuckyEvent)>(

@@ -17,10 +17,10 @@ pub enum MenuId {
 impl MenuId {
     pub const fn title(self) -> &'static str {
         match self {
-            Self::Root => "ETHER-RS // HAL P2",
-            Self::SubGhz => "Sub-GHz",
-            Self::Infrared => "Infrared",
-            Self::Nfc => "RFID / NFC",
+            Self::Root => "ETHER-RS // FULL",
+            Self::SubGhz => "Sub-GHz (CC1101)",
+            Self::Infrared => "Infrared (RMT)",
+            Self::Nfc => "RFID / NFC (PN532)",
             Self::Wifi => "Wi-Fi",
             Self::Ble => "BLE",
             Self::UsbHid => "USB HID",
@@ -36,6 +36,7 @@ pub enum MenuAction {
     OpenSubmenu(MenuId),
     SubGhzRead,
     SubGhzFreqAnalyzer,
+    SubGhzCycleFreq,
     SubGhzSaved,
     SubGhzManualTx,
     IrRead,
@@ -48,6 +49,7 @@ pub enum MenuAction {
     BleScan,
     BleAdvert,
     UsbRunScript,
+    FilesRoot,
     FilesSubghz,
     FilesInfrared,
     FilesNfc,
@@ -99,27 +101,28 @@ pub fn build_menu(id: MenuId) -> OptionList<8> {
     let mut list = OptionList::new(id.title());
     match id {
         MenuId::Root => {
-            list.push("Files (SD)", MenuAction::OpenSubmenu(MenuId::Files))
+            list.push("Sub-GHz", MenuAction::OpenSubmenu(MenuId::SubGhz))
+                .push("Infrared", MenuAction::OpenSubmenu(MenuId::Infrared))
+                .push("RFID / NFC", MenuAction::OpenSubmenu(MenuId::Nfc))
+                .push("Files (SD)", MenuAction::OpenSubmenu(MenuId::Files))
                 .push("LED Color", MenuAction::ConfigLedColor)
                 .push("LED Brightness", MenuAction::ConfigLedBrightness)
-                .push("Config / Info", MenuAction::OpenSubmenu(MenuId::Config))
-                .push("Deep Sleep (GPIO6)", MenuAction::ConfigDeepSleep);
+                .push("Config / Info", MenuAction::OpenSubmenu(MenuId::Config));
         }
         MenuId::SubGhz => {
             list.push("Read / Sniff", MenuAction::SubGhzRead)
                 .push("Freq Analyzer", MenuAction::SubGhzFreqAnalyzer)
-                .push("Saved .sub", MenuAction::SubGhzSaved)
-                .push("Manual TX", MenuAction::SubGhzManualTx);
+                .push("Cycle Freq", MenuAction::SubGhzCycleFreq);
         }
         MenuId::Infrared => {
             list.push("Read IR", MenuAction::IrRead)
                 .push("TV-B-Gone", MenuAction::IrTvBGone)
-                .push("Saved .ir", MenuAction::IrSaved);
+                .push("Saved .ir Files", MenuAction::IrSaved);
         }
         MenuId::Nfc => {
             list.push("Read Tag", MenuAction::NfcReadTag)
-                .push("MIFARE Dump", MenuAction::NfcMifareDump)
-                .push("Saved .nfc", MenuAction::NfcSaved);
+                .push("MIFARE / NTAG Dump", MenuAction::NfcMifareDump)
+                .push("Saved .nfc Files", MenuAction::NfcSaved);
         }
         MenuId::Wifi => {
             list.push("Scan APs", MenuAction::WifiScanAps);
@@ -132,10 +135,11 @@ pub fn build_menu(id: MenuId) -> OptionList<8> {
             list.push("Run /scripts/*.txt", MenuAction::UsbRunScript);
         }
         MenuId::Files => {
-            list.push("Browse /subghz", MenuAction::FilesSubghz)
-                .push("Browse /infrared", MenuAction::FilesInfrared)
-                .push("Browse /nfc", MenuAction::FilesNfc)
-                .push("Browse /scripts", MenuAction::FilesScripts)
+            list.push("Browse Root /", MenuAction::FilesRoot)
+                .push("Browse /ether/subghz", MenuAction::FilesSubghz)
+                .push("Browse /ether/infrared", MenuAction::FilesInfrared)
+                .push("Browse /ether/nfc", MenuAction::FilesNfc)
+                .push("Browse /ether/scripts", MenuAction::FilesScripts)
                 .push("SD Card Info / Refresh", MenuAction::FilesSdInfo);
         }
         MenuId::Config => {
@@ -205,10 +209,7 @@ mod tests {
     fn option_list_builder_and_navigator() {
         let mut nav = MenuNavigator::new();
         assert_eq!(nav.current, MenuId::Root);
-        assert_eq!(nav.list.as_slice().len(), 5);
-
-        nav.move_by(-1);
-        assert_eq!(nav.selected_item().label, "Deep Sleep (GPIO6)");
+        assert_eq!(nav.list.as_slice().len(), 7);
 
         nav.move_by(-1);
         assert_eq!(nav.selected_item().label, "Config / Info");
@@ -225,13 +226,30 @@ mod tests {
 
         assert!(nav.pop());
         assert_eq!(nav.current, MenuId::Root);
-        assert_eq!(nav.selected, 3);
+        assert_eq!(nav.selected, 6);
 
         let files = build_menu(MenuId::Files);
-        assert_eq!(files.as_slice().len(), 5);
-        assert_eq!(files.as_slice()[0].label, "Browse /subghz");
-        assert_eq!(files.as_slice()[4].label, "SD Card Info / Refresh");
-        assert_eq!(files.as_slice()[4].action, MenuAction::FilesSdInfo);
+        assert_eq!(files.as_slice().len(), 6);
+        assert_eq!(files.as_slice()[0].label, "Browse Root /");
+        assert_eq!(files.as_slice()[0].action, MenuAction::FilesRoot);
+        assert_eq!(files.as_slice()[5].label, "SD Card Info / Refresh");
+        assert_eq!(files.as_slice()[5].action, MenuAction::FilesSdInfo);
+
+        let rf = build_menu(MenuId::SubGhz);
+        assert_eq!(rf.as_slice().len(), 3);
+        assert_eq!(rf.as_slice()[2].action, MenuAction::SubGhzCycleFreq);
+
+        let ir = build_menu(MenuId::Infrared);
+        assert_eq!(ir.as_slice().len(), 3);
+        assert_eq!(ir.as_slice()[0].action, MenuAction::IrRead);
+        assert_eq!(ir.as_slice()[1].action, MenuAction::IrTvBGone);
+        assert_eq!(ir.as_slice()[2].action, MenuAction::IrSaved);
+
+        let nfc = build_menu(MenuId::Nfc);
+        assert_eq!(nfc.as_slice().len(), 3);
+        assert_eq!(nfc.as_slice()[0].action, MenuAction::NfcReadTag);
+        assert_eq!(nfc.as_slice()[1].action, MenuAction::NfcMifareDump);
+        assert_eq!(nfc.as_slice()[2].action, MenuAction::NfcSaved);
 
         assert!(!nav.pop());
     }

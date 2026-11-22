@@ -6,18 +6,17 @@ use esp_hal::{
     dma::{DmaRxBuf, DmaTxBuf},
     dma_buffers,
     gpio::{DriveMode, Flex, Input, InputConfig, Level, Output, OutputConfig, Pull},
-    i2c::master::{Config as I2cConfig, I2c},
+    i2c::master::{BusTimeout, Config as I2cConfig, FsmTimeout, I2c, SoftwareTimeout},
     peripherals::{GPIO0, GPIO1, GPIO2, GPIO3, GPIO4, GPIO5, GPIO6, GPIO8, GPIO9, GPIO10, GPIO11, GPIO12, GPIO13, GPIO14, GPIO15, GPIO16, GPIO17, GPIO18, GPIO21, GPIO38, GPIO41, GPIO45, GPIO47, GPIO48, I2C0, RMT, SPI2, DMA_CH0},
     rmt::{ChannelCreator, Rmt},
     spi::{
         Mode as SpiMode,
         master::{Config as SpiConfig, Spi, SpiDmaBus},
     },
-    time::Rate,
+    time::{Duration as HalDuration, Rate},
 };
 use static_cell::StaticCell;
 
-#[allow(dead_code)]
 pub const PN532_I2C_ADDR: u8 = 0x24;
 pub const BQ25896_I2C_ADDR: u8 = 0x6B;
 pub const BQ27220_I2C_ADDR: u8 = 0x55;
@@ -35,7 +34,6 @@ pub static SPI_BUS: StaticCell<SharedSpiBus> = StaticCell::new();
 pub static SPI_TRANSACTION_GATE: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
 pub static I2C_BUS: StaticCell<SharedI2cBus> = StaticCell::new();
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RfBand {
     Mhz315,
@@ -49,7 +47,6 @@ pub struct DisplayDevice {
     pub bl: Output<'static>,
 }
 
-#[allow(dead_code)]
 pub struct Cc1101Device {
     pub spi: SharedSpiDevice,
     pub gdo0_pin: GPIO3<'static>,
@@ -62,7 +59,6 @@ pub struct SdCardDevice {
     pub spi: SharedSpiDevice,
 }
 
-#[allow(dead_code)]
 pub struct Pn532Device {
     pub i2c: SharedI2cDevice,
     pub irq: Input<'static>,
@@ -83,6 +79,10 @@ pub struct EncoderInputs {
 
 pub struct RmtChannels {
     pub rgb_led_tx: ChannelCreator<Async, 0>,
+    pub ir_rx: ChannelCreator<Async, 4>,
+    pub cc1101_rx: ChannelCreator<Async, 6>,
+    pub ir_tx_pin: GPIO2<'static>,
+    pub ir_rx_pin: GPIO1<'static>,
     pub rgb_led_pin: GPIO14<'static>,
 }
 
@@ -103,10 +103,8 @@ impl PowerHold {
 pub struct BoardPeripherals {
     pub power: PowerHold,
     pub display: DisplayDevice,
-    #[allow(dead_code)]
     pub cc1101: Cc1101Device,
     pub sdcard: SdCardDevice,
-    #[allow(dead_code)]
     pub pn532: Pn532Device,
     pub power_gauge: PowerGaugeDevices,
     pub encoder: EncoderInputs,
@@ -139,9 +137,7 @@ pub struct BoardResources {
     pub back_btn: GPIO6<'static>,
     pub power_on: GPIO15<'static>,
     pub rmt: RMT<'static>,
-    #[allow(dead_code)]
     pub ir_tx: GPIO2<'static>,
-    #[allow(dead_code)]
     pub ir_rx: GPIO1<'static>,
     pub rgb_led: GPIO14<'static>,
 }
@@ -197,7 +193,7 @@ pub async fn init_board(mut res: BoardResources) -> BoardPeripherals {
     let spi_bus = Spi::new(
         res.spi2,
         SpiConfig::default()
-            .with_frequency(Rate::from_mhz(16))
+            .with_frequency(Rate::from_mhz(4))
             .with_mode(SpiMode::_0),
     )
     .expect("SPI2 init")
@@ -214,7 +210,12 @@ pub async fn init_board(mut res: BoardResources) -> BoardPeripherals {
 
     let i2c_bus = I2c::new(
         res.i2c0,
-        I2cConfig::default().with_frequency(Rate::from_khz(400)),
+        I2cConfig::default()
+            .with_frequency(Rate::from_khz(100))
+            .with_timeout(BusTimeout::Maximum)
+            .with_software_timeout(SoftwareTimeout::Transaction(HalDuration::from_millis(50)))
+            .with_scl_st_timeout(FsmTimeout::new_const::<23>())
+            .with_scl_main_st_timeout(FsmTimeout::new_const::<23>()),
     )
     .expect("I2C0 init")
     .with_sda(res.sda)
@@ -261,6 +262,10 @@ pub async fn init_board(mut res: BoardResources) -> BoardPeripherals {
         },
         rmt: RmtChannels {
             rgb_led_tx: rmt.channel0,
+            ir_rx: rmt.channel4,
+            cc1101_rx: rmt.channel6,
+            ir_tx_pin: res.ir_tx,
+            ir_rx_pin: res.ir_rx,
             rgb_led_pin: res.rgb_led,
         },
     }

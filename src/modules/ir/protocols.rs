@@ -13,6 +13,7 @@ pub enum IrProtocol {
 }
 
 impl IrProtocol {
+    #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
     pub const fn carrier_hz(self) -> u32 {
         match self {
             Self::Rc5 | Self::Rc6 => 36_000,
@@ -56,6 +57,43 @@ pub struct IrFrame {
     pub command: u8,
     pub repeat: bool,
 }
+
+/// Universal TV-B-Gone power-off sweep covering major North America / EU / Asia brands.
+#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
+pub const TVBGONE_CODES: &[IrFrame] = &[
+    // LG / Vizio / Roku / Insignia / Generic NEC & NECext
+    IrFrame { protocol: IrProtocol::Nec, address: 0x0004, command: 0x08, repeat: false },
+    IrFrame { protocol: IrProtocol::Nec, address: 0x0004, command: 0xC4, repeat: false },
+    IrFrame { protocol: IrProtocol::Nec, address: 0x0004, command: 0xC5, repeat: false },
+    IrFrame { protocol: IrProtocol::NecExt, address: 0x20DF, command: 0x10, repeat: false },
+    IrFrame { protocol: IrProtocol::NecExt, address: 0x20DF, command: 0xA3, repeat: false },
+    IrFrame { protocol: IrProtocol::Nec, address: 0x0000, command: 0x0C, repeat: false },
+    IrFrame { protocol: IrProtocol::Nec, address: 0x0000, command: 0x12, repeat: false },
+    IrFrame { protocol: IrProtocol::Nec, address: 0x0002, command: 0x12, repeat: false },
+    IrFrame { protocol: IrProtocol::NecExt, address: 0x61A0, command: 0xF0, repeat: false },
+    IrFrame { protocol: IrProtocol::NecExt, address: 0x40BF, command: 0x12, repeat: false },
+    IrFrame { protocol: IrProtocol::NecExt, address: 0xE0E0, command: 0x40, repeat: false },
+    IrFrame { protocol: IrProtocol::NecExt, address: 0x7070, command: 0x40, repeat: false },
+    IrFrame { protocol: IrProtocol::NecExt, address: 0xEA15, command: 0x10, repeat: false },
+    IrFrame { protocol: IrProtocol::NecExt, address: 0x5743, command: 0xC0, repeat: false },
+    IrFrame { protocol: IrProtocol::Nec, address: 0x00BF, command: 0x12, repeat: false },
+    // Samsung
+    IrFrame { protocol: IrProtocol::Samsung32, address: 0x0007, command: 0x02, repeat: false },
+    IrFrame { protocol: IrProtocol::Samsung32, address: 0x0007, command: 0x98, repeat: false },
+    IrFrame { protocol: IrProtocol::Samsung32, address: 0x0007, command: 0xE0, repeat: false },
+    IrFrame { protocol: IrProtocol::Samsung32, address: 0x000E, command: 0x02, repeat: false },
+    // Sony SIRC (12 / 15 / 20 bit)
+    IrFrame { protocol: IrProtocol::Sirc12, address: 0x0001, command: 0x15, repeat: false },
+    IrFrame { protocol: IrProtocol::Sirc12, address: 0x0001, command: 0x2F, repeat: false },
+    IrFrame { protocol: IrProtocol::Sirc15, address: 0x00A4, command: 0x15, repeat: false },
+    IrFrame { protocol: IrProtocol::Sirc15, address: 0x0001, command: 0x15, repeat: false },
+    IrFrame { protocol: IrProtocol::Sirc20, address: 0x1A01, command: 0x15, repeat: false },
+    // Philips / Magnavox RC5 & RC6
+    IrFrame { protocol: IrProtocol::Rc5, address: 0x0000, command: 0x0C, repeat: false },
+    IrFrame { protocol: IrProtocol::Rc5, address: 0x0003, command: 0x0C, repeat: false },
+    IrFrame { protocol: IrProtocol::Rc6, address: 0x0000, command: 0x0C, repeat: false },
+    IrFrame { protocol: IrProtocol::Rc6, address: 0x0004, command: 0x0C, repeat: false },
+];
 
 fn push_coalesced(out: &mut Vec<i32, 128>, dur: i32) {
     if let Some(last) = out.last_mut()

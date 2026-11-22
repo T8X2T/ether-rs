@@ -21,7 +21,9 @@ pub enum InputEvent {
 pub struct QuadratureDecoder {
     old_state: u8,
     pos_internal: i32,
+    last_edge_ms: u64,
     last_detent_ms: u64,
+    has_rotated: bool,
 }
 
 impl QuadratureDecoder {
@@ -30,8 +32,16 @@ impl QuadratureDecoder {
         Self {
             old_state: state,
             pos_internal: 0,
+            last_edge_ms: 0,
             last_detent_ms: 0,
+            has_rotated: false,
         }
+    }
+
+    /// Returns `true` during the 150 ms accidental-click lockout window after any encoder detent.
+    #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
+    pub const fn is_sel_locked(&self, now_ms: u64) -> bool {
+        self.has_rotated && now_ms.saturating_sub(self.last_detent_ms) < 150
     }
 
     /// Feeds raw `(a_high, b_high)` levels and current timestamp in ms.
@@ -45,21 +55,28 @@ impl QuadratureDecoder {
             return 0;
         }
 
+        // Flush stale partial transitions (>= 30 ms idle) matching Bruce encoder.cpp.
+        if self.pos_internal != 0 && now_ms.saturating_sub(self.last_edge_ms) >= 30 {
+            self.pos_internal = 0;
+        }
+        self.last_edge_ms = now_ms;
+
         let idx = ((self.old_state << 2) | new_state) as usize;
         self.pos_internal += KNOB_DIR[idx] as i32;
         self.old_state = new_state;
 
-        // TWO03: emit 1 logical step at latch states 0 or 3
+        // TWO03: emit 1 logical step at latch states 0 or 3; truncate toward zero so a stale ±1 partial edge cannot emit a phantom detent.
         if new_state == 0 || new_state == 3 {
-            let raw_steps = self.pos_internal >> 1;
+            let raw_steps = self.pos_internal / 2;
+            self.pos_internal = 0;
             if raw_steps != 0 {
-                self.pos_internal = 0;
                 let dt = now_ms.saturating_sub(self.last_detent_ms);
                 self.last_detent_ms = now_ms;
+                self.has_rotated = true;
 
-                let mult: i8 = if dt < 20 {
+                let mult: i8 = if dt < 18 {
                     3
-                } else if dt < 45 {
+                } else if dt < 35 {
                     2
                 } else {
                     1
@@ -79,17 +96,21 @@ mod tests {
     #[test]
     fn quadrature_cw_and_ccw_detents() {
         let mut dec = QuadratureDecoder::new(false, false);
+        assert!(!dec.is_sel_locked(10));
+
         // CW detent: 00 -> 01 (state 1) -> 11 (state 3) yields +1
         assert_eq!(dec.update(true, false, 100), 0);
-        assert_eq!(dec.update(true, true, 160), 1);
+        assert_eq!(dec.update(true, true, 110), 1);
+        assert!(dec.is_sel_locked(200));
+        assert!(!dec.is_sel_locked(260));
 
         // Next half-cycle: 11 -> 10 (state 2) -> 00 (state 0) yields +1
         assert_eq!(dec.update(false, true, 220), 0);
-        assert_eq!(dec.update(false, false, 280), 1);
+        assert_eq!(dec.update(false, false, 230), 1);
 
         // CCW detent: 00 -> 10 (state 2) -> 11 (state 3) yields -1
         assert_eq!(dec.update(false, true, 350), 0);
-        assert_eq!(dec.update(true, true, 420), -1);
+        assert_eq!(dec.update(true, true, 360), -1);
     }
 
     #[test]
@@ -99,12 +120,18 @@ mod tests {
         assert_eq!(dec.update(true, false, 100), 0);
         assert_eq!(dec.update(false, false, 105), 0);
 
-        // Normal step at t=200
-        assert_eq!(dec.update(false, true, 190), 0);
-        assert_eq!(dec.update(true, true, 200), -1);
+        // Stale partial edge (> 30ms before next edge) flushes cleanly without phantom step
+        assert_eq!(dec.update(true, false, 150), 0);
+        assert_eq!(dec.update(true, true, 190), 0);
 
-        // Fast step 15ms later -> 3x acceleration
-        assert_eq!(dec.update(true, false, 210), 0);
-        assert_eq!(dec.update(false, false, 215), -3);
+        // Normal step starting from latch state 3 -> 0 at t=300
+        assert_eq!(dec.update(true, false, 290), 0);
+        assert_eq!(dec.update(false, false, 300), -1);
+
+        // Fast step 25ms later -> 2x acceleration; 12ms later -> 3x acceleration
+        assert_eq!(dec.update(false, true, 320), 0);
+        assert_eq!(dec.update(true, true, 325), -2);
+        assert_eq!(dec.update(true, false, 332), 0);
+        assert_eq!(dec.update(false, false, 337), -3);
     }
 }

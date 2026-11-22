@@ -3,7 +3,7 @@ use embassy_time::{Duration, Timer};
 #[cfg(target_arch = "xtensa")]
 use esp_hal::{
     Async,
-    gpio::Level,
+    gpio::{Level, Output, OutputConfig},
     peripherals::GPIO14,
     rmt::{
         Channel, ChannelCreator, DynChannelAccess, PulseCode, Tx, TxChannelAsync, TxChannelConfig,
@@ -61,6 +61,7 @@ pub enum LedColor {
 }
 
 impl LedColor {
+    #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Teal => "Teal",
@@ -129,6 +130,7 @@ impl LedBrightness {
         }
     }
 
+    #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Pct0 => "0%",
@@ -243,7 +245,8 @@ pub fn encode_ws2812_frame(leds: &[Rgb; LED_COUNT]) -> [u32; WS2812_FRAME_BITS] 
 
 #[cfg(target_arch = "xtensa")]
 pub struct Ws2812Ring {
-    tx: Channel<Async, DynChannelAccess<Tx>>,
+    pin: GPIO14<'static>,
+    tx: Option<Channel<Async, DynChannelAccess<Tx>>>,
     #[allow(dead_code)]
     brightness: u8,
 }
@@ -254,8 +257,22 @@ unsafe impl Send for Ws2812Ring {}
 #[cfg(target_arch = "xtensa")]
 impl Ws2812Ring {
     pub fn new(pin: GPIO14<'static>, tx_creator: ChannelCreator<Async, 0>) -> Self {
-        // Phase 1 Baseline: RF/IR TX are paused, so RMT CH0 gets memsize = 4 (4 * 48 = 192 words),
-        // matching all 8 LEDs * 24 bits = 192 PulseCodes in a single hardware DMA-free frame.
+        let mut ring = Self {
+            pin,
+            tx: None,
+            brightness: 64,
+        };
+        ring.reattach(tx_creator);
+        ring
+    }
+
+    pub fn release_channel(&mut self) {
+        self.tx = None;
+        // Keep GPIO14 explicitly LOW while RMT CH0 is borrowed so WS2812B latches stay stable.
+        let _ = Output::new(self.pin.reborrow(), Level::Low, OutputConfig::default());
+    }
+
+    pub fn reattach(&mut self, tx_creator: ChannelCreator<Async, 0>) {
         let tx_cfg = TxChannelConfig::default()
             .with_clk_divider(2)
             .with_carrier_modulation(false)
@@ -263,12 +280,12 @@ impl Ws2812Ring {
             .with_idle_output_level(Level::Low)
             .with_memsize(4);
 
-        let tx = tx_creator
-            .configure_tx(pin, tx_cfg)
-            .expect("WS2812B RMT TX config")
-            .degrade();
-
-        Self { tx, brightness: 64 }
+        self.tx = Some(
+            tx_creator
+                .configure_tx(self.pin.reborrow(), tx_cfg)
+                .expect("WS2812B RMT TX config")
+                .degrade(),
+        );
     }
 
     #[allow(dead_code)]
@@ -282,22 +299,29 @@ impl Ws2812Ring {
         self.write_all([scaled; LED_COUNT]).await
     }
 
-    pub async fn set_color(&mut self, color: LedColor, brightness: LedBrightness) -> bool {
-        let scaled = color.base_color().scaled_brightness(brightness);
+    pub async fn set_rgb(&mut self, rgb: Rgb, brightness: LedBrightness) -> bool {
+        let scaled = rgb.scaled_brightness(brightness);
         self.write_all([scaled; LED_COUNT]).await
     }
 
+    pub async fn set_color(&mut self, color: LedColor, brightness: LedBrightness) -> bool {
+        self.set_rgb(color.base_color(), brightness).await
+    }
+
     pub async fn write_all(&mut self, leds: [Rgb; LED_COUNT]) -> bool {
+        let Some(tx) = &mut self.tx else {
+            return false;
+        };
         let mut tx_buf = encode_ws2812_frame(&leds);
         let last_bit_one = (leds[LED_COUNT - 1].b & 1) == 1;
         tx_buf[WS2812_FRAME_BITS - 1] = encode_ws2812_last_bit(last_bit_one);
 
-        let ok = if self.tx.transmit(&tx_buf).await.is_ok() {
+        let ok = if tx.transmit(&tx_buf).await.is_ok() {
             true
         } else {
             // Fallback if esp-hal requires literal PulseCode::empty() (0) as end marker.
             tx_buf[WS2812_FRAME_BITS - 1] = PulseCode::empty();
-            if self.tx.transmit(&tx_buf).await.is_ok() {
+            if tx.transmit(&tx_buf).await.is_ok() {
                 true
             } else {
                 println!("[led] rmt tx err");

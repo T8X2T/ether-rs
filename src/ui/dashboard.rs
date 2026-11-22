@@ -8,9 +8,11 @@ use crate::modules::{
     rf::protocols::DecodedSubGhz,
     wifi::scan::WifiApTable,
 };
+#[cfg(target_arch = "xtensa")]
+use crate::storage::sd_browser::matches_ext;
 use crate::storage::{
     flipper_fs::FilePreview,
-    sd_browser::{DirEntry, DirPage, EtherFolder},
+    sd_browser::{DirEntry, DirPage, EtherFolder, format_capacity_label, pop_path_segment, push_path_segment},
 };
 #[cfg(target_arch = "xtensa")]
 use crate::hal::display::{SCREEN_HEIGHT, SCREEN_WIDTH, STRIP_HEIGHT, St7789};
@@ -63,12 +65,20 @@ pub struct DashboardState {
     pub pulse_count: u32,
     pub last_decoded: Option<DecodedSubGhz>,
     pub last_ir: Option<IrFrame>,
+    pub ir_raw_pulses: u16,
     pub tvbgone_sent: u8,
     pub tvbgone_total: u8,
     pub tvbgone_proto: &'static str,
     pub tvbgone_running: bool,
     pub last_nfc_type: Option<NfcDeviceType>,
     pub last_nfc_uid: Vec<u8, 10>,
+    pub last_nfc_atqa: [u8; 2],
+    pub last_nfc_sak: u8,
+    pub nfc_blocks: u16,
+    pub nfc_pages: u16,
+    pub nfc_hw_ok: Option<bool>,
+    pub nfc_fw_ver: (u8, u8),
+    pub nfc_irq_low: bool,
     pub wifi_aps: WifiApTable<16>,
     pub wifi_selected: usize,
     pub ble_devices: BleScanTable<16>,
@@ -79,9 +89,12 @@ pub struct DashboardState {
     pub ducky_reports_sent: u32,
     pub ducky_lines: u16,
     pub ducky_running: bool,
+    pub dir_path: String<128>,
     pub dir_page: DirPage,
     pub dir_selected: usize,
     pub dir_loading: bool,
+    pub sd_cap_bytes: u64,
+    pub sd_cap_label: String<16>,
     pub file_preview: FilePreview,
     pub analyzer_rssi: [i16; 7],
     pub analyzer_peak_idx: usize,
@@ -113,12 +126,20 @@ impl DashboardState {
             pulse_count: 0,
             last_decoded: None,
             last_ir: None,
+            ir_raw_pulses: 0,
             tvbgone_sent: 0,
             tvbgone_total: 0,
             tvbgone_proto: "Ready",
             tvbgone_running: false,
             last_nfc_type: None,
             last_nfc_uid: Vec::new(),
+            last_nfc_atqa: [0; 2],
+            last_nfc_sak: 0,
+            nfc_blocks: 0,
+            nfc_pages: 0,
+            nfc_hw_ok: None,
+            nfc_fw_ver: (0, 0),
+            nfc_irq_low: false,
             wifi_aps: WifiApTable::new(),
             wifi_selected: 0,
             ble_devices: BleScanTable::new(),
@@ -129,6 +150,11 @@ impl DashboardState {
             ducky_reports_sent: 0,
             ducky_lines: 0,
             ducky_running: false,
+            dir_path: {
+                let mut p = String::new();
+                let _ = p.push('/');
+                p
+            },
             dir_page: DirPage {
                 folder: EtherFolder::SubGhz,
                 entries: Vec::new(),
@@ -138,6 +164,12 @@ impl DashboardState {
             },
             dir_selected: 0,
             dir_loading: false,
+            sd_cap_bytes: 0,
+            sd_cap_label: {
+                let mut s = String::new();
+                let _ = s.push_str("0 B");
+                s
+            },
             file_preview: FilePreview::empty(EtherFolder::SubGhz, ""),
             analyzer_rssi: [-120; 7],
             analyzer_peak_idx: 4,
@@ -157,13 +189,23 @@ impl DashboardState {
         }
     }
 
-    #[allow(dead_code)]
     pub fn push_rssi(&mut self, rssi_dbm: i16) {
         if self.rssi_history.is_full() {
             let _ = self.rssi_history.pop_front();
         }
         let _ = self.rssi_history.push_back(rssi_dbm);
         if self.active_view == ActiveView::SubGhzLive {
+            self.dirty_body = true;
+        }
+    }
+
+    pub fn set_sd_capacity(&mut self, bytes: u64) {
+        self.sd_cap_bytes = bytes;
+        format_capacity_label(bytes, &mut self.sd_cap_label);
+        if matches!(
+            self.active_view,
+            ActiveView::SdInfo | ActiveView::FileBrowser(_)
+        ) {
             self.dirty_body = true;
         }
     }
@@ -189,6 +231,38 @@ impl DashboardState {
 
     pub fn selected_dir_entry(&self) -> Option<&DirEntry> {
         self.dir_page.entries.get(self.dir_selected)
+    }
+
+    pub fn navigate_selected_dir(&mut self) -> bool {
+        let Some(entry) = self.selected_dir_entry().cloned() else {
+            return false;
+        };
+        if !entry.is_dir {
+            return false;
+        }
+        if entry.name.as_str() == ".." {
+            pop_path_segment(&mut self.dir_path);
+        } else {
+            push_path_segment(&mut self.dir_path, entry.name.as_str());
+        }
+        self.dir_selected = 0;
+        self.dir_loading = true;
+        self.dirty_body = true;
+        true
+    }
+
+    pub fn cycle_freq(&mut self) -> f64 {
+        self.freq_mhz = if (self.freq_mhz - 433.92).abs() < 0.1 {
+            868.35
+        } else if (self.freq_mhz - 868.35).abs() < 0.1 {
+            915.00
+        } else if (self.freq_mhz - 915.00).abs() < 0.1 {
+            315.00
+        } else {
+            433.92
+        };
+        self.dirty_body = true;
+        self.freq_mhz
     }
 
     pub fn record_input(&mut self, delta: i8, label: &'static str) {
@@ -236,6 +310,8 @@ impl DashboardState {
             MenuAction::SubGhzRead => {
                 self.active_view = ActiveView::SubGhzLive;
                 self.active_title = "Sub-GHz RX";
+                self.pulse_count = 0;
+                self.last_decoded = None;
                 self.dirty_status = true;
                 self.dirty_body = true;
                 Some(entry.action)
@@ -247,9 +323,15 @@ impl DashboardState {
                 self.dirty_body = true;
                 Some(entry.action)
             }
+            MenuAction::SubGhzCycleFreq => {
+                self.cycle_freq();
+                Some(entry.action)
+            }
             MenuAction::IrRead => {
                 self.active_view = ActiveView::IrLive;
                 self.active_title = "IR Receiver";
+                self.last_ir = None;
+                self.ir_raw_pulses = 0;
                 self.dirty_status = true;
                 self.dirty_body = true;
                 Some(entry.action)
@@ -264,11 +346,37 @@ impl DashboardState {
                 self.dirty_body = true;
                 Some(entry.action)
             }
-            MenuAction::NfcReadTag | MenuAction::NfcMifareDump | MenuAction::NfcSaved => {
+            MenuAction::IrSaved => {
+                self.enter_file_browser(
+                    EtherFolder::Infrared,
+                    EtherFolder::Infrared.full_path(),
+                    "Saved .ir Files",
+                );
+                Some(entry.action)
+            }
+            MenuAction::NfcReadTag | MenuAction::NfcMifareDump => {
                 self.active_view = ActiveView::NfcLive;
-                self.active_title = "NFC Reader";
+                self.active_title = if entry.action == MenuAction::NfcMifareDump {
+                    "NFC Dump"
+                } else {
+                    "NFC Reader"
+                };
+                self.last_nfc_type = None;
+                self.last_nfc_uid.clear();
+                self.last_nfc_atqa = [0; 2];
+                self.last_nfc_sak = 0;
+                self.nfc_blocks = 0;
+                self.nfc_pages = 0;
                 self.dirty_status = true;
                 self.dirty_body = true;
+                Some(entry.action)
+            }
+            MenuAction::NfcSaved => {
+                self.enter_file_browser(
+                    EtherFolder::Nfc,
+                    EtherFolder::Nfc.full_path(),
+                    "Saved .nfc Files",
+                );
                 Some(entry.action)
             }
             MenuAction::WifiScanAps => {
@@ -310,20 +418,40 @@ impl DashboardState {
                 self.dirty_body = true;
                 Some(entry.action)
             }
+            MenuAction::FilesRoot => {
+                self.enter_file_browser(EtherFolder::SubGhz, "/", "SD Explorer /");
+                Some(entry.action)
+            }
             MenuAction::FilesSubghz => {
-                self.enter_file_browser(EtherFolder::SubGhz, "Files /subghz");
+                self.enter_file_browser(
+                    EtherFolder::SubGhz,
+                    EtherFolder::SubGhz.full_path(),
+                    "Files /subghz",
+                );
                 Some(entry.action)
             }
             MenuAction::FilesInfrared => {
-                self.enter_file_browser(EtherFolder::Infrared, "Files /infrared");
+                self.enter_file_browser(
+                    EtherFolder::Infrared,
+                    EtherFolder::Infrared.full_path(),
+                    "Files /infrared",
+                );
                 Some(entry.action)
             }
             MenuAction::FilesNfc => {
-                self.enter_file_browser(EtherFolder::Nfc, "Files /nfc");
+                self.enter_file_browser(
+                    EtherFolder::Nfc,
+                    EtherFolder::Nfc.full_path(),
+                    "Files /nfc",
+                );
                 Some(entry.action)
             }
             MenuAction::FilesScripts => {
-                self.enter_file_browser(EtherFolder::Scripts, "Files /scripts");
+                self.enter_file_browser(
+                    EtherFolder::Scripts,
+                    EtherFolder::Scripts.full_path(),
+                    "Files /scripts",
+                );
                 Some(entry.action)
             }
             MenuAction::FilesSdInfo => {
@@ -362,9 +490,16 @@ impl DashboardState {
         }
     }
 
-    pub fn enter_file_browser(&mut self, folder: EtherFolder, title: &'static str) {
+    pub fn enter_file_browser(
+        &mut self,
+        folder: EtherFolder,
+        path: &str,
+        title: &'static str,
+    ) {
         self.active_view = ActiveView::FileBrowser(folder);
         self.active_title = title;
+        self.dir_path.clear();
+        let _ = self.dir_path.push_str(path);
         self.dir_page.folder = folder;
         self.dir_page.entries.clear();
         self.dir_page.page = 0;
@@ -392,13 +527,16 @@ impl DashboardState {
         if self.active_view == ActiveView::FilePreview {
             let folder = self.dir_page.folder;
             self.active_view = ActiveView::FileBrowser(folder);
-            self.active_title = match folder {
-                EtherFolder::SubGhz => "Files /subghz",
-                EtherFolder::Infrared => "Files /infrared",
-                EtherFolder::Nfc => "Files /nfc",
-                EtherFolder::Scripts => "Files /scripts",
-            };
+            self.active_title = "SD Explorer";
             self.dirty_status = true;
+            self.dirty_body = true;
+            return true;
+        }
+        if matches!(self.active_view, ActiveView::FileBrowser(_))
+            && pop_path_segment(&mut self.dir_path)
+        {
+            self.dir_selected = 0;
+            self.dir_loading = true;
             self.dirty_body = true;
             return true;
         }
@@ -525,19 +663,31 @@ impl DashboardState {
                     }
                     if matches!(
                         entry.action,
-                        MenuAction::ConfigLedColor | MenuAction::ConfigLedBrightness
+                        MenuAction::ConfigLedColor
+                            | MenuAction::ConfigLedBrightness
+                            | MenuAction::SubGhzCycleFreq
                     ) {
                         let st = if row == self.nav.selected {
                             text_sel
                         } else {
                             text_pri
                         };
-                        let val = if entry.action == MenuAction::ConfigLedColor {
-                            self.led_color.label()
-                        } else {
-                            self.led_brightness.label()
-                        };
-                        let _ = Text::new(val, Point::new(250, y + 14), st).draw(display);
+                        let mut badge: String<12> = String::new();
+                        match entry.action {
+                            MenuAction::ConfigLedColor => {
+                                let _ = badge.push_str(self.led_color.label());
+                            }
+                            MenuAction::ConfigLedBrightness => {
+                                let _ = badge.push_str(self.led_brightness.label());
+                            }
+                            MenuAction::SubGhzCycleFreq => {
+                                let mhz_int = self.freq_mhz as u32;
+                                let mhz_frac = ((self.freq_mhz - mhz_int as f64) * 100.0 + 0.5) as u32;
+                                let _ = write!(badge, "{}.{:02}M", mhz_int, mhz_frac);
+                            }
+                            _ => {}
+                        }
+                        let _ = Text::new(&badge, Point::new(242, y + 14), st).draw(display);
                     }
                 }
             }
@@ -593,6 +743,13 @@ impl DashboardState {
                     let mut k_line: String<48> = String::new();
                     let _ = write!(k_line, "Key: 0x{:X}  [SEL:TX HOLD:Save]", dec.key);
                     let _ = Text::new(&k_line, Point::new(10, 152), text_sec).draw(display);
+                } else if self.pulse_count > 0 {
+                    let _ = Text::new(
+                        "RAW OOK Captured [SEL:TX HOLD:Save]",
+                        Point::new(10, 144),
+                        text_chg,
+                    )
+                    .draw(display);
                 } else {
                     let _ = Text::new("Waiting OOK frame...", Point::new(10, 144), text_sec)
                         .draw(display);
@@ -649,7 +806,13 @@ impl DashboardState {
                     let _ = write!(l2, "Addr: 0x{:04X}  Cmd: 0x{:02X}", ir.address, ir.command);
                     let _ = Text::new(&l1, Point::new(14, 52), text_pri).draw(display);
                     let _ = Text::new(&l2, Point::new(14, 74), text_sec).draw(display);
-                    let _ = Text::new("[SEL: Replay  HOLD: Save .ir]", Point::new(14, 108), text_sec)
+                    let _ = Text::new("[SEL: Replay  HOLD: Save .ir]", Point::new(14, 118), text_sec)
+                        .draw(display);
+                } else if self.ir_raw_pulses > 0 {
+                    let mut l1: String<40> = String::new();
+                    let _ = write!(l1, "RAW IR: {} pulses captured", self.ir_raw_pulses);
+                    let _ = Text::new(&l1, Point::new(14, 54), text_chg).draw(display);
+                    let _ = Text::new("[SEL: Replay  HOLD: Save .ir]", Point::new(14, 118), text_sec)
                         .draw(display);
                 } else {
                     let _ = Text::new("Listening IR (GPIO1)...", Point::new(14, 60), text_pri)
@@ -657,20 +820,56 @@ impl DashboardState {
                 }
             }
             ActiveView::NfcLive => {
+                let irq_ch = if self.nfc_irq_low { 'L' } else { 'H' };
+                let mut hw_line: String<40> = String::new();
+                let hw_style = match self.nfc_hw_ok {
+                    Some(true) => {
+                        let _ = write!(
+                            hw_line,
+                            "PN532 OK (v{}.{})  IRQ:{}",
+                            self.nfc_fw_ver.0, self.nfc_fw_ver.1, irq_ch
+                        );
+                        text_pri
+                    }
+                    Some(false) => {
+                        let _ = write!(hw_line, "PN532 ERR (0x24)  IRQ:{}", irq_ch);
+                        text_warn
+                    }
+                    None => {
+                        let _ = write!(hw_line, "PN532 Probing...  IRQ:{}", irq_ch);
+                        text_chg
+                    }
+                };
+                let _ = Text::new(&hw_line, Point::new(14, 38), hw_style).draw(display);
+
                 if let Some(dev_type) = self.last_nfc_type {
                     let mut l1: String<40> = String::new();
                     let mut l2: String<40> = String::new();
+                    let mut l3: String<40> = String::new();
+                    let mut l4: String<40> = String::new();
                     let _ = write!(l1, "Type: {}", dev_type.flipper_name());
                     let _ = l2.push_str("UID :");
                     for &b in &self.last_nfc_uid {
                         let _ = write!(l2, " {:02X}", b);
                     }
-                    let _ = Text::new(&l1, Point::new(14, 52), text_pri).draw(display);
-                    let _ = Text::new(&l2, Point::new(14, 74), text_sec).draw(display);
-                    let _ = Text::new("[HOLD: Save .nfc]", Point::new(14, 108), text_sec)
+                    let _ = write!(
+                        l3,
+                        "ATQA: {:02X}{:02X}  SAK: {:02X}",
+                        self.last_nfc_atqa[0], self.last_nfc_atqa[1], self.last_nfc_sak
+                    );
+                    let _ = write!(l4, "Dump: {} blks / {} pgs", self.nfc_blocks, self.nfc_pages);
+                    let _ = Text::new(&l1, Point::new(14, 58), text_pri).draw(display);
+                    let _ = Text::new(&l2, Point::new(14, 76), text_sec).draw(display);
+                    let _ = Text::new(&l3, Point::new(14, 94), text_sec).draw(display);
+                    let _ = Text::new(&l4, Point::new(14, 112), text_chg).draw(display);
+                    let _ = Text::new("[SEL: Rescan  HOLD: Save .nfc]", Point::new(14, 138), text_sec)
                         .draw(display);
                 } else {
-                    let _ = Text::new("Scanning ISO14443A...", Point::new(14, 60), text_pri)
+                    let _ = Text::new("Scanning ISO14443A...", Point::new(14, 70), text_sec)
+                        .draw(display);
+                    let _ = Text::new("Present tag to antenna", Point::new(14, 92), text_sec)
+                        .draw(display);
+                    let _ = Text::new("[SEL: Rescan  BACK: Menu]", Point::new(14, 138), text_sec)
                         .draw(display);
                 }
             }
@@ -819,12 +1018,17 @@ impl DashboardState {
                 let _ = Text::new("[SEL: Run  BACK: Menu]", Point::new(14, 134), text_sec)
                     .draw(display);
             }
-            ActiveView::FileBrowser(folder) => {
-                let mut hdr: String<48> = String::new();
+            ActiveView::FileBrowser(_) => {
+                let mut hdr: String<52> = String::new();
                 let _ = write!(
                     hdr,
-                    "{}  Pg {}/{}",
-                    folder.full_path(),
+                    "{} [{}] {}/{}",
+                    self.dir_path,
+                    if self.sd_mounted {
+                        self.sd_cap_label.as_str()
+                    } else {
+                        "NO SD"
+                    },
                     self.dir_page.page + 1,
                     self.dir_page.total_pages()
                 );
@@ -866,16 +1070,16 @@ impl DashboardState {
                         };
                         let mut line: String<52> = String::new();
                         if item.is_dir {
-                            let _ = write!(line, "[D] {}", item.name);
+                            let _ = write!(line, "[DIR] {}", item.name);
                         } else {
                             let _ = write!(line, "{} ({}B)", item.name, item.size_bytes);
                         }
                         let _ = Text::new(&line, Point::new(12, y), st).draw(display);
                     }
                     let hint = match (self.dir_page.has_prev(), self.dir_page.has_next()) {
-                        (_, true) => "[SEL: Inspect  HOLD: NextPg]",
-                        (true, false) => "[SEL: Inspect  HOLD: Page1]",
-                        (false, false) => "[SEL: Inspect  BACK: Menu]",
+                        (_, true) => "[SEL: Open  HOLD: NextPg  BACK: Up]",
+                        (true, false) => "[SEL: Open  HOLD: Page1   BACK: Up]",
+                        (false, false) => "[SEL: Open  BACK: Up/Menu]",
                     };
                     let _ = Text::new(hint, Point::new(10, 152), text_sec).draw(display);
                 }
@@ -897,16 +1101,24 @@ impl DashboardState {
                             .draw(display);
                     }
                 }
-                let _ = Text::new("[BACK: Folder]", Point::new(10, 152), text_sec).draw(display);
+                let footer = if matches_ext(self.file_preview.name.as_str(), "SUB") {
+                    "[SEL: TX RF  BACK: Dir]"
+                } else if matches_ext(self.file_preview.name.as_str(), "IR") {
+                    "[SEL: TX IR  BACK: Dir]"
+                } else {
+                    "[BACK: Dir]"
+                };
+                let _ = Text::new(footer, Point::new(10, 152), text_chg).draw(display);
             }
             ActiveView::SdInfo => {
-                let status = if self.sd_mounted {
-                    "SD Status : MOUNTED (FAT32 OK)"
+                let mut status: String<48> = String::new();
+                if self.sd_mounted {
+                    let _ = write!(status, "SD Status : MOUNTED ({})", self.sd_cap_label);
                 } else {
-                    "SD Status : NO SD / MOUNT FAIL"
-                };
+                    let _ = status.push_str("SD Status : NO SD / MOUNT FAIL");
+                }
                 let st = if self.sd_mounted { text_pri } else { text_warn };
-                let _ = Text::new(status, Point::new(12, 46), st).draw(display);
+                let _ = Text::new(&status, Point::new(12, 46), st).draw(display);
                 let _ = Text::new("Bus       : SPI2 SCK=11 MISO=10", Point::new(12, 68), text_sec)
                     .draw(display);
                 let _ = Text::new("CS Pin    : GPIO13 (TFT=41 CC=12)", Point::new(12, 90), text_sec)
@@ -972,11 +1184,9 @@ mod tests {
         assert_eq!(dash.nav.selected, 0);
 
         dash.move_selection(-1);
-        assert_eq!(dash.nav.selected, 4);
-        assert_eq!(dash.nav.selected_item().label, "Deep Sleep (GPIO6)");
+        assert_eq!(dash.nav.selected, 6);
+        assert_eq!(dash.nav.selected_item().label, "Config / Info");
 
-        dash.move_selection(-1);
-        assert_eq!(dash.nav.selected, 3);
         assert_eq!(dash.select(), None);
         assert_eq!(dash.nav.current, MenuId::Config);
         assert_eq!(dash.nav.selected, 0);
@@ -990,7 +1200,7 @@ mod tests {
 
         assert!(dash.back());
         assert_eq!(dash.nav.current, MenuId::Root);
-        assert_eq!(dash.nav.selected, 3);
+        assert_eq!(dash.nav.selected, 6);
         assert!(!dash.back());
     }
 
@@ -1000,7 +1210,7 @@ mod tests {
         assert_eq!(dash.led_color, LedColor::Teal);
         assert_eq!(dash.led_brightness, LedBrightness::Pct25);
 
-        dash.move_selection(1);
+        dash.move_selection(4);
         assert_eq!(dash.select(), Some(MenuAction::ConfigLedColor));
         assert_eq!(dash.led_color, LedColor::Purple);
         assert_eq!(dash.select(), Some(MenuAction::ConfigLedColor));
@@ -1018,43 +1228,90 @@ mod tests {
     }
 
     #[test]
-    fn sd_browser_and_preview_navigation() {
+    fn sd_explorer_arbitrary_path_capacity_and_preview() {
         let mut dash = DashboardState::new();
+        dash.set_sd_capacity(32 * 1_073_741_824);
+        assert_eq!(dash.sd_cap_label.as_str(), "32.0 GB");
+
+        dash.move_selection(3);
         assert_eq!(dash.select(), None);
         assert_eq!(dash.nav.current, MenuId::Files);
 
-        dash.move_selection(3);
-        assert_eq!(dash.select(), Some(MenuAction::FilesScripts));
-        assert_eq!(dash.active_view, ActiveView::FileBrowser(EtherFolder::Scripts));
-        assert!(dash.dir_loading);
+        assert_eq!(dash.select(), Some(MenuAction::FilesRoot));
+        assert_eq!(dash.active_view, ActiveView::FileBrowser(EtherFolder::SubGhz));
+        assert_eq!(dash.dir_path.as_str(), "/");
 
-        let mut entries = Vec::new();
-        let _ = entries.push(DirEntry::new("A.TXT", false, 10).unwrap());
-        let _ = entries.push(DirEntry::new("B.TXT", false, 20).unwrap());
+        let mut root_entries = Vec::new();
+        let _ = root_entries.push(DirEntry::new("ether", true, 0).unwrap());
+        let _ = root_entries.push(DirEntry::new("NOTES.TXT", false, 42).unwrap());
         dash.set_dir_page(DirPage {
-            folder: EtherFolder::Scripts,
-            entries,
+            folder: EtherFolder::SubGhz,
+            entries: root_entries,
             page: 0,
             page_size: 16,
             total_entries: 2,
         });
-        assert!(!dash.dir_loading);
+        assert!(dash.navigate_selected_dir());
+        assert_eq!(dash.dir_path.as_str(), "/ether");
 
+        let mut ether_entries = Vec::new();
+        let _ = ether_entries.push(DirEntry::new("..", true, 0).unwrap());
+        let _ = ether_entries.push(DirEntry::new("CAP001.SUB", false, 128).unwrap());
+        dash.set_dir_page(DirPage {
+            folder: EtherFolder::SubGhz,
+            entries: ether_entries,
+            page: 0,
+            page_size: 16,
+            total_entries: 2,
+        });
         dash.move_selection(1);
-        assert_eq!(dash.selected_dir_entry().unwrap().name.as_str(), "B.TXT");
+        assert_eq!(dash.selected_dir_entry().unwrap().name.as_str(), "CAP001.SUB");
 
-        let preview = build_preview_from_text(EtherFolder::Scripts, "B.TXT", 20, "STRING hi\nENTER\n");
+        let preview = build_preview_from_text(
+            EtherFolder::SubGhz,
+            "CAP001.SUB",
+            128,
+            "Frequency: 433920000\nProtocol: Princeton\nBit: 24\nKey: 00A55A\nTE: 350\n",
+        );
         dash.set_file_preview(preview);
         assert_eq!(dash.active_view, ActiveView::FilePreview);
-        assert_eq!(dash.file_preview.name.as_str(), "B.TXT");
+        assert!(dash.back());
+        assert_eq!(dash.active_view, ActiveView::FileBrowser(EtherFolder::SubGhz));
+        assert_eq!(dash.dir_path.as_str(), "/ether");
 
         assert!(dash.back());
-        assert_eq!(dash.active_view, ActiveView::FileBrowser(EtherFolder::Scripts));
-        assert_eq!(dash.dir_selected, 1);
+        assert_eq!(dash.dir_path.as_str(), "/");
+        assert_eq!(dash.active_view, ActiveView::FileBrowser(EtherFolder::SubGhz));
 
         assert!(dash.back());
         assert_eq!(dash.active_view, ActiveView::Menu);
         assert_eq!(dash.nav.current, MenuId::Files);
+    }
+
+    #[test]
+    fn subghz_menu_and_freq_cycle() {
+        let mut dash = DashboardState::new();
+        assert_eq!(dash.select(), None);
+        assert_eq!(dash.nav.current, MenuId::SubGhz);
+
+        assert_eq!(dash.select(), Some(MenuAction::SubGhzRead));
+        assert_eq!(dash.active_view, ActiveView::SubGhzLive);
+        assert!(dash.back());
+
+        dash.move_selection(1);
+        assert_eq!(dash.select(), Some(MenuAction::SubGhzFreqAnalyzer));
+        assert_eq!(dash.active_view, ActiveView::SubGhzAnalyzer);
+        assert!(dash.back());
+
+        dash.move_selection(1);
+        assert_eq!(dash.select(), Some(MenuAction::SubGhzCycleFreq));
+        assert!((dash.freq_mhz - 868.35).abs() < 0.01);
+        assert_eq!(dash.select(), Some(MenuAction::SubGhzCycleFreq));
+        assert!((dash.freq_mhz - 915.00).abs() < 0.01);
+        assert_eq!(dash.select(), Some(MenuAction::SubGhzCycleFreq));
+        assert!((dash.freq_mhz - 315.00).abs() < 0.01);
+        assert_eq!(dash.select(), Some(MenuAction::SubGhzCycleFreq));
+        assert!((dash.freq_mhz - 433.92).abs() < 0.01);
     }
 
     #[test]
@@ -1095,10 +1352,56 @@ mod tests {
         assert!(dash.back());
 
         dash.nav.enter_submenu(MenuId::Files);
-        dash.move_selection(4);
+        dash.move_selection(5);
         assert_eq!(dash.select(), Some(MenuAction::FilesSdInfo));
         assert_eq!(dash.active_view, ActiveView::SdInfo);
         assert!(dash.back());
         assert!(dash.back());
+    }
+
+    #[test]
+    fn ir_and_nfc_menus_open_live_and_saved_views() {
+        let mut dash = DashboardState::new();
+        dash.move_selection(1);
+        assert_eq!(dash.select(), None);
+        assert_eq!(dash.nav.current, MenuId::Infrared);
+
+        assert_eq!(dash.select(), Some(MenuAction::IrRead));
+        assert_eq!(dash.active_view, ActiveView::IrLive);
+        assert!(dash.back());
+
+        dash.move_selection(1);
+        assert_eq!(dash.select(), Some(MenuAction::IrTvBGone));
+        assert_eq!(dash.active_view, ActiveView::IrTvBGone);
+        assert!(dash.back());
+
+        dash.move_selection(1);
+        assert_eq!(dash.select(), Some(MenuAction::IrSaved));
+        assert_eq!(dash.active_view, ActiveView::FileBrowser(EtherFolder::Infrared));
+        assert_eq!(dash.dir_path.as_str(), "/ether/infrared");
+        assert!(dash.back());
+        assert_eq!(dash.dir_path.as_str(), "/ether");
+        assert!(dash.back());
+        assert_eq!(dash.dir_path.as_str(), "/");
+        assert!(dash.back());
+        assert_eq!(dash.active_view, ActiveView::Menu);
+        assert!(dash.back());
+
+        dash.move_selection(1);
+        assert_eq!(dash.select(), None);
+        assert_eq!(dash.nav.current, MenuId::Nfc);
+        assert_eq!(dash.select(), Some(MenuAction::NfcReadTag));
+        assert_eq!(dash.active_view, ActiveView::NfcLive);
+        assert_eq!(dash.nfc_hw_ok, None);
+        assert_eq!(dash.nfc_fw_ver, (0, 0));
+        assert!(!dash.nfc_irq_low);
+        assert_eq!(dash.last_nfc_atqa, [0, 0]);
+        assert_eq!(dash.last_nfc_sak, 0);
+        assert!(dash.back());
+
+        dash.move_selection(2);
+        assert_eq!(dash.select(), Some(MenuAction::NfcSaved));
+        assert_eq!(dash.active_view, ActiveView::FileBrowser(EtherFolder::Nfc));
+        assert_eq!(dash.dir_path.as_str(), "/ether/nfc");
     }
 }

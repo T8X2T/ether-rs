@@ -1,4 +1,5 @@
 use core::cmp::Ordering;
+use core::fmt::Write;
 use heapless::{String, Vec};
 
 pub const MAX_PAGE_ENTRIES: usize = 32;
@@ -12,6 +13,7 @@ pub enum EtherFolder {
 }
 
 impl EtherFolder {
+    #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
     pub const fn dir_name(self) -> &'static str {
         match self {
             Self::SubGhz => "subghz",
@@ -72,7 +74,67 @@ pub fn matches_ext(filename: &str, allowed_ext: &str) -> bool {
         .any(|pat| ext.eq_ignore_ascii_case(pat.trim()))
 }
 
+pub fn format_capacity_label(total_bytes: u64, out: &mut String<16>) {
+    out.clear();
+    const GIB: u64 = 1_073_741_824;
+    const MIB: u64 = 1_048_576;
+    if total_bytes >= GIB {
+        let tenths = (total_bytes * 10) / GIB;
+        let _ = write!(out, "{}.{} GB", tenths / 10, tenths % 10);
+    } else if total_bytes >= MIB {
+        let tenths = (total_bytes * 10) / MIB;
+        let _ = write!(out, "{}.{} MB", tenths / 10, tenths % 10);
+    } else if total_bytes > 0 {
+        let kb = (total_bytes / 1024).max(1);
+        let _ = write!(out, "{} KB", kb);
+    } else {
+        let _ = out.push_str("0 B");
+    }
+}
+
+pub fn push_path_segment(path: &mut String<128>, segment: &str) {
+    let seg = segment.trim();
+    if seg.is_empty() || seg == "." {
+        return;
+    }
+    if seg == ".." {
+        pop_path_segment(path);
+        return;
+    }
+    if path.is_empty() {
+        let _ = path.push('/');
+    }
+    if path.as_str() != "/" && !path.ends_with('/') {
+        let _ = path.push('/');
+    }
+    let _ = path.push_str(seg);
+}
+
+pub fn pop_path_segment(path: &mut String<128>) -> bool {
+    let trimmed = path.as_str().trim_end_matches('/');
+    if trimmed.is_empty() {
+        path.clear();
+        let _ = path.push('/');
+        return false;
+    }
+    let parent_len = trimmed.rsplit_once('/').map(|(p, _)| p.len());
+    match parent_len {
+        Some(len) if len > 0 => path.truncate(len),
+        _ => {
+            path.clear();
+            let _ = path.push('/');
+        }
+    }
+    true
+}
+
 pub fn compare_entries(a: &DirEntry, b: &DirEntry) -> Ordering {
+    if a.name.as_str() == ".." && b.name.as_str() != ".." {
+        return Ordering::Less;
+    }
+    if b.name.as_str() == ".." && a.name.as_str() != ".." {
+        return Ordering::Greater;
+    }
     if a.is_dir != b.is_dir {
         return b.is_dir.cmp(&a.is_dir);
     }
@@ -158,7 +220,7 @@ impl SdBrowser {
     }
 
     pub fn push_filtered(&mut self, name: &str, is_dir: bool, size_bytes: u32, allowed_ext: &str) {
-        if name == "." || name == ".." {
+        if name == "." || (name == ".." && self.entries.iter().any(|e| e.name.as_str() == "..")) {
             return;
         }
         if !is_dir && !matches_ext(name, allowed_ext) {
@@ -235,5 +297,41 @@ mod tests {
         assert!(!p1.has_next());
         assert_eq!(p1.entries[0].name.as_str(), "beta.TXT");
         assert_eq!(p1.entries[1].name.as_str(), "zeta.txt");
+    }
+
+    #[test]
+    fn sd_path_traversal_and_capacity_formatting() {
+        let mut path: String<128> = String::new();
+        let _ = path.push('/');
+        assert!(!pop_path_segment(&mut path));
+        assert_eq!(path.as_str(), "/");
+
+        push_path_segment(&mut path, "ether");
+        assert_eq!(path.as_str(), "/ether");
+        push_path_segment(&mut path, "subghz");
+        assert_eq!(path.as_str(), "/ether/subghz");
+        push_path_segment(&mut path, "..");
+        assert_eq!(path.as_str(), "/ether");
+        assert!(pop_path_segment(&mut path));
+        assert_eq!(path.as_str(), "/");
+        assert!(!pop_path_segment(&mut path));
+
+        let mut browser = SdBrowser::new(EtherFolder::SubGhz);
+        browser.push_filtered("Z.TXT", false, 5, "*");
+        browser.push_filtered("SUB", true, 0, "*");
+        browser.push_filtered("..", true, 0, "*");
+        browser.finalize_sorted();
+        let p = browser.page(0, 10);
+        assert_eq!(p.entries[0].name.as_str(), "..");
+        assert_eq!(p.entries[1].name.as_str(), "SUB");
+        assert_eq!(p.entries[2].name.as_str(), "Z.TXT");
+
+        let mut cap: String<16> = String::new();
+        format_capacity_label(32 * 1_073_741_824, &mut cap);
+        assert_eq!(cap.as_str(), "32.0 GB");
+        format_capacity_label(15_931_539_456, &mut cap);
+        assert_eq!(cap.as_str(), "14.8 GB");
+        format_capacity_label(512 * 1_048_576, &mut cap);
+        assert_eq!(cap.as_str(), "512.0 MB");
     }
 }
