@@ -100,6 +100,7 @@ pub struct DashboardState {
     pub sd_cap_bytes: u64,
     pub sd_cap_label: String<16>,
     pub file_preview: FilePreview,
+    pub ir_signal_selected: usize,
     pub analyzer_rssi: [i16; 7],
     pub analyzer_peak_idx: usize,
     pub analyzer_peak_dbm: i16,
@@ -178,6 +179,7 @@ impl DashboardState {
                 s
             },
             file_preview: FilePreview::empty(EtherFolder::SubGhz, ""),
+            ir_signal_selected: 0,
             analyzer_rssi: [-120; 7],
             analyzer_peak_idx: 4,
             analyzer_peak_dbm: -120,
@@ -232,6 +234,7 @@ impl DashboardState {
 
     pub fn set_file_preview(&mut self, preview: FilePreview) {
         self.file_preview = preview;
+        self.ir_signal_selected = 0;
         self.active_view = ActiveView::FilePreview;
         self.active_title = "File Inspector";
         self.dirty_status = true;
@@ -293,6 +296,14 @@ impl DashboardState {
                 wrap_index(&mut self.dir_selected, self.dir_page.entries.len(), delta);
                 self.dirty_body = true;
             }
+            ActiveView::FilePreview if self.file_preview.ir_signals.len() > 1 => {
+                wrap_index(
+                    &mut self.ir_signal_selected,
+                    self.file_preview.ir_signals.len(),
+                    delta,
+                );
+                self.dirty_body = true;
+            }
             ActiveView::WifiScan => {
                 wrap_index(&mut self.wifi_selected, self.wifi_aps.as_slice().len(), delta);
                 self.dirty_body = true;
@@ -334,6 +345,14 @@ impl DashboardState {
             }
             MenuAction::SubGhzCycleFreq => {
                 self.cycle_freq();
+                Some(entry.action)
+            }
+            MenuAction::SubGhzSaved => {
+                self.enter_file_browser(
+                    EtherFolder::SubGhz,
+                    EtherFolder::SubGhz.full_path(),
+                    "Saved .sub",
+                );
                 Some(entry.action)
             }
             MenuAction::IrRead => {
@@ -519,7 +538,6 @@ impl DashboardState {
                 Some(entry.action)
             }
             MenuAction::ConfigDeepSleep => Some(entry.action),
-            other => Some(other),
         }
     }
 
@@ -1157,31 +1175,86 @@ impl DashboardState {
             }
             ActiveView::FilePreview => {
                 let mut hdr: String<52> = String::new();
-                let _ = write!(
-                    hdr,
-                    "{} ({}B, {} lines)",
-                    self.file_preview.name, self.file_preview.size_bytes, self.file_preview.line_count
-                );
-                let _ = Text::new(&hdr, Point::new(10, 38), text_pri).draw(display);
-                if self.file_preview.lines.is_empty() {
-                    let _ = Text::new("<Empty file>", Point::new(10, 64), text_sec).draw(display);
+                if self.file_preview.ir_signals.len() > 1 {
+                    let _ = write!(
+                        hdr,
+                        "{} ({} buttons)",
+                        self.file_preview.name,
+                        self.file_preview.ir_signals.len()
+                    );
                 } else {
-                    for (i, line) in self.file_preview.lines.iter().take(4).enumerate() {
-                        let y = 62 + (i as i32 * 20);
-                        let _ = Text::new(line.as_str(), Point::new(10, y), text_sec)
-                            .draw(display);
-                    }
+                    let _ = write!(
+                        hdr,
+                        "{} ({}B, {} lines)",
+                        self.file_preview.name,
+                        self.file_preview.size_bytes,
+                        self.file_preview.line_count
+                    );
                 }
-                let footer = if matches_ext(self.file_preview.name.as_str(), "SUB") {
-                    "[SEL: TX RF  BACK: Dir]"
-                } else if matches_ext(self.file_preview.name.as_str(), "IR") {
-                    "[SEL: TX IR  BACK: Dir]"
-                } else if matches_ext(self.file_preview.name.as_str(), "TXT") {
-                    "[SEL: Run HID  BACK: Dir]"
+                let _ = Text::new(&hdr, Point::new(10, 38), text_pri).draw(display);
+                if self.file_preview.ir_signals.len() > 1 {
+                    const ROWS: usize = 4;
+                    let start = if self.ir_signal_selected >= ROWS {
+                        self.ir_signal_selected + 1 - ROWS
+                    } else {
+                        0
+                    };
+                    for (idx, sig) in self
+                        .file_preview
+                        .ir_signals
+                        .iter()
+                        .enumerate()
+                        .skip(start)
+                        .take(ROWS)
+                    {
+                        let y = 58 + ((idx - start) as i32 * 21);
+                        let rect = Rectangle::new(Point::new(8, y - 12), Size::new(304, 18));
+                        let st = if idx == self.ir_signal_selected {
+                            let _ = rect
+                                .into_styled(PrimitiveStyle::with_fill(pri))
+                                .draw(display);
+                            text_sel
+                        } else {
+                            text_sec
+                        };
+                        let mut line: String<48> = String::new();
+                        let _ = write!(
+                            line,
+                            "{:<20} {} {}kHz",
+                            sig.name.as_str(),
+                            if sig.is_raw { "RAW" } else { "PAR" },
+                            sig.frequency_hz / 1000
+                        );
+                        let _ = Text::new(&line, Point::new(12, y), st).draw(display);
+                    }
+                    let _ = Text::new(
+                        "[ENC: Button  SEL: TX IR  BACK: Dir]",
+                        Point::new(10, 152),
+                        text_chg,
+                    )
+                    .draw(display);
                 } else {
-                    "[BACK: Dir]"
-                };
-                let _ = Text::new(footer, Point::new(10, 152), text_chg).draw(display);
+                    if self.file_preview.lines.is_empty() {
+                        let _ =
+                            Text::new("<Empty file>", Point::new(10, 64), text_sec).draw(display);
+                    } else {
+                        for (i, line) in self.file_preview.lines.iter().take(4).enumerate() {
+                            let y = 62 + (i as i32 * 20);
+                            let _ = Text::new(line.as_str(), Point::new(10, y), text_sec)
+                                .draw(display);
+                        }
+                    }
+                    let footer = if matches_ext(self.file_preview.name.as_str(), "SUB") {
+                        "[SEL: TX RF  BACK: Dir]"
+                    } else if matches_ext(self.file_preview.name.as_str(), "IR") {
+                        "[SEL: TX IR  BACK: Dir]"
+                    } else if matches_ext(self.file_preview.name.as_str(), "TXT") {
+                        "[SEL: Run HID  BACK: Dir]"
+                    } else {
+                        "[BACK: Dir]"
+                    };
+                    let _ = Text::new(footer, Point::new(10, 152), text_chg).draw(display);
+                }
             }
             ActiveView::SdInfo => {
                 let mut status: String<48> = String::new();

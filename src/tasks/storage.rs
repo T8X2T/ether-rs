@@ -17,7 +17,10 @@ use crate::{
     },
     modules::{
         ir::protocols::IrFrame,
-        rf::protocols::{DecodedSubGhz, encode_ook},
+        rf::{
+            cc1101::ModulationProfile,
+            protocols::{DecodedSubGhz, encode_ook},
+        },
     },
     storage::{
         flipper_fs::{DeviceConfig, FilePreview, StorageManager, folder_for_path_and_name},
@@ -162,15 +165,23 @@ pub async fn storage_task(dev: SdCardDevice) {
                     }
                     if !tx_buf.is_empty() {
                         let freq_mhz = sub.frequency_hz as f64 / 1_000_000.0;
-                        let _ = RF_COMMANDS.try_send(RfCommand::TransmitTempFreq(freq_mhz));
+                        let preset = ModulationProfile::from_flipper_preset(sub.preset.as_str());
+                        let _ = RF_COMMANDS
+                            .try_send(RfCommand::TransmitTempFreq { freq_mhz, preset });
                     }
                 }
             }
-            StorageCommand::LoadIrForTx { path, filename } => {
+            StorageCommand::LoadIrForTx {
+                path,
+                filename,
+                signal_idx,
+            } => {
                 let mut raw = IR_RAW_STAGING.lock().await;
                 let _gate = SPI_TRANSACTION_GATE.lock().await;
                 set_spi_freq_khz(spi_bus, SPI_FREQ_SD_DATA_KHZ).await;
-                if let Ok(sig) = storage.load_ir_at_path(path.as_str(), filename.as_str()) {
+                if let Ok(sig) =
+                    storage.load_ir_signal_at_index(path.as_str(), filename.as_str(), signal_idx)
+                {
                     if sig.is_raw && !sig.raw_data.is_empty() {
                         raw.clear();
                         let _ = raw.extend_from_slice(&sig.raw_data);

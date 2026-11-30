@@ -30,7 +30,6 @@ impl MenuId {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuAction {
     OpenSubmenu(MenuId),
@@ -38,7 +37,6 @@ pub enum MenuAction {
     SubGhzFreqAnalyzer,
     SubGhzCycleFreq,
     SubGhzSaved,
-    SubGhzManualTx,
     IrRead,
     IrTvBGone,
     IrSaved,
@@ -120,7 +118,8 @@ pub fn build_menu(id: MenuId) -> OptionList<12> {
         MenuId::SubGhz => {
             list.push("Read / Sniff", MenuAction::SubGhzRead)
                 .push("Freq Analyzer", MenuAction::SubGhzFreqAnalyzer)
-                .push("Cycle Freq", MenuAction::SubGhzCycleFreq);
+                .push("Cycle Freq", MenuAction::SubGhzCycleFreq)
+                .push("Saved .sub Files", MenuAction::SubGhzSaved);
         }
         MenuId::Infrared => {
             list.push("Read IR", MenuAction::IrRead)
@@ -253,8 +252,9 @@ mod tests {
         assert_eq!(files.as_slice()[5].action, MenuAction::FilesSdInfo);
 
         let rf = build_menu(MenuId::SubGhz);
-        assert_eq!(rf.as_slice().len(), 3);
+        assert_eq!(rf.as_slice().len(), 4);
         assert_eq!(rf.as_slice()[2].action, MenuAction::SubGhzCycleFreq);
+        assert_eq!(rf.as_slice()[3].action, MenuAction::SubGhzSaved);
 
         let ir = build_menu(MenuId::Infrared);
         assert_eq!(ir.as_slice().len(), 3);

@@ -10,7 +10,7 @@ use crate::{
         ble::advert::BleScanRecord,
         ir::protocols::IrFrame,
         nfc::protocols::NfcDeviceType,
-        rf::protocols::DecodedSubGhz,
+        rf::{cc1101::ModulationProfile, protocols::DecodedSubGhz},
         wifi::scan::WifiApRecord,
     },
     storage::flipper_fs::DeviceConfig,
@@ -40,7 +40,10 @@ pub enum RfCommand {
     StartAnalyzer,
     StopRx,
     TransmitRaw,
-    TransmitTempFreq(f64),
+    TransmitTempFreq {
+        freq_mhz: f64,
+        preset: ModulationProfile,
+    },
     Sleep,
 }
 
@@ -120,6 +123,7 @@ pub enum StorageCommand {
     LoadIrForTx {
         path: String<128>,
         filename: String<64>,
+        signal_idx: usize,
     },
     LoadDuckyForHid {
         path: String<128>,

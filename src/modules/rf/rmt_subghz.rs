@@ -25,10 +25,6 @@ pub fn pack_pulse_code(lvl1_high: bool, len1: u16, lvl2_high: bool, len2: u16) -
     p1 | (p2 << 16)
 }
 
-pub fn decode_signed_duration(dur: i32) -> (bool, u16) {
-    (dur >= 0, dur.unsigned_abs().min(0x7FFF) as u16)
-}
-
 pub fn push_pulse_raw(out: &mut Vec<i32, MAX_PULSE_TIMINGS>, level_high: bool, len_us: u16) {
     let dur = len_us as i32;
     if dur < GLITCH_THRESHOLD_US {
@@ -66,17 +62,36 @@ pub fn decode_rmt_frames(raw: &[u32], out: &mut Vec<i32, MAX_PULSE_TIMINGS>) -> 
 
 pub fn encode_rmt_frames(timings: &[i32]) -> Vec<u32, 192> {
     let mut codes: Vec<u32, 192> = Vec::new();
-    let max_pairs = timings.len().min(382);
-    let mut i = 0;
-    while i < max_pairs && codes.len() < 191 {
-        let (lvl1, len1) = decode_signed_duration(timings[i]);
-        let (lvl2, len2) = if i + 1 < max_pairs {
-            decode_signed_duration(timings[i + 1])
-        } else {
-            (false, 0)
-        };
-        let _ = codes.push(pack_pulse_code(lvl1, len1, lvl2, len2));
-        i += 2;
+    let mut pending: Option<(bool, u16)> = None;
+
+    for &dur in timings {
+        let lvl = dur >= 0;
+        let mut rem = dur.unsigned_abs();
+        if rem == 0 {
+            continue;
+        }
+        // Split pulses > 32_767 us into consecutive RMT half-symbols instead of clamping at 0x7FFF.
+        while rem > 0 {
+            let chunk = rem.min(0x7FFF) as u16;
+            rem -= chunk as u32;
+            if let Some((lvl1, len1)) = pending.take() {
+                if codes.len() >= 191 {
+                    break;
+                }
+                let _ = codes.push(pack_pulse_code(lvl1, len1, lvl, chunk));
+            } else {
+                pending = Some((lvl, chunk));
+            }
+        }
+        if codes.len() >= 191 {
+            break;
+        }
+    }
+
+    if let Some((lvl1, len1)) = pending
+        && codes.len() < 191
+    {
+        let _ = codes.push(pack_pulse_code(lvl1, len1, false, 0));
     }
     let _ = codes.push(0);
     codes
@@ -210,5 +225,15 @@ mod tests {
         let count2 = decode_rmt_frames(&noisy, &mut decoded);
         assert_eq!(count2, 2);
         assert_eq!(decoded.as_slice(), &[750, -900]);
+    }
+
+    #[test]
+    fn encode_rmt_splits_pulses_exceeding_32767_us() {
+        let timings = [450, -70_000, 900];
+        let encoded = encode_rmt_frames(&timings);
+        let mut decoded = Vec::new();
+        let count = decode_rmt_frames(&encoded, &mut decoded);
+        assert_eq!(count, 3);
+        assert_eq!(decoded.as_slice(), &timings);
     }
 }

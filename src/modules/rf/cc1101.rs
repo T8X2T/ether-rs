@@ -20,15 +20,48 @@ use esp_hal::gpio::{Input, Output};
 
 const XOSC_MHZ: f64 = 26.0;
 
+/// Bruce 57-frequency Sub-GHz scan table, stored in flash.
 #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
-pub const ISM_SCAN_FREQS_MHZ: [f64; 7] = [300.00, 303.875, 315.00, 390.00, 433.92, 868.35, 915.00];
+pub const ISM_SCAN_FREQS_MHZ: [f64; 57] = [
+    // 0..=23 (300 - 348/350 MHz)
+    300.000, 302.757, 303.875, 303.900, 304.250, 307.000, 307.500, 307.800, 309.000, 310.000,
+    312.000, 312.100, 312.200, 313.000, 313.850, 314.000, 314.350, 314.980, 315.000, 318.000,
+    330.000, 345.000, 348.000, 350.000,
+    // 24..=47 (387 - 464/468 MHz)
+    387.000, 390.000, 418.000, 430.000, 430.500, 431.000, 431.500, 433.075, 433.220, 433.420,
+    433.657, 433.889, 433.920, 434.075, 434.177, 434.190, 434.390, 434.420, 434.620, 434.775,
+    438.900, 440.175, 464.000, 467.750,
+    // 48..=56 (779 - 928 MHz)
+    779.000, 868.350, 868.400, 868.800, 868.950, 906.400, 915.000, 925.000, 928.000,
+];
 #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
 pub const PEAK_RSSI_THRESHOLD_DBM: i16 = -75;
 
+/// Maps any frequency in `ISM_SCAN_FREQS_MHZ` to one of the 7 UI analyzer bars
+/// (`300 / 304 / 315 / 390 / 434 / 868 / 915`).
+#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
+pub fn analyzer_bar_for_freq(freq_mhz: f64) -> usize {
+    if freq_mhz < 303.0 {
+        0
+    } else if freq_mhz < 310.0 {
+        1
+    } else if freq_mhz < 360.0 {
+        2
+    } else if freq_mhz < 425.0 {
+        3
+    } else if freq_mhz < 700.0 {
+        4
+    } else if freq_mhz < 890.0 {
+        5
+    } else {
+        6
+    }
+}
+
 pub fn band_for_freq(freq_mhz: f64) -> Option<RfBand> {
-    if (300.0..=348.0).contains(&freq_mhz) {
+    if (300.0..=350.0).contains(&freq_mhz) {
         Some(RfBand::Mhz315)
-    } else if (387.0..=464.0).contains(&freq_mhz) {
+    } else if (387.0..=468.0).contains(&freq_mhz) {
         Some(RfBand::Mhz433)
     } else if (779.0..=928.0).contains(&freq_mhz) {
         Some(RfBand::Mhz868Or915)
@@ -81,11 +114,13 @@ pub mod reg {
     pub const MDMCFG2: u8 = 0x12;
     pub const MDMCFG1: u8 = 0x13;
     pub const MDMCFG0: u8 = 0x14;
+    pub const DEVIATN: u8 = 0x15;
     pub const MCSM0: u8 = 0x18;
     pub const FOCCFG: u8 = 0x19;
     pub const AGCCTRL2: u8 = 0x1B;
     pub const AGCCTRL1: u8 = 0x1C;
     pub const AGCCTRL0: u8 = 0x1D;
+    pub const WORCTRL: u8 = 0x20;
     pub const FREND1: u8 = 0x21;
     pub const FREND0: u8 = 0x22;
     pub const FSCAL3: u8 = 0x23;
@@ -123,7 +158,35 @@ const WRITE_BURST: u8 = 0x40;
 #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModulationProfile {
+    Ook270Khz,
     Ook650Khz,
+    Fsk2Dev2_38Khz,
+    Gfsk2Dev47_6Khz,
+}
+
+#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
+impl ModulationProfile {
+    /// Maps Flipper `.sub` / Bruce `Preset:` names to a CC1101 modulation profile.
+    pub fn from_flipper_preset(preset: &str) -> Self {
+        let p = preset.trim();
+        if p.eq_ignore_ascii_case("FuriHalSubGhzPresetOok270Async")
+            || p.eq_ignore_ascii_case("Ook270Async")
+        {
+            Self::Ook270Khz
+        } else if p.eq_ignore_ascii_case("FuriHalSubGhzPreset2FSKDev238Async")
+            || p.eq_ignore_ascii_case("2FSKDev238Async")
+        {
+            Self::Fsk2Dev2_38Khz
+        } else if p.eq_ignore_ascii_case("FuriHalSubGhzPreset2FSKDev476Async")
+            || p.eq_ignore_ascii_case("2FSKDev476Async")
+            || p.eq_ignore_ascii_case("FuriHalSubGhzPresetGFSK9_99KbAsync")
+            || p.eq_ignore_ascii_case("GFSK9_99KbAsync")
+        {
+            Self::Gfsk2Dev47_6Khz
+        } else {
+            Self::Ook650Khz
+        }
+    }
 }
 
 #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
@@ -268,14 +331,42 @@ impl Cc1101 {
 
     pub async fn configure_profile(&mut self, profile: ModulationProfile) -> Result<(), Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>> {
         self.set_idle().await?;
-        match profile {
-            ModulationProfile::Ook650Khz => {
-                let cfg: &[(u8, u8)] = &[
+        let (cfg, patable): (&[(u8, u8)], &[u8; 8]) = match profile {
+            ModulationProfile::Ook270Khz => (
+                &[
                     (reg::FSCTRL1, 0x06),
                     (reg::FSCTRL0, 0x00),
-                    (reg::MDMCFG4, 0x17),
+                    (reg::MDMCFG4, 0x67), // 270.833 kHz RX BW
                     (reg::MDMCFG3, 0x32),
-                    (reg::MDMCFG2, 0x30),
+                    (reg::MDMCFG2, 0x30), // ASK/OOK
+                    (reg::MDMCFG1, 0x00),
+                    (reg::MDMCFG0, 0x00),
+                    (reg::MCSM0, 0x18),
+                    (reg::FOCCFG, 0x18),
+                    (reg::AGCCTRL2, 0xC7),
+                    (reg::AGCCTRL1, 0x01),
+                    (reg::AGCCTRL0, 0x40),
+                    (reg::FREND1, 0xB6),
+                    (reg::FREND0, 0x11),
+                    (reg::FSCAL3, 0xE9),
+                    (reg::FSCAL2, 0x2A),
+                    (reg::FSCAL1, 0x00),
+                    (reg::FSCAL0, 0x1F),
+                    (reg::TEST2, 0x81),
+                    (reg::TEST1, 0x35),
+                    (reg::TEST0, 0x09),
+                    (reg::PKTCTRL1, 0x00),
+                    (reg::PKTCTRL0, 0x32),
+                ],
+                &[0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            ),
+            ModulationProfile::Ook650Khz => (
+                &[
+                    (reg::FSCTRL1, 0x06),
+                    (reg::FSCTRL0, 0x00),
+                    (reg::MDMCFG4, 0x17), // 650 kHz RX BW
+                    (reg::MDMCFG3, 0x32),
+                    (reg::MDMCFG2, 0x30), // ASK/OOK
                     (reg::MDMCFG1, 0x00),
                     (reg::MDMCFG0, 0xF8),
                     (reg::MCSM0, 0x18),
@@ -294,14 +385,74 @@ impl Cc1101 {
                     (reg::TEST0, 0x09),
                     (reg::PKTCTRL1, 0x00),
                     (reg::PKTCTRL0, 0x32),
-                ];
-                for &(r, v) in cfg {
-                    self.write_reg(r, v).await?;
-                }
-                self.write_burst(reg::PATABLE, &[0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
-                    .await?;
-            }
+                ],
+                &[0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            ),
+            ModulationProfile::Fsk2Dev2_38Khz => (
+                &[
+                    (reg::PKTCTRL1, 0x04),
+                    (reg::PKTCTRL0, 0x32),
+                    (reg::FSCTRL1, 0x06),
+                    (reg::FSCTRL0, 0x00),
+                    (reg::MDMCFG4, 0x67), // 270.833 kHz RX BW
+                    (reg::MDMCFG3, 0x83), // 4.79794 kBaud
+                    (reg::MDMCFG2, 0x04), // 2-FSK
+                    (reg::MDMCFG1, 0x02),
+                    (reg::MDMCFG0, 0x00),
+                    (reg::DEVIATN, 0x04), // 2.380371 kHz deviation
+                    (reg::MCSM0, 0x18),
+                    (reg::FOCCFG, 0x16),
+                    (reg::AGCCTRL2, 0x07),
+                    (reg::AGCCTRL1, 0x00),
+                    (reg::AGCCTRL0, 0x91),
+                    (reg::WORCTRL, 0xFB),
+                    (reg::FREND1, 0x56),
+                    (reg::FREND0, 0x10),
+                    (reg::FSCAL3, 0xE9),
+                    (reg::FSCAL2, 0x2A),
+                    (reg::FSCAL1, 0x00),
+                    (reg::FSCAL0, 0x1F),
+                    (reg::TEST2, 0x81),
+                    (reg::TEST1, 0x35),
+                    (reg::TEST0, 0x09),
+                ],
+                &[0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            ),
+            ModulationProfile::Gfsk2Dev47_6Khz => (
+                &[
+                    (reg::PKTCTRL1, 0x04),
+                    (reg::PKTCTRL0, 0x32),
+                    (reg::FSCTRL1, 0x06),
+                    (reg::FSCTRL0, 0x00),
+                    (reg::MDMCFG4, 0x67), // 270.833 kHz RX BW
+                    (reg::MDMCFG3, 0x83),
+                    (reg::MDMCFG2, 0x14), // GFSK
+                    (reg::MDMCFG1, 0x02),
+                    (reg::MDMCFG0, 0x00),
+                    (reg::DEVIATN, 0x47), // 47.60742 kHz deviation
+                    (reg::MCSM0, 0x18),
+                    (reg::FOCCFG, 0x16),
+                    (reg::AGCCTRL2, 0x07),
+                    (reg::AGCCTRL1, 0x00),
+                    (reg::AGCCTRL0, 0x91),
+                    (reg::WORCTRL, 0xFB),
+                    (reg::FREND1, 0x56),
+                    (reg::FREND0, 0x10),
+                    (reg::FSCAL3, 0xE9),
+                    (reg::FSCAL2, 0x2A),
+                    (reg::FSCAL1, 0x00),
+                    (reg::FSCAL0, 0x1F),
+                    (reg::TEST2, 0x81),
+                    (reg::TEST1, 0x35),
+                    (reg::TEST0, 0x09),
+                ],
+                &[0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            ),
+        };
+        for &(r, v) in cfg {
+            self.write_reg(r, v).await?;
         }
+        self.write_burst(reg::PATABLE, patable).await?;
         Ok(())
     }
 

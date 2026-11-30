@@ -9,14 +9,17 @@ pub enum IrProtocol {
     Sirc15,
     Sirc20,
     Rc5,
+    Rc5x,
     Rc6,
+    Kaseikyo,
 }
 
 impl IrProtocol {
     #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
     pub const fn carrier_hz(self) -> u32 {
         match self {
-            Self::Rc5 | Self::Rc6 => 36_000,
+            Self::Rc5 | Self::Rc5x | Self::Rc6 => 36_000,
+            Self::Kaseikyo => 37_000,
             Self::Nec | Self::NecExt | Self::Samsung32 => 38_000,
             Self::Sirc12 | Self::Sirc15 | Self::Sirc20 => 40_000,
         }
@@ -31,7 +34,9 @@ impl IrProtocol {
             Self::Sirc15 => "SIRC15",
             Self::Sirc20 => "SIRC20",
             Self::Rc5 => "RC5",
+            Self::Rc5x => "RC5X",
             Self::Rc6 => "RC6",
+            Self::Kaseikyo => "Kaseikyo",
         }
     }
 
@@ -44,7 +49,9 @@ impl IrProtocol {
             "SIRC15" => Some(Self::Sirc15),
             "SIRC20" => Some(Self::Sirc20),
             "RC5" => Some(Self::Rc5),
+            "RC5X" => Some(Self::Rc5x),
             "RC6" => Some(Self::Rc6),
+            "Kaseikyo" => Some(Self::Kaseikyo),
             _ => None,
         }
     }
@@ -58,41 +65,127 @@ pub struct IrFrame {
     pub repeat: bool,
 }
 
-/// Universal TV-B-Gone power-off sweep covering major North America / EU / Asia brands.
+const fn ir_f(protocol: IrProtocol, address: u16, command: u8) -> IrFrame {
+    IrFrame {
+        protocol,
+        address,
+        command,
+        repeat: false,
+    }
+}
+
+/// Expanded NA/EU/Asia universal TV-B-Gone power-off sweep (104 codes, stored in flash).
 #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
 pub const TVBGONE_CODES: &[IrFrame] = &[
-    // LG / Vizio / Roku / Insignia / Generic NEC & NECext
-    IrFrame { protocol: IrProtocol::Nec, address: 0x0004, command: 0x08, repeat: false },
-    IrFrame { protocol: IrProtocol::Nec, address: 0x0004, command: 0xC4, repeat: false },
-    IrFrame { protocol: IrProtocol::Nec, address: 0x0004, command: 0xC5, repeat: false },
-    IrFrame { protocol: IrProtocol::NecExt, address: 0x20DF, command: 0x10, repeat: false },
-    IrFrame { protocol: IrProtocol::NecExt, address: 0x20DF, command: 0xA3, repeat: false },
-    IrFrame { protocol: IrProtocol::Nec, address: 0x0000, command: 0x0C, repeat: false },
-    IrFrame { protocol: IrProtocol::Nec, address: 0x0000, command: 0x12, repeat: false },
-    IrFrame { protocol: IrProtocol::Nec, address: 0x0002, command: 0x12, repeat: false },
-    IrFrame { protocol: IrProtocol::NecExt, address: 0x61A0, command: 0xF0, repeat: false },
-    IrFrame { protocol: IrProtocol::NecExt, address: 0x40BF, command: 0x12, repeat: false },
-    IrFrame { protocol: IrProtocol::NecExt, address: 0xE0E0, command: 0x40, repeat: false },
-    IrFrame { protocol: IrProtocol::NecExt, address: 0x7070, command: 0x40, repeat: false },
-    IrFrame { protocol: IrProtocol::NecExt, address: 0xEA15, command: 0x10, repeat: false },
-    IrFrame { protocol: IrProtocol::NecExt, address: 0x5743, command: 0xC0, repeat: false },
-    IrFrame { protocol: IrProtocol::Nec, address: 0x00BF, command: 0x12, repeat: false },
-    // Samsung
-    IrFrame { protocol: IrProtocol::Samsung32, address: 0x0007, command: 0x02, repeat: false },
-    IrFrame { protocol: IrProtocol::Samsung32, address: 0x0007, command: 0x98, repeat: false },
-    IrFrame { protocol: IrProtocol::Samsung32, address: 0x0007, command: 0xE0, repeat: false },
-    IrFrame { protocol: IrProtocol::Samsung32, address: 0x000E, command: 0x02, repeat: false },
-    // Sony SIRC (12 / 15 / 20 bit)
-    IrFrame { protocol: IrProtocol::Sirc12, address: 0x0001, command: 0x15, repeat: false },
-    IrFrame { protocol: IrProtocol::Sirc12, address: 0x0001, command: 0x2F, repeat: false },
-    IrFrame { protocol: IrProtocol::Sirc15, address: 0x00A4, command: 0x15, repeat: false },
-    IrFrame { protocol: IrProtocol::Sirc15, address: 0x0001, command: 0x15, repeat: false },
-    IrFrame { protocol: IrProtocol::Sirc20, address: 0x1A01, command: 0x15, repeat: false },
-    // Philips / Magnavox RC5 & RC6
-    IrFrame { protocol: IrProtocol::Rc5, address: 0x0000, command: 0x0C, repeat: false },
-    IrFrame { protocol: IrProtocol::Rc5, address: 0x0003, command: 0x0C, repeat: false },
-    IrFrame { protocol: IrProtocol::Rc6, address: 0x0000, command: 0x0C, repeat: false },
-    IrFrame { protocol: IrProtocol::Rc6, address: 0x0004, command: 0x0C, repeat: false },
+    // --- LG / Goldstar / Zenith / Insignia / Vizio / Hisense / TCL / Roku (NEC & NECext) ---
+    ir_f(IrProtocol::Nec, 0x0004, 0x08),    // LG Power Toggle
+    ir_f(IrProtocol::Nec, 0x0004, 0xC4),    // LG Discrete Power On
+    ir_f(IrProtocol::Nec, 0x0004, 0xC5),    // LG Discrete Power Off
+    ir_f(IrProtocol::NecExt, 0x20DF, 0x10), // LG/Vizio NECext
+    ir_f(IrProtocol::NecExt, 0x20DF, 0xA3), // LG Discrete Off Alt
+    ir_f(IrProtocol::Nec, 0x0004, 0x09),    // LG Projector
+    ir_f(IrProtocol::Nec, 0x0000, 0x0C),    // Generic NEC TV
+    ir_f(IrProtocol::Nec, 0x0000, 0x12),    // Toshiba / Vestel
+    ir_f(IrProtocol::Nec, 0x0002, 0x12),    // Toshiba Alt
+    ir_f(IrProtocol::Nec, 0x0040, 0x12),    // Toshiba / Hisense
+    ir_f(IrProtocol::Nec, 0x00BF, 0x12),    // Hisense / Sharp Aquos NEC
+    ir_f(IrProtocol::Nec, 0x00BF, 0x0D),    // Hisense Power Off
+    ir_f(IrProtocol::Nec, 0x0008, 0x0C),    // Vizio / Element
+    ir_f(IrProtocol::Nec, 0x0008, 0x08),    // Vizio Power
+    ir_f(IrProtocol::Nec, 0x000E, 0x0C),    // Hitachi / Funai
+    ir_f(IrProtocol::Nec, 0x0010, 0x0C),    // NEC Monitor / Projector
+    ir_f(IrProtocol::Nec, 0x0018, 0x08),    // NEC Display
+    ir_f(IrProtocol::Nec, 0x0020, 0x08),    // Sanyo / Haier
+    ir_f(IrProtocol::Nec, 0x0030, 0x0C),    // Sanyo Alt
+    ir_f(IrProtocol::Nec, 0x0050, 0x0C),    // Hitachi Alt
+    ir_f(IrProtocol::Nec, 0x0060, 0x0C),    // Pioneer NEC
+    ir_f(IrProtocol::Nec, 0x0080, 0x12),    // Insignia / Dynex
+    ir_f(IrProtocol::Nec, 0x0084, 0x0C),    // Funai / Emerson
+    ir_f(IrProtocol::Nec, 0x0090, 0x0C),    // Westinghouse
+    ir_f(IrProtocol::Nec, 0x00A0, 0x10),    // Polaroid / Onn
+    ir_f(IrProtocol::Nec, 0x00C0, 0x0C),    // JVC / Bush
+    ir_f(IrProtocol::Nec, 0x00DF, 0x12),    // Medion / Tevion
+    ir_f(IrProtocol::Nec, 0x00E0, 0x40),    // Generic Smart TV
+    ir_f(IrProtocol::Nec, 0x00EE, 0x12),    // Smartboard / Signage
+    ir_f(IrProtocol::Nec, 0x00F0, 0x0C),    // Generic EU DVB/TV
+    ir_f(IrProtocol::NecExt, 0x61A0, 0xF0), // Insignia / Dynex
+    ir_f(IrProtocol::NecExt, 0x40BF, 0x12), // Toshiba / Hisense
+    ir_f(IrProtocol::NecExt, 0xE0E0, 0x40), // Samsung NEC-compat
+    ir_f(IrProtocol::NecExt, 0x7070, 0x40), // Generic Android TV
+    ir_f(IrProtocol::NecExt, 0xEA15, 0x10), // Roku / TCL
+    ir_f(IrProtocol::NecExt, 0x5743, 0xC0), // Roku TV Power
+    ir_f(IrProtocol::NecExt, 0x5743, 0xE8), // Roku TV Power Off
+    ir_f(IrProtocol::NecExt, 0xC7EA, 0x17), // TCL Roku TV
+    ir_f(IrProtocol::NecExt, 0xC7EA, 0x18), // TCL Roku TV Off
+    ir_f(IrProtocol::NecExt, 0x04FB, 0x08), // LG Extended
+    ir_f(IrProtocol::NecExt, 0x04FB, 0x12), // LG Signage
+    ir_f(IrProtocol::NecExt, 0x0707, 0x02), // Samsung Alt NECext
+    ir_f(IrProtocol::NecExt, 0x08F7, 0x08), // Vizio Alt
+    ir_f(IrProtocol::NecExt, 0x10EF, 0x08), // Element / Sceptre
+    ir_f(IrProtocol::NecExt, 0x1CE3, 0x48), // Amazon FireTV / Toshiba
+    ir_f(IrProtocol::NecExt, 0x2FD0, 0x48), // Toshiba FireTV
+    ir_f(IrProtocol::NecExt, 0x4004, 0x01), // Panasonic Alt
+    ir_f(IrProtocol::NecExt, 0x49B6, 0x02), // Oppo / Media
+    ir_f(IrProtocol::NecExt, 0x7F00, 0x12), // Telefunken / Vestel
+    ir_f(IrProtocol::NecExt, 0x807F, 0x12), // Grundig / Bush
+    ir_f(IrProtocol::NecExt, 0x866B, 0x00), // Medion / Denver
+    ir_f(IrProtocol::NecExt, 0x9966, 0x0C), // Fetch / Set-top
+    ir_f(IrProtocol::NecExt, 0xA55A, 0x38), // Pioneer Plasma/LCD
+    ir_f(IrProtocol::NecExt, 0xAF50, 0x12), // Hitachi EU
+    ir_f(IrProtocol::NecExt, 0xB44B, 0x0C), // BenQ / Optoma Projector
+    ir_f(IrProtocol::NecExt, 0xC13E, 0x00), // Epson / Projector
+    ir_f(IrProtocol::NecExt, 0xD880, 0x00), // Xbox Media Remote
+    ir_f(IrProtocol::NecExt, 0xFD02, 0x01), // Szxlcom / Signage
+    // --- Samsung (Samsung32) ---
+    ir_f(IrProtocol::Samsung32, 0x0007, 0x02), // Samsung TV Power Toggle
+    ir_f(IrProtocol::Samsung32, 0x0007, 0x98), // Samsung Discrete Power Off
+    ir_f(IrProtocol::Samsung32, 0x0007, 0x99), // Samsung Discrete Power On
+    ir_f(IrProtocol::Samsung32, 0x0007, 0xE0), // Samsung Smart Monitor
+    ir_f(IrProtocol::Samsung32, 0x000E, 0x02), // Samsung Alt Address
+    ir_f(IrProtocol::Samsung32, 0x0007, 0x00), // Samsung Legacy
+    ir_f(IrProtocol::Samsung32, 0x000B, 0x02), // Samsung Signage
+    ir_f(IrProtocol::Samsung32, 0x0070, 0x02), // Samsung Projector
+    // --- Sony (SIRC 12 / 15 / 20-bit) ---
+    ir_f(IrProtocol::Sirc12, 0x0001, 0x15), // Sony TV Power Toggle
+    ir_f(IrProtocol::Sirc12, 0x0001, 0x2F), // Sony TV Discrete Off
+    ir_f(IrProtocol::Sirc12, 0x0001, 0x2E), // Sony TV Discrete On
+    ir_f(IrProtocol::Sirc12, 0x0002, 0x15), // Sony VCR/Monitor
+    ir_f(IrProtocol::Sirc12, 0x0010, 0x15), // Sony Audio/Display
+    ir_f(IrProtocol::Sirc15, 0x00A4, 0x15), // Sony Bravia Alt
+    ir_f(IrProtocol::Sirc15, 0x0001, 0x15), // Sony 15-bit TV
+    ir_f(IrProtocol::Sirc15, 0x0054, 0x15), // Sony Projector
+    ir_f(IrProtocol::Sirc15, 0x0077, 0x15), // Sony Signage
+    ir_f(IrProtocol::Sirc20, 0x1A01, 0x15), // Sony 20-bit Bravia
+    ir_f(IrProtocol::Sirc20, 0x1A01, 0x2F), // Sony 20-bit Discrete Off
+    ir_f(IrProtocol::Sirc20, 0x0A1A, 0x15), // Sony 20-bit Alt
+    // --- Philips / Magnavox / Grundig / Vestel / Telefunken / Bush (RC5, RC5X, RC6) ---
+    ir_f(IrProtocol::Rc5, 0x0000, 0x0C),  // Philips TV Power
+    ir_f(IrProtocol::Rc5, 0x0003, 0x0C),  // Philips TV2 / Magnavox
+    ir_f(IrProtocol::Rc5, 0x0000, 0x3D),  // Philips Standby
+    ir_f(IrProtocol::Rc5, 0x0007, 0x0C),  // Grundig / Telefunken
+    ir_f(IrProtocol::Rc5, 0x0005, 0x0C),  // Bush / Vestel EU
+    ir_f(IrProtocol::Rc5, 0x0010, 0x0C),  // Philips Audio/TV
+    ir_f(IrProtocol::Rc5x, 0x0000, 0x4C), // Philips RC5X Standby
+    ir_f(IrProtocol::Rc5x, 0x0003, 0x4C), // Philips RC5X Alt
+    ir_f(IrProtocol::Rc6, 0x0000, 0x0C),  // Philips RC6 TV Power
+    ir_f(IrProtocol::Rc6, 0x0004, 0x0C),  // Philips RC6 Discrete
+    ir_f(IrProtocol::Rc6, 0x0000, 0x3D),  // Philips RC6 Standby
+    ir_f(IrProtocol::Rc6, 0x000F, 0x0C),  // Xbox / MCE RC6
+    ir_f(IrProtocol::Rc6, 0x0046, 0x0C),  // EU Set-Top / TV RC6
+    // --- Panasonic / Viera / Technics / Sharp / Denon (Kaseikyo 48-bit) ---
+    ir_f(IrProtocol::Kaseikyo, 0x0000, 0x3D), // Panasonic Viera Power Toggle
+    ir_f(IrProtocol::Kaseikyo, 0x0000, 0x3F), // Panasonic Viera Discrete Off
+    ir_f(IrProtocol::Kaseikyo, 0x0000, 0x3E), // Panasonic Viera Discrete On
+    ir_f(IrProtocol::Kaseikyo, 0x0004, 0x3D), // Panasonic Plasma / Commercial
+    ir_f(IrProtocol::Kaseikyo, 0x0008, 0x3D), // Panasonic Projector
+    ir_f(IrProtocol::Kaseikyo, 0x0001, 0x3D), // Panasonic Alt 1
+    ir_f(IrProtocol::Kaseikyo, 0x0002, 0x3D), // Panasonic Alt 2
+    ir_f(IrProtocol::Kaseikyo, 0x0010, 0x3D), // Panasonic Monitor
+    ir_f(IrProtocol::Kaseikyo, 0x0080, 0x3D), // Panasonic EU TV
+    ir_f(IrProtocol::Kaseikyo, 0x0000, 0x0C), // Kaseikyo Generic Power
+    ir_f(IrProtocol::Kaseikyo, 0x0000, 0x16), // Sharp Kaseikyo
+    ir_f(IrProtocol::Kaseikyo, 0x0009, 0x3D), // JVC / Panasonic Signage
+    ir_f(IrProtocol::Kaseikyo, 0x0020, 0x3D), // Panasonic Hotel Mode
 ];
 
 fn push_coalesced(out: &mut Vec<i32, 128>, dur: i32) {
@@ -162,10 +255,18 @@ pub fn encode_ir(frame: &IrFrame) -> Vec<i32, 128> {
                 let _ = out.push(-600);
             }
         }
-        IrProtocol::Rc5 => {
-            // 14 bits MSB-first: start1=1, start2=1, toggle=0, 5b addr, 6b cmd
-            let word: u16 =
-                (0b110 << 11) | ((frame.address & 0x1F) << 6) | ((frame.command as u16) & 0x3F);
+        IrProtocol::Rc5 | IrProtocol::Rc5x => {
+            // 14 bits MSB-first: start1=1, field(S2)=1 (RC5) or 0 (RC5X cmd>=64), toggle=0, 5b addr, 6b cmd
+            let field_bit: u16 = if frame.protocol == IrProtocol::Rc5x && (frame.command & 0x40) != 0
+            {
+                0
+            } else {
+                1
+            };
+            let word: u16 = (1u16 << 13)
+                | (field_bit << 12)
+                | ((frame.address & 0x1F) << 6)
+                | ((frame.command as u16) & 0x3F);
             for bit in (0..14).rev() {
                 let is_one = ((word >> bit) & 1) == 1;
                 if is_one {
@@ -180,6 +281,26 @@ pub fn encode_ir(frame: &IrFrame) -> Vec<i32, 128> {
             if out.first().copied().unwrap_or(0) < 0 {
                 let _ = out.remove(0);
             }
+        }
+        IrProtocol::Kaseikyo => {
+            // Panasonic/Kaseikyo 48-bit (T = 432 us): header 8T/4T + 6 bytes LSB-first + 1T stop.
+            let _ = out.push(3456);
+            let _ = out.push(-1728);
+            let a_lo = (frame.address & 0xFF) as u8;
+            let a_hi = (frame.address >> 8) as u8;
+            let cmd = frame.command;
+            let bytes = [0x02u8, 0x20u8, a_lo, a_hi, cmd, a_lo ^ a_hi ^ cmd];
+            for byte in bytes {
+                for bit in 0..8 {
+                    let _ = out.push(432);
+                    let _ = out.push(if ((byte >> bit) & 1) == 1 {
+                        -1296
+                    } else {
+                        -432
+                    });
+                }
+            }
+            let _ = out.push(432);
         }
         IrProtocol::Rc6 => {
             // Leader + start bit (1) + 3 mode bits (0) + trailer (0, 2T) + 16 payload bits
@@ -214,9 +335,51 @@ pub fn encode_ir(frame: &IrFrame) -> Vec<i32, 128> {
 
 pub fn decode_ir(timings: &[i32]) -> Option<IrFrame> {
     decode_nec_or_samsung(timings)
+        .or_else(|| decode_kaseikyo(timings))
         .or_else(|| decode_sirc(timings))
         .or_else(|| decode_rc6(timings))
         .or_else(|| decode_rc5(timings))
+}
+
+fn decode_kaseikyo(timings: &[i32]) -> Option<IrFrame> {
+    // 2 header + 48*2 data + 1 stop = 99 pulses
+    if timings.len() < 99 {
+        return None;
+    }
+    let m0 = timings[0].saturating_abs();
+    let s0 = timings[1].saturating_abs();
+    if !(2900..=4000).contains(&m0) || !(1300..=2200).contains(&s0) {
+        return None;
+    }
+    let mut bytes = [0u8; 6];
+    for byte_idx in 0..6 {
+        let mut b = 0u8;
+        for bit in 0..8 {
+            let idx = 2 + (byte_idx * 8 + bit) * 2;
+            let mark = timings.get(idx)?.saturating_abs();
+            let space = timings.get(idx + 1)?.saturating_abs();
+            if !(250..=700).contains(&mark) {
+                return None;
+            }
+            if (950..=1700).contains(&space) {
+                b |= 1 << bit;
+            } else if !(250..=700).contains(&space) {
+                return None;
+            }
+        }
+        bytes[byte_idx] = b;
+    }
+    let address = u16::from_le_bytes([bytes[2], bytes[3]]);
+    let command = bytes[4];
+    if (bytes[2] ^ bytes[3] ^ bytes[4]) != bytes[5] {
+        return None;
+    }
+    Some(IrFrame {
+        protocol: IrProtocol::Kaseikyo,
+        address,
+        command,
+        repeat: false,
+    })
 }
 
 fn decode_nec_or_samsung(timings: &[i32]) -> Option<IrFrame> {
@@ -386,13 +549,18 @@ fn decode_rc5(timings: &[i32]) -> Option<IrFrame> {
         word = (word << 1) | ((!a && b) as u16);
     }
 
-    if (word >> 12) != 0b11 {
+    if (word >> 13) != 1 {
         return None;
     }
+    let field_bit = (word >> 12) & 1;
     let address = (word >> 6) & 0x1F;
-    let command = (word & 0x3F) as u8;
+    let (protocol, command) = if field_bit == 1 {
+        (IrProtocol::Rc5, (word & 0x3F) as u8)
+    } else {
+        (IrProtocol::Rc5x, ((word & 0x3F) as u8) | 0x40)
+    };
     Some(IrFrame {
-        protocol: IrProtocol::Rc5,
+        protocol,
         address,
         command,
         repeat: false,
@@ -509,9 +677,21 @@ mod tests {
                 repeat: false,
             },
             IrFrame {
+                protocol: IrProtocol::Rc5x,
+                address: 0x0013,
+                command: 0x6A,
+                repeat: false,
+            },
+            IrFrame {
                 protocol: IrProtocol::Rc6,
                 address: 0x0004,
                 command: 0x5C,
+                repeat: false,
+            },
+            IrFrame {
+                protocol: IrProtocol::Kaseikyo,
+                address: 0x0004,
+                command: 0x3D,
                 repeat: false,
             },
         ];

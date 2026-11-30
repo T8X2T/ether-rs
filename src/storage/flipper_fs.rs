@@ -316,6 +316,15 @@ pub fn parse_nfc_line(line: &str, out: &mut NfcDump) {
     }
 }
 
+pub const MAX_IR_INDEX_SIGNALS: usize = 32;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IrSignalEntry {
+    pub name: String<24>,
+    pub is_raw: bool,
+    pub frequency_hz: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FilePreview {
     pub folder: EtherFolder,
@@ -323,6 +332,7 @@ pub struct FilePreview {
     pub size_bytes: u32,
     pub line_count: u16,
     pub lines: Vec<String<44>, 4>,
+    pub ir_signals: Vec<IrSignalEntry, MAX_IR_INDEX_SIGNALS>,
 }
 
 impl FilePreview {
@@ -335,7 +345,72 @@ impl FilePreview {
             size_bytes: 0,
             line_count: 0,
             lines: Vec::new(),
+            ir_signals: Vec::new(),
         }
+    }
+}
+
+/// Parses a lightweight index of up to 32 named signals from a Flipper `.ir` file.
+pub fn parse_ir_index(text: &str) -> Vec<IrSignalEntry, MAX_IR_INDEX_SIGNALS> {
+    let mut list: Vec<IrSignalEntry, MAX_IR_INDEX_SIGNALS> = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if let Some(val) = line.strip_prefix("name:") {
+            let mut nm: String<24> = String::new();
+            for ch in val.trim().chars().take(24) {
+                let _ = nm.push(ch);
+            }
+            let _ = list.push(IrSignalEntry {
+                name: nm,
+                is_raw: false,
+                frequency_hz: 38_000,
+            });
+        } else if let Some(last) = list.last_mut() {
+            if let Some(val) = line.strip_prefix("type:") {
+                last.is_raw = val.trim().eq_ignore_ascii_case("raw");
+            } else if let Some(val) = line.strip_prefix("frequency:")
+                && let Ok(hz) = val.trim().parse::<u32>()
+            {
+                last.frequency_hz = hz;
+            }
+        }
+    }
+    list
+}
+
+/// Parses only the `target_idx`-th named signal block from a multi-button Flipper `.ir` file.
+pub fn parse_ir_signal_by_index(text: &str, target_idx: usize) -> Option<IrSignalFile> {
+    let mut sig = IrSignalFile {
+        is_raw: false,
+        protocol: IrProtocol::Nec,
+        frequency_hz: 38_000,
+        address: 0,
+        command: 0,
+        raw_data: Vec::new(),
+    };
+    let mut cur_idx: Option<usize> = None;
+    let mut matched = false;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.starts_with("name:") {
+            cur_idx = Some(cur_idx.map_or(0, |i| i + 1));
+            if cur_idx == Some(target_idx) {
+                matched = true;
+            } else if matched {
+                break;
+            }
+            continue;
+        }
+        if cur_idx == Some(target_idx) || (cur_idx.is_none() && target_idx == 0) {
+            parse_ir_line(line, &mut sig);
+        }
+    }
+
+    if matched || (cur_idx.is_none() && target_idx == 0) {
+        Some(sig)
+    } else {
+        None
     }
 }
 
@@ -390,17 +465,17 @@ pub fn build_preview_from_text(
             let _ = preview.lines.push(l4);
         }
         EtherFolder::Infrared => {
-            let mut ir = IrSignalFile {
+            preview.ir_signals = parse_ir_index(content);
+            let ir = parse_ir_signal_by_index(content, 0).unwrap_or(IrSignalFile {
                 is_raw: false,
                 protocol: IrProtocol::Nec,
                 frequency_hz: 38_000,
                 address: 0,
                 command: 0,
                 raw_data: Vec::new(),
-            };
-            for line in content.lines() {
+            });
+            for _ in content.lines() {
                 preview.line_count = preview.line_count.saturating_add(1);
-                parse_ir_line(line.trim(), &mut ir);
             }
             let mut l1: String<44> = String::new();
             let _ = write!(l1, "Type : {}", if ir.is_raw { "RAW" } else { "PARSED" });
@@ -758,6 +833,72 @@ impl StorageManager {
         }
 
         Ok(out)
+    }
+
+    pub fn load_ir_signal_at_index(
+        &mut self,
+        path: &str,
+        filename: &str,
+        target_idx: usize,
+    ) -> Result<IrSignalFile, StorageError> {
+        let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
+        let mut dir = volume.open_root_dir()?;
+        for seg in path.split('/').filter(|s| !s.is_empty()) {
+            let next = dir.open_dir(seg)?;
+            dir = next;
+        }
+        let file = dir.open_file_in_dir(filename, Mode::ReadOnly)?;
+
+        let mut sig = IrSignalFile {
+            is_raw: false,
+            protocol: IrProtocol::Nec,
+            frequency_hz: 38_000,
+            address: 0,
+            command: 0,
+            raw_data: Vec::new(),
+        };
+        let mut cur_idx: Option<usize> = None;
+        let mut matched = false;
+        let mut done = false;
+        let mut buf = [0u8; 256];
+        let mut line: String<256> = String::new();
+
+        while !file.is_eof() && !done {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            for &b in &buf[..n] {
+                if b == b'\n' {
+                    let trimmed = line.trim();
+                    if trimmed.starts_with("name:") {
+                        cur_idx = Some(cur_idx.map_or(0, |i| i + 1));
+                        if cur_idx == Some(target_idx) {
+                            matched = true;
+                        } else if matched {
+                            done = true;
+                            break;
+                        }
+                    } else if cur_idx == Some(target_idx)
+                        || (cur_idx.is_none() && target_idx == 0)
+                    {
+                        parse_ir_line(trimmed, &mut sig);
+                    }
+                    line.clear();
+                } else if b != b'\r' {
+                    let _ = line.push(b as char);
+                }
+            }
+        }
+        if !done && !line.is_empty() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with("name:")
+                && (cur_idx == Some(target_idx) || (cur_idx.is_none() && target_idx == 0))
+            {
+                parse_ir_line(trimmed, &mut sig);
+            }
+        }
+        Ok(sig)
     }
 
     pub fn load_ir_at_path(
@@ -1461,5 +1602,56 @@ mod tests {
         assert_eq!(parsed.led_brightness, LedBrightness::Pct25);
         assert_eq!(parsed.rf_freq_mhz_x100, 43392);
         assert!(parsed.wifi_hop_all);
+    }
+
+    #[test]
+    fn multi_button_ir_file_parses_index_and_individual_signals() {
+        let ir = "\
+Filetype: IR signals file
+Version: 1
+#
+name: Power
+type: parsed
+protocol: NEC
+address: 04 00 00 00
+command: 08 00 00 00
+#
+name: Vol_Up
+type: raw
+frequency: 36000
+duty_cycle: 0.33
+data: 9000 4500 560 560
+#
+name: Mute
+type: parsed
+protocol: Samsung32
+address: 07 00 00 00
+command: 0F 00 00 00
+";
+        let idx = parse_ir_index(ir);
+        assert_eq!(idx.len(), 3);
+        assert_eq!(idx[0].name.as_str(), "Power");
+        assert!(!idx[0].is_raw);
+        assert_eq!(idx[1].name.as_str(), "Vol_Up");
+        assert!(idx[1].is_raw);
+        assert_eq!(idx[1].frequency_hz, 36_000);
+        assert_eq!(idx[2].name.as_str(), "Mute");
+
+        let s0 = parse_ir_signal_by_index(ir, 0).unwrap();
+        assert_eq!(s0.protocol, IrProtocol::Nec);
+        assert_eq!(s0.address, 0x0004);
+        assert_eq!(s0.command, 0x08);
+
+        let s1 = parse_ir_signal_by_index(ir, 1).unwrap();
+        assert!(s1.is_raw);
+        assert_eq!(s1.frequency_hz, 36_000);
+        assert_eq!(s1.raw_data.as_slice(), &[9000, -4500, 560, -560]);
+
+        let s2 = parse_ir_signal_by_index(ir, 2).unwrap();
+        assert_eq!(s2.protocol, IrProtocol::Samsung32);
+        assert_eq!(s2.address, 0x0007);
+        assert_eq!(s2.command, 0x0F);
+
+        assert!(parse_ir_signal_by_index(ir, 3).is_none());
     }
 }

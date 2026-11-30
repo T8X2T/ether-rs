@@ -118,6 +118,7 @@ async fn handle_input_event(
                         let _ = STORAGE_COMMANDS.try_send(StorageCommand::LoadIrForTx {
                             path: dash.dir_path.clone(),
                             filename: dash.file_preview.name.clone(),
+                            signal_idx: dash.ir_signal_selected,
                         });
                     } else if matches_ext(dash.file_preview.name.as_str(), "TXT") {
                         dash.last_input_label = "RUN HID";
@@ -250,6 +251,7 @@ async fn handle_input_event(
                             | MenuAction::FilesInfrared
                             | MenuAction::FilesNfc
                             | MenuAction::FilesScripts
+                            | MenuAction::SubGhzSaved
                             | MenuAction::IrSaved
                             | MenuAction::NfcSaved
                             | MenuAction::UsbRunScript => {

@@ -10,7 +10,7 @@ use crate::{
     },
     hal::led::Rgb,
     modules::rf::{
-        cc1101::{Cc1101, ISM_SCAN_FREQS_MHZ, ModulationProfile},
+        cc1101::{Cc1101, ISM_SCAN_FREQS_MHZ, ModulationProfile, analyzer_bar_for_freq},
         protocols::decode_ook,
         rmt_subghz::{MAX_PULSE_TIMINGS, RmtSubGhz},
     },
@@ -96,9 +96,12 @@ pub async fn rf_task(mut radio: Cc1101, mut rmt_rf: RmtSubGhz) {
                             if radio.set_frequency_mhz(freq).await.is_ok()
                                 && radio.enter_rx().await.is_ok()
                             {
-                                Timer::after(Duration::from_millis(4)).await;
+                                Timer::after(Duration::from_millis(3)).await;
                                 let val = radio.rssi_dbm().await.unwrap_or(-120);
-                                rssi[i] = val;
+                                let bar = analyzer_bar_for_freq(freq);
+                                if val > rssi[bar] {
+                                    rssi[bar] = val;
+                                }
                                 if val > peak_dbm {
                                     peak_dbm = val;
                                     peak_idx = i;
@@ -126,6 +129,7 @@ async fn transmit_ook_borrowed(
     radio: &mut Cc1101,
     rmt_rf: &mut RmtSubGhz,
     tx_freq_mhz: f64,
+    tx_preset: ModulationProfile,
     restore_freq_mhz: f64,
     return_to_rx: bool,
 ) {
@@ -140,12 +144,19 @@ async fn transmit_ook_borrowed(
     };
 
     let ch6 = rmt_rf.release_rx();
+    let switched_preset = tx_preset != ModulationProfile::Ook650Khz;
+    if switched_preset {
+        let _ = radio.configure_profile(tx_preset).await;
+    }
     if radio.set_frequency_mhz(tx_freq_mhz).await.is_ok() && radio.enter_tx().await.is_ok() {
         let (_, returned_ch0) = rmt_rf.transmit_with_ch0(ch0, &pulses, 3).await;
         ch0 = returned_ch0;
     }
     drop(pulses);
 
+    if switched_preset {
+        let _ = radio.configure_profile(ModulationProfile::Ook650Khz).await;
+    }
     let _ = radio.set_frequency_mhz(restore_freq_mhz).await;
     if return_to_rx {
         let _ = radio.enter_rx().await;
@@ -202,17 +213,19 @@ async fn handle_rf_cmd(
                 radio,
                 rmt_rf,
                 *active_freq_mhz,
+                ModulationProfile::Ook650Khz,
                 *active_freq_mhz,
                 mode == RfMode::Rx,
             )
             .await;
             mode
         }
-        RfCommand::TransmitTempFreq(temp_mhz) => {
+        RfCommand::TransmitTempFreq { freq_mhz, preset } => {
             transmit_ook_borrowed(
                 radio,
                 rmt_rf,
-                temp_mhz,
+                freq_mhz,
+                preset,
                 *active_freq_mhz,
                 mode == RfMode::Rx,
             )
