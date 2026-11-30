@@ -18,6 +18,41 @@ pub enum InputEvent {
     DeepSleepRequested,
 }
 
+pub struct RapidPressTracker {
+    count: u8,
+    last_press_ms: u64,
+    threshold: u8,
+    window_ms: u64,
+}
+
+#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
+impl RapidPressTracker {
+    pub const fn new(threshold: u8, window_ms: u64) -> Self {
+        Self {
+            count: 0,
+            last_press_ms: 0,
+            threshold,
+            window_ms,
+        }
+    }
+
+    /// Records a short press at `now_ms`. Returns `true` when `threshold`
+    /// consecutive presses occur within `window_ms` of each other.
+    pub fn record_press(&mut self, now_ms: u64) -> bool {
+        if self.count > 0 && now_ms.saturating_sub(self.last_press_ms) <= self.window_ms {
+            self.count = self.count.saturating_add(1);
+        } else {
+            self.count = 1;
+        }
+        self.last_press_ms = now_ms;
+        self.count >= self.threshold
+    }
+
+    pub fn reset(&mut self) {
+        self.count = 0;
+    }
+}
+
 pub struct QuadratureDecoder {
     old_state: u8,
     pos_internal: i32,
@@ -133,5 +168,25 @@ mod tests {
         assert_eq!(dec.update(true, true, 325), -2);
         assert_eq!(dec.update(true, false, 332), 0);
         assert_eq!(dec.update(false, false, 337), -3);
+    }
+
+    #[test]
+    fn rapid_press_tracker_triggers_on_5x_within_600ms() {
+        let mut tracker = RapidPressTracker::new(5, 600);
+        assert!(!tracker.record_press(1000));
+        assert!(!tracker.record_press(1250));
+        assert!(!tracker.record_press(1500));
+        assert!(!tracker.record_press(1750));
+        assert!(tracker.record_press(2000));
+
+        // Gap > 600ms resets the sequence
+        tracker.reset();
+        assert!(!tracker.record_press(3000));
+        assert!(!tracker.record_press(3300));
+        assert!(!tracker.record_press(4000)); // 700ms gap -> count resets to 1
+        assert!(!tracker.record_press(4200)); // 2
+        assert!(!tracker.record_press(4400)); // 3
+        assert!(!tracker.record_press(4600)); // 4
+        assert!(tracker.record_press(4800)); // 5
     }
 }

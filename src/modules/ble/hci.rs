@@ -86,9 +86,10 @@ impl<'d> BleRadio<'d> {
             .await
     }
 
-    /// Reads one HCI event packet from `BleConnector` and extracts any LE Advertising Reports.
+    /// Reads one HCI event packet from `BleConnector` (with timeout) and extracts LE Advertising Reports.
     pub async fn poll_adv_reports<const N: usize>(&mut self, out: &mut Vec<BleScanRecord, N>) {
-        if let Ok(n) = self.read_hci_packet().await
+        if let Ok(Ok(n)) =
+            embassy_time::with_timeout(Duration::from_millis(500), self.read_hci_packet()).await
             && n > 0
         {
             let _ = parse_hci_adv_event(&self.rx_buf[..n], out);
@@ -97,7 +98,10 @@ impl<'d> BleRadio<'d> {
 
     async fn send_cmd_wait(&mut self, opcode: u16, params: &[u8]) -> Result<(), ()> {
         let pkt = build_hci_command(opcode, params);
-        self.conn.write_all(&pkt).await.map_err(|_| ())?;
+        embassy_time::with_timeout(Duration::from_millis(200), self.conn.write_all(&pkt))
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
 
         let [lo, hi] = opcode.to_le_bytes();
         let deadline = Instant::now() + Duration::from_millis(200);

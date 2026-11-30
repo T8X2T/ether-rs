@@ -29,15 +29,17 @@ use esp_backtrace as _;
 use esp_hal::{
     Async,
     clock::CpuClock,
+    gpio::{Level, Output, OutputConfig},
     interrupt::{Priority, software::SoftwareInterruptControl},
     otg_fs::asynch::Driver as OtgDriver,
-    peripherals::{BT, GPIO6, GPIO14, WIFI},
+    peripherals::{BT, GPIO6, GPIO14, GPIO15, GPIO21, LPWR, WIFI},
     rmt::ChannelCreator,
     rng::Rng,
     rtc_cntl::{
         Rtc,
         sleep::{Ext0WakeupSource, WakeupLevel},
     },
+    system::software_reset,
     timer::timg::TimerGroup,
 };
 #[cfg(target_arch = "xtensa")]
@@ -54,7 +56,7 @@ use hal::{
         UsbOtgResources, init_board, set_spi_freq_khz,
     },
     display::{STRIP_BUF_BYTES, St7789},
-    input::{InputEvent, QuadratureDecoder},
+    input::{InputEvent, QuadratureDecoder, RapidPressTracker},
     led::{LedBrightness, LedColor, Rgb, Ws2812Ring},
     power::{BatteryMonitor, BatteryTelemetry, ChargeState},
 };
@@ -355,18 +357,87 @@ static DUCKY_STAGING: Mutex<CriticalSectionRawMutex, Vec<DuckyEvent, 512>> = Mut
 #[cfg(target_arch = "xtensa")]
 static UI_FIRST_FRAME: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
+/// Immediately cuts display backlight (`GPIO21` LOW) and board power latch (`GPIO15` LOW).
+/// Safe to invoke directly from `Priority2` even if Thread-Mode tasks are frozen.
+#[cfg(target_arch = "xtensa")]
+fn power_cut_immediate() {
+    // SAFETY: One-way terminal shutdown path; drives TFT_BL and BOARD_PWR_EN LOW directly.
+    let _bl = Output::new(unsafe { GPIO21::steal() }, Level::Low, OutputConfig::default());
+    let _pwr = Output::new(unsafe { GPIO15::steal() }, Level::Low, OutputConfig::default());
+}
+
+/// Shared terminal deep-sleep entry with EXT0 wakeup on `BK_BTN` (`GPIO6` LOW).
+/// Caller must ensure `EncoderInputs` (`GPIO6`) has been dropped before calling.
+#[cfg(target_arch = "xtensa")]
+fn enter_deep_sleep_rtc(lpwr: LPWR<'static>) -> ! {
+    let mut rtc = Rtc::new(lpwr);
+    let ext0 = Ext0WakeupSource::new(unsafe { GPIO6::steal() }, WakeupLevel::Low);
+    rtc.sleep_deep(&[&ext0]);
+}
+
 #[cfg(target_arch = "xtensa")]
 #[embassy_executor::task]
 async fn input_task(mut enc: EncoderInputs) {
     let mut decoder = QuadratureDecoder::new(enc.ina.is_high(), enc.inb.is_high());
+    let mut reset_tracker = RapidPressTracker::new(5, 600);
     let mut sel_down_ms: Option<u64> = None;
     let mut sel_long_sent = false;
     let mut sel_suppressed = false;
-    let mut back_down_ms: Option<u64> = None;
-    let mut last_countdown: u8 = 0;
 
     loop {
-        if enc.key.is_high() && enc.back.is_high() {
+        if enc.back.is_low() {
+            // Hang-proof active 3-second hold race: runs on Priority2 without Thread-Mode cooperation.
+            let hold_start = Instant::now();
+            let mut last_cd: u8 = 0;
+            let held_3s = loop {
+                let elapsed = hold_start.elapsed();
+                if elapsed >= Duration::from_secs(3) {
+                    break true;
+                }
+                if elapsed >= Duration::from_millis(500) {
+                    let sec = (((elapsed.as_millis() - 500) / 1000) + 1).min(3) as u8;
+                    if sec != last_cd {
+                        last_cd = sec;
+                        let _ = INPUT_EVENTS.try_send(InputEvent::SleepCountdown(sec));
+                    }
+                }
+                let remaining = Duration::from_secs(3) - elapsed;
+                let tick = remaining.min(Duration::from_millis(100));
+                match select(enc.back.wait_for_high(), Timer::after(tick)).await {
+                    Either::First(()) => break false,
+                    Either::Second(()) => {}
+                }
+            };
+
+            if held_3s {
+                // Immediately shut off backlight and board power latch right at 3.0 s.
+                power_cut_immediate();
+                // Wait for finger release + debounce so USB-powered boards do not EXT0 wake-loop.
+                if enc.back.is_low() {
+                    enc.back.wait_for_high().await;
+                }
+                Timer::after(Duration::from_millis(50)).await;
+                drop(enc);
+                // SAFETY: Terminal deep sleep from Priority2; LPWR is exclusively used for sleep.
+                enter_deep_sleep_rtc(unsafe { LPWR::steal() });
+            } else {
+                let held_ms = hold_start.elapsed().as_millis();
+                if last_cd != 0 {
+                    let _ = INPUT_EVENTS.try_send(InputEvent::SleepCountdown(0));
+                }
+                if (12..500).contains(&held_ms) {
+                    if reset_tracker.record_press(Instant::now().as_millis()) {
+                        software_reset();
+                    }
+                    let _ = INPUT_EVENTS.try_send(InputEvent::BackShort);
+                } else {
+                    reset_tracker.reset();
+                }
+            }
+            continue;
+        }
+
+        if enc.key.is_high() {
             let ev = select5(
                 enc.ina.wait_for_any_edge(),
                 enc.inb.wait_for_any_edge(),
@@ -390,10 +461,6 @@ async fn input_task(mut enc: EncoderInputs) {
                 sel_suppressed = decoder.is_sel_locked(now_ms);
                 sel_down_ms = Some(now_ms);
                 sel_long_sent = false;
-            }
-            if enc.back.is_low() && back_down_ms.is_none() {
-                back_down_ms = Some(now_ms);
-                last_countdown = 0;
             }
         } else {
             let ev = select6(
@@ -432,34 +499,6 @@ async fn input_task(mut enc: EncoderInputs) {
                 }
                 sel_long_sent = false;
                 sel_suppressed = false;
-            }
-
-            if enc.back.is_low() {
-                let down = *back_down_ms.get_or_insert(now_ms);
-                let held = now_ms.saturating_sub(down);
-                if held >= 500 {
-                    let sec = (((held - 500) / 1000) + 1).min(3) as u8;
-                    if sec != last_countdown {
-                        last_countdown = sec;
-                        let _ = INPUT_EVENTS.try_send(InputEvent::SleepCountdown(sec));
-                    }
-                }
-                if held >= 3000 {
-                    while enc.back.is_low() {
-                        Timer::after(Duration::from_millis(20)).await;
-                    }
-                    Timer::after(Duration::from_millis(200)).await;
-                    let _ = INPUT_EVENTS.try_send(InputEvent::DeepSleepRequested);
-                    drop(enc);
-                    INPUT_STOPPED.signal(());
-                    return;
-                }
-            } else if let Some(down) = back_down_ms.take() {
-                let held = now_ms.saturating_sub(down);
-                if (12..500).contains(&held) {
-                    let _ = INPUT_EVENTS.try_send(InputEvent::BackShort);
-                }
-                last_countdown = 0;
             }
         }
     }
@@ -1966,7 +2005,7 @@ async fn handle_input_event(
             }
         }
         InputEvent::SleepCountdown(sec) => {
-            dash.sleep_countdown = Some(sec);
+            dash.sleep_countdown = if sec == 0 { None } else { Some(sec) };
             dash.dirty_status = true;
         }
         InputEvent::DeepSleepRequested => {
@@ -2307,9 +2346,7 @@ async fn main(spawner: Spawner) {
 
     SLEEP_READY.wait().await;
     keep_power.power_off();
+    power_cut_immediate();
     Timer::after(Duration::from_millis(50)).await;
-
-    let mut rtc = Rtc::new(peripherals.LPWR);
-    let ext0 = Ext0WakeupSource::new(unsafe { GPIO6::steal() }, WakeupLevel::Low);
-    rtc.sleep_deep(&[&ext0]);
+    enter_deep_sleep_rtc(peripherals.LPWR);
 }
