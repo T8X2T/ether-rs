@@ -8,7 +8,16 @@ use esp_hal::{
     dma_buffers,
     gpio::{DriveMode, Flex, Input, InputConfig, Level, Output, OutputConfig, Pull},
     i2c::master::{BusTimeout, Config as I2cConfig, FsmTimeout, I2c, SoftwareTimeout},
-    peripherals::{GPIO0, GPIO1, GPIO2, GPIO3, GPIO4, GPIO5, GPIO6, GPIO8, GPIO9, GPIO10, GPIO11, GPIO12, GPIO13, GPIO14, GPIO15, GPIO16, GPIO17, GPIO18, GPIO19, GPIO20, GPIO21, GPIO38, GPIO41, GPIO45, GPIO47, GPIO48, I2C0, RMT, SPI2, DMA_CH0, USB0},
+    ledc::{
+        LSGlobalClkSource, Ledc, LowSpeed,
+        channel::{self as ledc_channel, ChannelIFace as _},
+        timer::{self as ledc_timer, TimerIFace as _},
+    },
+    peripherals::{
+        DMA_CH0, GPIO0, GPIO1, GPIO2, GPIO3, GPIO4, GPIO5, GPIO6, GPIO8, GPIO9, GPIO10, GPIO11,
+        GPIO12, GPIO13, GPIO14, GPIO15, GPIO16, GPIO17, GPIO18, GPIO19, GPIO20, GPIO21, GPIO38,
+        GPIO41, GPIO43, GPIO44, GPIO45, GPIO47, GPIO48, I2C0, LEDC, RMT, SPI2, USB0,
+    },
     rmt::{ChannelCreator, Rmt},
     spi::{
         Mode as SpiMode,
@@ -40,6 +49,7 @@ pub static SPI_BUS: StaticCell<SharedSpiBus> = StaticCell::new();
 static CURRENT_SPI_KHZ: AtomicU32 = AtomicU32::new(0);
 pub static SPI_TRANSACTION_GATE: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
 pub static I2C_BUS: StaticCell<SharedI2cBus> = StaticCell::new();
+static LEDC_TIMER: StaticCell<ledc_timer::Timer<'static, LowSpeed>> = StaticCell::new();
 
 /// Reconfigure the shared SPI2 clock while the caller holds `SPI_TRANSACTION_GATE`.
 /// All CS lines are deasserted (HIGH) between `SpiDevice` transactions.
@@ -67,7 +77,7 @@ pub struct DisplayDevice {
     pub spi: SharedSpiDevice,
     pub spi_bus: &'static SharedSpiBus,
     pub dc: Output<'static>,
-    pub bl: Output<'static>,
+    pub bl: ledc_channel::Channel<'static, LowSpeed>,
 }
 
 pub struct Cc1101Device {
@@ -86,6 +96,7 @@ pub struct SdCardDevice {
 
 pub struct Pn532Device {
     pub i2c: SharedI2cDevice,
+    pub i2c_bus: &'static SharedI2cBus,
     pub irq: Input<'static>,
     pub rst: Output<'static>,
 }
@@ -93,6 +104,13 @@ pub struct Pn532Device {
 pub struct PowerGaugeDevices {
     pub pmic: SharedI2cDevice,
     pub gauge: SharedI2cDevice,
+    pub i2c_bus: &'static SharedI2cBus,
+}
+
+/// Held alive to keep T-Embed CC1101 Plus auxiliary nRF24 CS/CE pins deasserted on shared SPI2.
+pub struct AuxPins {
+    pub _nrf24_cs: Output<'static>,
+    pub _nrf24_ce: Output<'static>,
 }
 
 pub struct EncoderInputs {
@@ -133,6 +151,7 @@ pub struct UsbOtgResources {
 
 pub struct BoardPeripherals {
     pub power: PowerHold,
+    pub aux_pins: AuxPins,
     pub display: DisplayDevice,
     pub cc1101: Cc1101Device,
     pub sdcard: SdCardDevice,
@@ -152,12 +171,15 @@ pub struct BoardResources {
     pub tft_cs: GPIO41<'static>,
     pub tft_dc: GPIO16<'static>,
     pub tft_bl: GPIO21<'static>,
+    pub ledc: LEDC<'static>,
     pub cc_cs: GPIO12<'static>,
     pub cc_gdo0: GPIO3<'static>,
     pub cc_gdo2: GPIO38<'static>,
     pub cc_sw1: GPIO47<'static>,
     pub cc_sw0: GPIO48<'static>,
     pub sd_cs: GPIO13<'static>,
+    pub nrf24_cs: GPIO44<'static>,
+    pub nrf24_ce: GPIO43<'static>,
     pub i2c0: I2C0<'static>,
     pub sda: GPIO8<'static>,
     pub scl: GPIO18<'static>,
@@ -210,11 +232,55 @@ pub async fn recover_i2c_bus(sda_pin: &mut GPIO8<'static>, scl_pin: &mut GPIO18<
     Timer::after_micros(5).await;
 }
 
+fn default_i2c_config() -> I2cConfig {
+    I2cConfig::default()
+        .with_frequency(Rate::from_khz(100))
+        .with_timeout(BusTimeout::Maximum)
+        .with_software_timeout(SoftwareTimeout::Transaction(HalDuration::from_millis(50)))
+        .with_scl_st_timeout(FsmTimeout::new_const::<23>())
+        .with_scl_main_st_timeout(FsmTimeout::new_const::<23>())
+}
+
+/// Runtime I2C0 stuck-bus recovery matching Bruce's `checkAndRecoverSysI2CBus()`.
+/// Locks `i2c_bus`, clocks 9 SCL pulses + STOP on GPIO8/GPIO18, and re-initializes I2C0.
+pub async fn recover_i2c0_runtime(i2c_bus: &'static SharedI2cBus) {
+    let mut guard = i2c_bus.lock().await;
+    // SAFETY: Caller holds exclusive lock on `I2C_BUS`, so no I2C0 transaction is active.
+    let mut sda = unsafe { GPIO8::steal() };
+    let mut scl = unsafe { GPIO18::steal() };
+    recover_i2c_bus(&mut sda, &mut scl).await;
+    if let Ok(reinit) = I2c::new(unsafe { I2C0::steal() }, default_i2c_config()) {
+        *guard = reinit.with_sda(sda).with_scl(scl).into_async();
+    }
+}
+
 pub async fn init_board(mut res: BoardResources) -> BoardPeripherals {
     let power_on = Output::new(res.power_on, Level::High, OutputConfig::default());
     // Allow GPIO15 (BOARD_PWR_EN) rail to settle (>= 20 ms per architecture spec) before peripherals and LEDs.
     Timer::after_millis(20).await;
-    let tft_bl = Output::new(res.tft_bl, Level::Low, OutputConfig::default());
+
+    // Deassert nRF24 CS (GPIO44 HIGH) and CE (GPIO43 LOW) for T-Embed CC1101 Plus SPI2 safety.
+    let nrf24_cs = Output::new(res.nrf24_cs, Level::High, OutputConfig::default());
+    let nrf24_ce = Output::new(res.nrf24_ce, Level::Low, OutputConfig::default());
+
+    let mut ledc = Ledc::new(res.ledc);
+    ledc.set_global_slow_clock(LSGlobalClkSource::APBClk);
+    let lstimer0 = LEDC_TIMER.init(ledc.timer::<LowSpeed>(ledc_timer::Number::Timer0));
+    lstimer0
+        .configure(ledc_timer::config::Config {
+            duty: ledc_timer::config::Duty::Duty8Bit,
+            clock_source: ledc_timer::LSClockSource::APBClk,
+            frequency: Rate::from_khz(1),
+        })
+        .expect("LEDC timer config");
+    let mut tft_bl = ledc.channel(ledc_channel::Number::Channel0, res.tft_bl);
+    tft_bl
+        .configure(ledc_channel::config::Config {
+            timer: lstimer0,
+            duty_pct: 0,
+            pin_config: ledc_channel::config::PinConfig::PushPull,
+        })
+        .expect("LEDC backlight channel config");
 
     let tft_cs = Output::new(res.tft_cs, Level::High, OutputConfig::default());
     let cc_cs = Output::new(res.cc_cs, Level::High, OutputConfig::default());
@@ -244,19 +310,11 @@ pub async fn init_board(mut res: BoardResources) -> BoardPeripherals {
 
     recover_i2c_bus(&mut res.sda, &mut res.scl).await;
 
-    let i2c_bus = I2c::new(
-        res.i2c0,
-        I2cConfig::default()
-            .with_frequency(Rate::from_khz(100))
-            .with_timeout(BusTimeout::Maximum)
-            .with_software_timeout(SoftwareTimeout::Transaction(HalDuration::from_millis(50)))
-            .with_scl_st_timeout(FsmTimeout::new_const::<23>())
-            .with_scl_main_st_timeout(FsmTimeout::new_const::<23>()),
-    )
-    .expect("I2C0 init")
-    .with_sda(res.sda)
-    .with_scl(res.scl)
-    .into_async();
+    let i2c_bus = I2c::new(res.i2c0, default_i2c_config())
+        .expect("I2C0 init")
+        .with_sda(res.sda)
+        .with_scl(res.scl)
+        .into_async();
 
     let i2c_mutex = I2C_BUS.init(Mutex::new(i2c_bus));
 
@@ -266,6 +324,10 @@ pub async fn init_board(mut res: BoardResources) -> BoardPeripherals {
 
     BoardPeripherals {
         power: PowerHold { power_on },
+        aux_pins: AuxPins {
+            _nrf24_cs: nrf24_cs,
+            _nrf24_ce: nrf24_ce,
+        },
         display: DisplayDevice {
             spi: SpiDevice::new(spi_mutex, tft_cs),
             spi_bus: spi_mutex,
@@ -286,12 +348,14 @@ pub async fn init_board(mut res: BoardResources) -> BoardPeripherals {
         },
         pn532: Pn532Device {
             i2c: I2cDevice::new(i2c_mutex),
+            i2c_bus: i2c_mutex,
             irq: Input::new(res.pn532_irq, InputConfig::default().with_pull(Pull::Up)),
             rst: Output::new(res.pn532_rst, Level::High, OutputConfig::default()),
         },
         power_gauge: PowerGaugeDevices {
             pmic: I2cDevice::new(i2c_mutex),
             gauge: I2cDevice::new(i2c_mutex),
+            i2c_bus: i2c_mutex,
         },
         encoder: EncoderInputs {
             ina: Input::new(res.enc_a, InputConfig::default().with_pull(Pull::Up)),

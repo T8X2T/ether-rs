@@ -4,7 +4,7 @@ use super::protocols::{
     NfcDeviceType, NfcDump, PN532_I2C_READY, build_pn532_command_frame, classify_iso14443a,
     parse_firmware_version, parse_in_list_passive_target, parse_pn532_ack, parse_pn532_response,
 };
-use crate::hal::board::{PN532_I2C_ADDR, Pn532Device, SharedI2cDevice};
+use crate::hal::board::{PN532_I2C_ADDR, Pn532Device, SharedI2cBus, SharedI2cDevice};
 use embassy_futures::select::select;
 use embassy_time::{Duration, Timer};
 use embedded_hal_async::i2c::I2c as AsyncI2c;
@@ -42,6 +42,7 @@ impl<E> Pn532Error<E> {
 
 pub struct Pn532 {
     i2c: SharedI2cDevice,
+    i2c_bus: &'static SharedI2cBus,
     irq: Input<'static>,
     rst: Output<'static>,
 }
@@ -50,9 +51,14 @@ impl Pn532 {
     pub fn new(dev: Pn532Device) -> Self {
         Self {
             i2c: dev.i2c,
+            i2c_bus: dev.i2c_bus,
             irq: dev.irq,
             rst: dev.rst,
         }
+    }
+
+    pub fn i2c_bus(&self) -> &'static SharedI2cBus {
+        self.i2c_bus
     }
 
     pub fn irq_is_low(&self) -> bool {

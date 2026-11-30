@@ -1,4 +1,7 @@
-use crate::hal::led::{LedBrightness, LedColor};
+use crate::hal::{
+    display::DisplayBrightness,
+    led::{LedBrightness, LedColor},
+};
 #[cfg(target_arch = "xtensa")]
 use core::fmt::Write;
 use crate::modules::{
@@ -105,6 +108,8 @@ pub struct DashboardState {
     pub battery_ma: i16,
     pub battery_charging: bool,
     pub sd_mounted: bool,
+    pub display_brightness: DisplayBrightness,
+    pub otg_boost: bool,
     pub led_color: LedColor,
     pub led_brightness: LedBrightness,
     pub encoder_ticks: i32,
@@ -181,6 +186,8 @@ impl DashboardState {
             battery_ma: 0,
             battery_charging: false,
             sd_mounted: false,
+            display_brightness: DisplayBrightness::Pct80,
+            otg_boost: false,
             led_color: LedColor::Teal,
             led_brightness: LedBrightness::Pct25,
             encoder_ticks: 0,
@@ -491,6 +498,16 @@ impl DashboardState {
                 self.dirty_body = true;
                 Some(entry.action)
             }
+            MenuAction::ConfigDisplayBrightness => {
+                self.display_brightness = self.display_brightness.next();
+                self.dirty_body = true;
+                Some(entry.action)
+            }
+            MenuAction::ConfigOtgBoost => {
+                self.otg_boost = !self.otg_boost;
+                self.dirty_body = true;
+                Some(entry.action)
+            }
             MenuAction::ConfigLedColor => {
                 self.led_color = self.led_color.next();
                 self.dirty_body = true;
@@ -678,7 +695,9 @@ impl DashboardState {
                     }
                     if matches!(
                         entry.action,
-                        MenuAction::ConfigLedColor
+                        MenuAction::ConfigDisplayBrightness
+                            | MenuAction::ConfigOtgBoost
+                            | MenuAction::ConfigLedColor
                             | MenuAction::ConfigLedBrightness
                             | MenuAction::SubGhzCycleFreq
                             | MenuAction::WifiToggleHopMode
@@ -690,6 +709,12 @@ impl DashboardState {
                         };
                         let mut badge: String<12> = String::new();
                         match entry.action {
+                            MenuAction::ConfigDisplayBrightness => {
+                                let _ = badge.push_str(self.display_brightness.label());
+                            }
+                            MenuAction::ConfigOtgBoost => {
+                                let _ = badge.push_str(if self.otg_boost { "ON" } else { "OFF" });
+                            }
                             MenuAction::ConfigLedColor => {
                                 let _ = badge.push_str(self.led_color.label());
                             }

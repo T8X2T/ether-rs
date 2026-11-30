@@ -59,6 +59,8 @@ pub enum MenuAction {
     FilesScripts,
     FilesSdInfo,
     ConfigBatteryPmic,
+    ConfigDisplayBrightness,
+    ConfigOtgBoost,
     ConfigLedColor,
     ConfigLedBrightness,
     ConfigDeviceInfo,
@@ -153,6 +155,8 @@ pub fn build_menu(id: MenuId) -> OptionList<12> {
         }
         MenuId::Config => {
             list.push("Battery & PMIC", MenuAction::ConfigBatteryPmic)
+                .push("Display Brightness", MenuAction::ConfigDisplayBrightness)
+                .push("USB 5V OTG Boost", MenuAction::ConfigOtgBoost)
                 .push("LED Color", MenuAction::ConfigLedColor)
                 .push("LED Brightness", MenuAction::ConfigLedBrightness)
                 .push("Device Info & I/O", MenuAction::ConfigDeviceInfo)
@@ -228,6 +232,10 @@ mod tests {
         assert_eq!(nav.selected, 0);
         assert_eq!(nav.selected_item().label, "Battery & PMIC");
 
+        nav.move_by(1);
+        assert_eq!(nav.selected_item().label, "Display Brightness");
+        nav.move_by(1);
+        assert_eq!(nav.selected_item().label, "USB 5V OTG Boost");
         nav.move_by(1);
         assert_eq!(nav.selected_item().label, "LED Color");
         nav.move_by(1);

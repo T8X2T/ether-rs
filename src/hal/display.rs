@@ -1,8 +1,11 @@
+#[cfg(target_arch = "xtensa")]
 use crate::hal::board::{
     DisplayDevice, SPI_FREQ_DISPLAY_KHZ, SPI_TRANSACTION_GATE, SharedSpiBus, SharedSpiDevice,
     set_spi_freq_khz,
 };
+#[cfg(target_arch = "xtensa")]
 use embassy_time::{Duration, Timer};
+#[cfg(target_arch = "xtensa")]
 use embedded_graphics_core::{
     Pixel,
     draw_target::DrawTarget,
@@ -10,16 +13,96 @@ use embedded_graphics_core::{
     pixelcolor::{Rgb565, raw::RawU16},
     prelude::*,
 };
+#[cfg(target_arch = "xtensa")]
 use embedded_hal_async::spi::SpiDevice;
-use esp_hal::gpio::Output;
+#[cfg(target_arch = "xtensa")]
+use esp_hal::{
+    gpio::Output,
+    ledc::{LowSpeed, channel::{self as ledc_channel, ChannelHW as _}},
+};
 
+#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
 pub const SCREEN_WIDTH: u16 = 320;
+#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
 pub const SCREEN_HEIGHT: u16 = 170;
+#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
 pub const STRIP_HEIGHT: u16 = 10;
+#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
 pub const STRIP_BUF_BYTES: usize = SCREEN_WIDTH as usize * STRIP_HEIGHT as usize * 2;
+#[cfg(target_arch = "xtensa")]
 const X_OFFSET: u16 = 0;
+#[cfg(target_arch = "xtensa")]
 const Y_OFFSET: u16 = 35;
 
+/// Discrete display backlight brightness levels mapped with a gamma ~2.2 curve (8-bit LEDC PWM).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisplayBrightness {
+    Pct20,
+    Pct40,
+    Pct60,
+    Pct80,
+    Pct100,
+}
+
+#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
+impl DisplayBrightness {
+    pub const fn pct(self) -> u8 {
+        match self {
+            Self::Pct20 => 20,
+            Self::Pct40 => 40,
+            Self::Pct60 => 60,
+            Self::Pct80 => 80,
+            Self::Pct100 => 100,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Pct20 => "20%",
+            Self::Pct40 => "40%",
+            Self::Pct60 => "60%",
+            Self::Pct80 => "80%",
+            Self::Pct100 => "100%",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Pct20 => Self::Pct40,
+            Self::Pct40 => Self::Pct60,
+            Self::Pct60 => Self::Pct80,
+            Self::Pct80 => Self::Pct100,
+            Self::Pct100 => Self::Pct20,
+        }
+    }
+
+    pub const fn from_pct(pct: u8) -> Option<Self> {
+        match pct {
+            20 => Some(Self::Pct20),
+            40 => Some(Self::Pct40),
+            60 => Some(Self::Pct60),
+            80 => Some(Self::Pct80),
+            100 => Some(Self::Pct100),
+            _ => None,
+        }
+    }
+
+    /// Gamma ~2.2 8-bit PWM duty (0..=255) with a legible 40/255 floor matching Bruce `pwm_min=40`.
+    pub const fn gamma_duty_8bit(self) -> u32 {
+        match self {
+            Self::Pct20 => 40,
+            Self::Pct40 => 72,
+            Self::Pct60 => 118,
+            Self::Pct80 => 178,
+            Self::Pct100 => 255,
+        }
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+const IDLE_DIM_DUTY_8BIT: u32 = 18;
+
+#[cfg(target_arch = "xtensa")]
 mod cmd {
     pub const SWRESET: u8 = 0x01;
     pub const SLPIN: u8 = 0x10;
@@ -34,15 +117,17 @@ mod cmd {
     pub const COLMOD: u8 = 0x3A;
 }
 
+#[cfg(target_arch = "xtensa")]
 pub struct St7789 {
     spi: SharedSpiDevice,
     spi_bus: &'static SharedSpiBus,
     dc: Output<'static>,
-    bl: Output<'static>,
+    bl: ledc_channel::Channel<'static, LowSpeed>,
     strip_y: u16,
     strip_buf: &'static mut [u8; STRIP_BUF_BYTES],
 }
 
+#[cfg(target_arch = "xtensa")]
 impl St7789 {
     pub fn new(dev: DisplayDevice, strip_buf: &'static mut [u8; STRIP_BUF_BYTES]) -> Self {
         Self {
@@ -55,7 +140,20 @@ impl St7789 {
         }
     }
 
+    pub fn set_brightness(&mut self, level: DisplayBrightness) {
+        self.bl.set_duty_hw(level.gamma_duty_8bit());
+    }
+
+    pub fn set_backlight_dim(&mut self) {
+        self.bl.set_duty_hw(IDLE_DIM_DUTY_8BIT);
+    }
+
+    pub fn set_backlight_off(&mut self) {
+        self.bl.set_duty_hw(0);
+    }
+
     pub async fn init(&mut self) {
+        self.set_backlight_off();
         self.write_cmd(cmd::SWRESET).await;
         Timer::after(Duration::from_millis(150)).await;
 
@@ -82,12 +180,10 @@ impl St7789 {
 
         self.write_cmd(cmd::DISPON).await;
         Timer::after(Duration::from_millis(120)).await;
-
-        self.bl.set_high();
     }
 
     pub async fn sleep(&mut self) {
-        self.bl.set_low();
+        self.set_backlight_off();
         self.write_cmd(cmd::SLPIN).await;
         Timer::after(Duration::from_millis(120)).await;
     }
@@ -168,12 +264,14 @@ impl St7789 {
     }
 }
 
+#[cfg(target_arch = "xtensa")]
 impl OriginDimensions for St7789 {
     fn size(&self) -> Size {
         Size::new(SCREEN_WIDTH as u32, SCREEN_HEIGHT as u32)
     }
 }
 
+#[cfg(target_arch = "xtensa")]
 impl DrawTarget for St7789 {
     type Color = Rgb565;
     type Error = core::convert::Infallible;

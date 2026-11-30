@@ -53,7 +53,7 @@ use hal::{
     board::{
         BoardResources, DisplayDevice, EncoderInputs, Pn532Device, PowerGaugeDevices, RmtChannels,
         SPI_FREQ_SD_DATA_KHZ, SPI_FREQ_SD_INIT_KHZ, SPI_TRANSACTION_GATE, SdCardDevice,
-        UsbOtgResources, init_board, set_spi_freq_khz,
+        UsbOtgResources, init_board, recover_i2c0_runtime, set_spi_freq_khz,
     },
     display::{STRIP_BUF_BYTES, St7789},
     input::{InputEvent, QuadratureDecoder, RapidPressTracker},
@@ -94,7 +94,7 @@ use modules::{
 use static_cell::StaticCell;
 #[cfg(target_arch = "xtensa")]
 use storage::{
-    flipper_fs::{FilePreview, StorageManager},
+    flipper_fs::{DeviceConfig, FilePreview, StorageManager},
     sd_browser::{DirPage, matches_ext},
 };
 #[cfg(target_arch = "xtensa")]
@@ -236,6 +236,13 @@ enum StorageCommand {
         frame: Option<IrFrame>,
     },
     SaveNfcCapture,
+    SaveConfig(DeviceConfig),
+}
+
+#[cfg(target_arch = "xtensa")]
+#[derive(Clone, Copy, Debug)]
+enum PowerCommand {
+    SetOtg(bool),
 }
 
 #[cfg(target_arch = "xtensa")]
@@ -244,6 +251,7 @@ enum AppEvent {
     DirReady,
     PreviewReady,
     SdCapacity(u64),
+    ConfigLoaded(DeviceConfig),
     SavedFile(&'static str),
     TvBGoneProgress {
         sent: u8,
@@ -284,6 +292,8 @@ unsafe impl Send for SendCh0 {}
 static INPUT_EVENTS: Channel<CriticalSectionRawMutex, InputEvent, 16> = Channel::new();
 #[cfg(target_arch = "xtensa")]
 static BATTERY_TELEMETRY: Channel<CriticalSectionRawMutex, BatteryTelemetry, 4> = Channel::new();
+#[cfg(target_arch = "xtensa")]
+static POWER_COMMANDS: Channel<CriticalSectionRawMutex, PowerCommand, 4> = Channel::new();
 #[cfg(target_arch = "xtensa")]
 static LED_COMMANDS: Channel<CriticalSectionRawMutex, LedCommand, 4> = Channel::new();
 #[cfg(target_arch = "xtensa")]
@@ -356,6 +366,10 @@ static NFC_SAVE_STAGING: Mutex<CriticalSectionRawMutex, Option<NfcDump>> = Mutex
 static DUCKY_STAGING: Mutex<CriticalSectionRawMutex, Vec<DuckyEvent, 512>> = Mutex::new(Vec::new());
 #[cfg(target_arch = "xtensa")]
 static UI_FIRST_FRAME: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+#[cfg(target_arch = "xtensa")]
+static LED_CONFIG_READY: Signal<CriticalSectionRawMutex, DeviceConfig> = Signal::new();
+#[cfg(target_arch = "xtensa")]
+static UI_CONFIG_READY: Signal<CriticalSectionRawMutex, DeviceConfig> = Signal::new();
 
 /// Immediately cuts display backlight (`GPIO21` LOW) and board power latch (`GPIO15` LOW).
 /// Safe to invoke directly from `Priority2` even if Thread-Mode tasks are frozen.
@@ -508,19 +522,52 @@ async fn input_task(mut enc: EncoderInputs) {
 #[embassy_executor::task]
 async fn power_gauge_task(devs: PowerGaugeDevices) {
     let mut mon = BatteryMonitor::new(devs);
-    mon.init().await;
+    let _ = mon.init().await;
     Timer::after(Duration::from_millis(50)).await;
-    let init = mon.read_telemetry().await;
-    println!(
-        "[bat] BQ27220 soc={}% v={}mV i={}mA chg={:?}",
-        init.soc_pct, init.voltage_mv, init.current_ma, init.charge_state
-    );
-    let _ = BATTERY_TELEMETRY.try_send(init);
+    if let Ok(init) = mon.read_telemetry().await {
+        println!(
+            "[bat] BQ27220 soc={}% v={}mV i={}mA chg={:?}",
+            init.soc_pct, init.voltage_mv, init.current_ma, init.charge_state
+        );
+        let _ = BATTERY_TELEMETRY.try_send(init);
+    }
+
+    let mut consecutive_i2c_errs: u8 = 0;
 
     loop {
-        Timer::after(Duration::from_secs(2)).await;
-        let telem = mon.read_telemetry().await;
-        let _ = BATTERY_TELEMETRY.try_send(telem);
+        match select(
+            Timer::after(Duration::from_secs(2)),
+            POWER_COMMANDS.receive(),
+        )
+        .await
+        {
+            Either::First(()) => match mon.read_telemetry().await {
+                Ok(telem) => {
+                    consecutive_i2c_errs = 0;
+                    let _ = BATTERY_TELEMETRY.try_send(telem);
+                }
+                Err(()) => {
+                    consecutive_i2c_errs = consecutive_i2c_errs.saturating_add(1);
+                    if consecutive_i2c_errs >= 3 {
+                        recover_i2c0_runtime(mon.i2c_bus()).await;
+                        let _ = mon.init().await;
+                        consecutive_i2c_errs = 0;
+                    }
+                }
+            },
+            Either::Second(PowerCommand::SetOtg(enable)) => {
+                if mon.set_otg_boost(enable).await.is_err() {
+                    consecutive_i2c_errs = consecutive_i2c_errs.saturating_add(1);
+                    if consecutive_i2c_errs >= 3 {
+                        recover_i2c0_runtime(mon.i2c_bus()).await;
+                        let _ = mon.init().await;
+                        consecutive_i2c_errs = 0;
+                    }
+                } else {
+                    consecutive_i2c_errs = 0;
+                }
+            }
+        }
     }
 }
 
@@ -533,6 +580,18 @@ async fn rgb_led_task(pin: GPIO14<'static>, tx_creator: ChannelCreator<Async, 0>
     let mut override_rgb: Option<Rgb> = None;
 
     Timer::after(Duration::from_millis(10)).await;
+    // Keep WS2812B ring dark at boot until /ether/CONFIG.CFG is loaded (avoids default Teal flash).
+    let _ = ring
+        .set_rgb(Rgb { r: 0, g: 0, b: 0 }, LedBrightness::Pct0)
+        .await;
+
+    if let Ok(cfg) =
+        embassy_time::with_timeout(Duration::from_millis(1200), LED_CONFIG_READY.wait()).await
+    {
+        user_color = cfg.led_color;
+        user_brightness = cfg.led_brightness;
+    }
+
     if ring.set_color(user_color, user_brightness).await {
         println!("[led] init ok (8x WS2812B on GPIO14)");
     }
@@ -619,10 +678,16 @@ async fn storage_task(dev: SdCardDevice) {
                 println!("[sd] mounted ok cap={}B", cap);
                 SD_STATUS.signal(true);
                 let _ = APP_EVENTS.try_send(AppEvent::SdCapacity(cap));
+                let cfg = storage.load_config().unwrap_or_default();
+                LED_CONFIG_READY.signal(cfg);
+                UI_CONFIG_READY.signal(cfg);
             }
             Err(_) => {
                 println!("[sd] not mounted");
                 SD_STATUS.signal(false);
+                let cfg = DeviceConfig::default();
+                LED_CONFIG_READY.signal(cfg);
+                UI_CONFIG_READY.signal(cfg);
             }
         }
     }
@@ -647,6 +712,9 @@ async fn storage_task(dev: SdCardDevice) {
                     println!("[sd] refresh ok cap={}B", cap);
                     SD_STATUS.signal(true);
                     let _ = APP_EVENTS.try_send(AppEvent::SdCapacity(cap));
+                    if let Ok(cfg) = storage.load_config() {
+                        let _ = APP_EVENTS.try_send(AppEvent::ConfigLoaded(cfg));
+                    }
                 } else {
                     println!("[sd] refresh fail");
                     SD_STATUS.signal(false);
@@ -830,6 +898,11 @@ async fn storage_task(dev: SdCardDevice) {
                     println!("[sd] saved {}", fname.as_str());
                     let _ = APP_EVENTS.try_send(AppEvent::SavedFile("SAVED .NFC"));
                 }
+            }
+            StorageCommand::SaveConfig(cfg) => {
+                let _gate = SPI_TRANSACTION_GATE.lock().await;
+                set_spi_freq_khz(spi_bus, SPI_FREQ_SD_DATA_KHZ).await;
+                let _ = storage.save_config(&cfg);
             }
         }
     }
@@ -1270,6 +1343,7 @@ async fn nfc_task(dev: Pn532Device) {
     let mut mode = NfcMode::Idle;
     let mut armed = false;
     let mut idle_ticks: u16 = 0;
+    let mut consecutive_i2c_errs: u8 = 0;
 
     loop {
         match mode {
@@ -1326,6 +1400,16 @@ async fn nfc_task(dev: Pn532Device) {
                             }
                             armed =
                                 fw_info.is_some() && pn532.start_passive_target_detection().await.is_ok();
+                            if armed {
+                                consecutive_i2c_errs = 0;
+                            } else {
+                                consecutive_i2c_errs = consecutive_i2c_errs.saturating_add(1);
+                                if consecutive_i2c_errs >= 3 {
+                                    recover_i2c0_runtime(pn532.i2c_bus()).await;
+                                    fw_info = probe_and_configure_pn532(&mut pn532).await;
+                                    consecutive_i2c_errs = 0;
+                                }
+                            }
                             idle_ticks = 0;
                         }
                     }
@@ -1729,6 +1813,17 @@ async fn usb_hid_task(usb_res: UsbOtgResources) {
 }
 
 #[cfg(target_arch = "xtensa")]
+fn current_device_config(dash: &DashboardState) -> DeviceConfig {
+    DeviceConfig {
+        display_brightness: dash.display_brightness,
+        led_color: dash.led_color,
+        led_brightness: dash.led_brightness,
+        rf_freq_mhz_x100: (dash.freq_mhz * 100.0 + 0.5) as u32,
+        wifi_hop_all: dash.wifi_hop_all,
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
 async fn handle_input_event(
     event: InputEvent,
     dash: &mut DashboardState,
@@ -1841,6 +1936,8 @@ async fn handle_input_event(
                             }
                             MenuAction::SubGhzCycleFreq => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::SetFreq(dash.freq_mhz));
+                                let _ = STORAGE_COMMANDS
+                                    .try_send(StorageCommand::SaveConfig(current_device_config(dash)));
                             }
                             MenuAction::IrRead => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
@@ -1884,6 +1981,8 @@ async fn handle_input_event(
                             MenuAction::WifiToggleHopMode => {
                                 let _ = WIFI_COMMANDS
                                     .try_send(WifiCommand::SetHopMode(dash.wifi_hop_all));
+                                let _ = STORAGE_COMMANDS
+                                    .try_send(StorageCommand::SaveConfig(current_device_config(dash)));
                             }
                             MenuAction::BleScan => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
@@ -1909,11 +2008,22 @@ async fn handle_input_event(
                             MenuAction::UsbQuickTest => {
                                 let _ = USB_COMMANDS.try_send(UsbCommand::RunQuickTest);
                             }
+                            MenuAction::ConfigDisplayBrightness => {
+                                display.set_brightness(dash.display_brightness);
+                                let _ = STORAGE_COMMANDS
+                                    .try_send(StorageCommand::SaveConfig(current_device_config(dash)));
+                            }
+                            MenuAction::ConfigOtgBoost => {
+                                let _ =
+                                    POWER_COMMANDS.try_send(PowerCommand::SetOtg(dash.otg_boost));
+                            }
                             MenuAction::ConfigLedColor | MenuAction::ConfigLedBrightness => {
                                 let _ = LED_COMMANDS.try_send(LedCommand::SetUser {
                                     color: dash.led_color,
                                     brightness: dash.led_brightness,
                                 });
+                                let _ = STORAGE_COMMANDS
+                                    .try_send(StorageCommand::SaveConfig(current_device_config(dash)));
                             }
                             MenuAction::FilesRoot
                             | MenuAction::FilesSubghz
@@ -2035,7 +2145,12 @@ async fn handle_input_event(
 }
 
 #[cfg(target_arch = "xtensa")]
-async fn handle_app_event(app_ev: AppEvent, dash: &mut DashboardState) {
+async fn handle_app_event(
+    app_ev: AppEvent,
+    dash: &mut DashboardState,
+    display: &mut St7789,
+    idle_stage: u8,
+) {
     match app_ev {
         AppEvent::DirReady => {
             let page_opt = { DIR_PAGE_STAGING.lock().await.take() };
@@ -2051,6 +2166,23 @@ async fn handle_app_event(app_ev: AppEvent, dash: &mut DashboardState) {
         }
         AppEvent::SdCapacity(bytes) => {
             dash.set_sd_capacity(bytes);
+        }
+        AppEvent::ConfigLoaded(cfg) => {
+            dash.display_brightness = cfg.display_brightness;
+            dash.led_color = cfg.led_color;
+            dash.led_brightness = cfg.led_brightness;
+            dash.freq_mhz = cfg.rf_freq_mhz_x100 as f64 / 100.0;
+            dash.wifi_hop_all = cfg.wifi_hop_all;
+            dash.dirty_body = true;
+            if idle_stage == 0 {
+                display.set_brightness(dash.display_brightness);
+            }
+            let _ = LED_COMMANDS.try_send(LedCommand::SetUser {
+                color: dash.led_color,
+                brightness: dash.led_brightness,
+            });
+            let _ = RF_COMMANDS.try_send(RfCommand::SetFreq(dash.freq_mhz));
+            let _ = WIFI_COMMANDS.try_send(WifiCommand::SetHopMode(dash.wifi_hop_all));
         }
         AppEvent::SavedFile(lbl) => {
             dash.last_input_label = lbl;
@@ -2145,8 +2277,26 @@ async fn ui_task(
     let mut display = St7789::new(display_dev, strip_buf);
     display.init().await;
 
+    // Apply persisted config before illuminating the backlight (avoids default brightness flash).
+    if let Ok(cfg) =
+        embassy_time::with_timeout(Duration::from_millis(1200), UI_CONFIG_READY.wait()).await
+    {
+        dash.display_brightness = cfg.display_brightness;
+        dash.led_color = cfg.led_color;
+        dash.led_brightness = cfg.led_brightness;
+        dash.freq_mhz = cfg.rf_freq_mhz_x100 as f64 / 100.0;
+        dash.wifi_hop_all = cfg.wifi_hop_all;
+        let _ = RF_COMMANDS.try_send(RfCommand::SetFreq(dash.freq_mhz));
+        let _ = WIFI_COMMANDS.try_send(WifiCommand::SetHopMode(dash.wifi_hop_all));
+    }
+
     dash.render_dirty(&mut display).await;
+    display.set_brightness(dash.display_brightness);
     UI_FIRST_FRAME.signal(());
+
+    let mut last_activity = Instant::now();
+    // 0 = active, 1 = dimmed (>=30s), 2 = off (>=60s)
+    let mut idle_stage: u8 = 0;
 
     loop {
         match select6(
@@ -2160,8 +2310,34 @@ async fn ui_task(
         .await
         {
             Either6::First(ev) => {
+                let is_user_input = matches!(
+                    ev,
+                    InputEvent::EncoderStep(_)
+                        | InputEvent::SelectShort
+                        | InputEvent::SelectLong
+                        | InputEvent::BackShort
+                );
+                if is_user_input {
+                    last_activity = Instant::now();
+                    if idle_stage > 0 {
+                        // Wake screen immediately and consume the waking event to prevent accidental clicks.
+                        display.set_brightness(dash.display_brightness);
+                        idle_stage = 0;
+                        while INPUT_EVENTS.try_receive().is_ok() {}
+                        continue;
+                    }
+                }
                 handle_input_event(ev, dash, &mut display).await;
                 while let Ok(queued) = INPUT_EVENTS.try_receive() {
+                    if matches!(
+                        queued,
+                        InputEvent::EncoderStep(_)
+                            | InputEvent::SelectShort
+                            | InputEvent::SelectLong
+                            | InputEvent::BackShort
+                    ) {
+                        last_activity = Instant::now();
+                    }
                     handle_input_event(queued, dash, &mut display).await;
                 }
             }
@@ -2221,14 +2397,28 @@ async fn ui_task(
                 }
             }
             Either6::Sixth(app_ev) => {
-                handle_app_event(app_ev, dash).await;
+                handle_app_event(app_ev, dash, &mut display, idle_stage).await;
                 while let Ok(queued) = APP_EVENTS.try_receive() {
-                    handle_app_event(queued, dash).await;
+                    handle_app_event(queued, dash, &mut display, idle_stage).await;
                 }
             }
         }
 
-        dash.render_dirty(&mut display).await;
+        // Idle screen dimmer (30 s) and screen-off (60 s), polled on every 2 s telemetry tick.
+        let idle = last_activity.elapsed();
+        if idle >= Duration::from_secs(60) {
+            if idle_stage < 2 {
+                display.set_backlight_off();
+                idle_stage = 2;
+            }
+        } else if idle >= Duration::from_secs(30) && idle_stage < 1 {
+            display.set_backlight_dim();
+            idle_stage = 1;
+        }
+
+        if idle_stage < 2 {
+            dash.render_dirty(&mut display).await;
+        }
     }
 }
 
@@ -2265,12 +2455,15 @@ async fn main(spawner: Spawner) {
         tft_cs: peripherals.GPIO41,
         tft_dc: peripherals.GPIO16,
         tft_bl: peripherals.GPIO21,
+        ledc: peripherals.LEDC,
         cc_cs: peripherals.GPIO12,
         cc_gdo0: peripherals.GPIO3,
         cc_gdo2: peripherals.GPIO38,
         cc_sw1: peripherals.GPIO47,
         cc_sw0: peripherals.GPIO48,
         sd_cs: peripherals.GPIO13,
+        nrf24_cs: peripherals.GPIO44,
+        nrf24_ce: peripherals.GPIO43,
         i2c0: peripherals.I2C0,
         sda: peripherals.GPIO8,
         scl: peripherals.GPIO18,
@@ -2341,6 +2534,7 @@ async fn main(spawner: Spawner) {
         .spawn(ui_task(board.display, strip_buf, dash_state))
         .expect("spawn ui_task");
 
+    let _aux_pins = board.aux_pins;
     let mut keep_power = board.power;
     keep_power.latch_on();
 

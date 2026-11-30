@@ -1,9 +1,13 @@
-use core::fmt::Write;
 use super::sd_browser::EtherFolder;
 #[cfg(target_arch = "xtensa")]
 use super::sd_browser::{DirPage, SdBrowser};
 #[cfg(target_arch = "xtensa")]
 use crate::hal::board::{SdCardDevice, SharedSpiDevice};
+use crate::hal::{
+    display::DisplayBrightness,
+    led::{LedBrightness, LedColor},
+};
+use core::fmt::Write;
 use crate::modules::{
     ir::protocols::{IrFrame, IrProtocol},
     nfc::protocols::{NfcDeviceType, NfcDump},
@@ -483,6 +487,88 @@ pub fn folder_for_path_and_name(path: &str, filename: &str) -> EtherFolder {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceConfig {
+    pub display_brightness: DisplayBrightness,
+    pub led_color: LedColor,
+    pub led_brightness: LedBrightness,
+    /// Default RF frequency in 10 kHz units (e.g., `43392` = `433.92 MHz`).
+    pub rf_freq_mhz_x100: u32,
+    pub wifi_hop_all: bool,
+}
+
+impl Default for DeviceConfig {
+    fn default() -> Self {
+        Self {
+            display_brightness: DisplayBrightness::Pct80,
+            led_color: LedColor::Teal,
+            led_brightness: LedBrightness::Pct25,
+            rf_freq_mhz_x100: 43392,
+            wifi_hop_all: false,
+        }
+    }
+}
+
+pub fn format_config_text(cfg: &DeviceConfig) -> String<256> {
+    let mut out: String<256> = String::new();
+    let _ = writeln!(out, "display_brightness={}", cfg.display_brightness.pct());
+    let _ = writeln!(out, "led_color={}", cfg.led_color.label());
+    let _ = writeln!(out, "led_brightness={}", cfg.led_brightness.pct());
+    let _ = writeln!(out, "rf_freq_x100={}", cfg.rf_freq_mhz_x100);
+    let _ = writeln!(out, "wifi_hop_all={}", if cfg.wifi_hop_all { 1 } else { 0 });
+    out
+}
+
+pub fn parse_config_text(text: &str) -> DeviceConfig {
+    let mut cfg = DeviceConfig::default();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        match key {
+            "display_brightness" => {
+                if let Some(pct) = val.parse::<u8>().ok().and_then(DisplayBrightness::from_pct) {
+                    cfg.display_brightness = pct;
+                }
+            }
+            "led_color" => {
+                if let Some(c) = LedColor::from_label(val) {
+                    cfg.led_color = c;
+                }
+            }
+            "led_brightness" => {
+                if let Some(b) = val.parse::<u8>().ok().and_then(LedBrightness::from_pct) {
+                    cfg.led_brightness = b;
+                }
+            }
+            "rf_freq_x100" => {
+                if let Ok(f) = val.parse::<u32>()
+                    && ((30000..=34800).contains(&f)
+                        || (38700..=46400).contains(&f)
+                        || (77900..=92800).contains(&f))
+                {
+                    cfg.rf_freq_mhz_x100 = f;
+                }
+            }
+            "wifi_hop_all" => {
+                if val == "1" || val.eq_ignore_ascii_case("true") {
+                    cfg.wifi_hop_all = true;
+                } else if val == "0" || val.eq_ignore_ascii_case("false") {
+                    cfg.wifi_hop_all = false;
+                }
+            }
+            _ => {}
+        }
+    }
+    cfg
+}
+
 #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
 pub fn parse_seq_filename(name: &str, prefix: &str, ext: &str) -> Option<u16> {
     if name.len() <= prefix.len() + ext.len() {
@@ -894,6 +980,42 @@ impl StorageManager {
         })?;
         browser.finalize_sorted();
         Ok(browser.page(page, page_size))
+    }
+
+    pub fn load_config(&mut self) -> Result<DeviceConfig, StorageError> {
+        let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
+        let root = volume.open_root_dir()?;
+        let ether = root.open_dir("ether")?;
+        let file = ether.open_file_in_dir("CONFIG.CFG", Mode::ReadOnly)?;
+
+        let mut buf = [0u8; 256];
+        let mut text: String<512> = String::new();
+        while !file.is_eof() && text.len() < 512 {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            for &b in &buf[..n] {
+                if text.len() >= 512 {
+                    break;
+                }
+                if b.is_ascii() {
+                    let _ = text.push(b as char);
+                }
+            }
+        }
+        Ok(parse_config_text(text.as_str()))
+    }
+
+    pub fn save_config(&mut self, cfg: &DeviceConfig) -> Result<(), StorageError> {
+        let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
+        let root = volume.open_root_dir()?;
+        let ether = root.open_dir("ether")?;
+        let file = ether.open_file_in_dir("CONFIG.CFG", Mode::ReadWriteCreateOrTruncate)?;
+        let text = format_config_text(cfg);
+        file.write(text.as_bytes())?;
+        file.flush()?;
+        Ok(())
     }
 
     pub fn next_capture_seq(
@@ -1317,5 +1439,27 @@ mod tests {
         assert_eq!(parse_seq_filename("GATE.SUB", "CAP", ".SUB"), None);
         assert_eq!(parse_seq_filename("CAP.SUB", "CAP", ".SUB"), None);
         assert_eq!(parse_seq_filename("CAP12A.SUB", "CAP", ".SUB"), None);
+    }
+
+    #[test]
+    fn device_config_roundtrip_and_corrupt_fallback() {
+        let cfg = DeviceConfig {
+            display_brightness: DisplayBrightness::Pct40,
+            led_color: LedColor::Amber,
+            led_brightness: LedBrightness::Pct75,
+            rf_freq_mhz_x100: 86835,
+            wifi_hop_all: true,
+        };
+        let text = format_config_text(&cfg);
+        assert_eq!(parse_config_text(text.as_str()), cfg);
+
+        // Partial/corrupt file falls back cleanly to defaults for invalid fields
+        let corrupt = "# comment\ndisplay_brightness=99\nled_color=Purple\nrf_freq_x100=12345\nwifi_hop_all=true\n";
+        let parsed = parse_config_text(corrupt);
+        assert_eq!(parsed.display_brightness, DisplayBrightness::Pct80);
+        assert_eq!(parsed.led_color, LedColor::Purple);
+        assert_eq!(parsed.led_brightness, LedBrightness::Pct25);
+        assert_eq!(parsed.rf_freq_mhz_x100, 43392);
+        assert!(parsed.wifi_hop_all);
     }
 }

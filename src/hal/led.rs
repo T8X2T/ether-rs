@@ -106,6 +106,24 @@ impl LedColor {
             Self::White => Self::Teal,
         }
     }
+
+    pub fn from_label(s: &str) -> Option<Self> {
+        if s.eq_ignore_ascii_case("teal") {
+            Some(Self::Teal)
+        } else if s.eq_ignore_ascii_case("purple") {
+            Some(Self::Purple)
+        } else if s.eq_ignore_ascii_case("amber") {
+            Some(Self::Amber)
+        } else if s.eq_ignore_ascii_case("red") {
+            Some(Self::Red)
+        } else if s.eq_ignore_ascii_case("green") {
+            Some(Self::Green)
+        } else if s.eq_ignore_ascii_case("white") {
+            Some(Self::White)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,6 +168,18 @@ impl LedBrightness {
             Self::Pct50 => Self::Pct75,
             Self::Pct75 => Self::Pct100,
             Self::Pct100 => Self::Pct0,
+        }
+    }
+
+    pub const fn from_pct(pct: u8) -> Option<Self> {
+        match pct {
+            0 => Some(Self::Pct0),
+            10 => Some(Self::Pct10),
+            25 => Some(Self::Pct25),
+            50 => Some(Self::Pct50),
+            75 => Some(Self::Pct75),
+            100 => Some(Self::Pct100),
+            _ => None,
         }
     }
 
