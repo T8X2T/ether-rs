@@ -99,8 +99,10 @@ impl RmtSubGhz {
         rf
     }
 
-    pub fn release_rx(&mut self) {
-        self.rx = None;
+    pub fn release_rx(&mut self) -> Option<ChannelCreator<Async, 6>> {
+        self.rx.take()?;
+        // SAFETY: `self.rx` was just dropped, returning CH6 blocks 6..8 to Unconfigured.
+        Some(unsafe { ChannelCreator::<Async, 6>::steal() })
     }
 
     pub fn reattach_rx(&mut self, rx_creator: ChannelCreator<Async, 6>) {
@@ -144,7 +146,7 @@ impl RmtSubGhz {
         tx_creator: ChannelCreator<Async, 0>,
         timings: &[i32],
         repeats: u8,
-    ) -> Result<(), esp_hal::rmt::Error> {
+    ) -> (Result<(), esp_hal::rmt::Error>, ChannelCreator<Async, 0>) {
         let tx_cfg = TxChannelConfig::default()
             .with_clk_divider(80)
             .with_carrier_modulation(false)
@@ -152,10 +154,13 @@ impl RmtSubGhz {
             .with_idle_output_level(Level::Low)
             .with_memsize(4);
 
-        let mut tx = tx_creator
-            .configure_tx(self.gdo0_pin.reborrow(), tx_cfg)
-            .expect("RMT RF TX config")
-            .degrade();
+        let mut tx = match tx_creator.configure_tx(self.gdo0_pin.reborrow(), tx_cfg) {
+            Ok(ch) => ch.degrade(),
+            Err(e) => {
+                // SAFETY: `configure_tx` failed before claiming CH0; reclaim exclusive creator token.
+                return (Err(e), unsafe { ChannelCreator::<Async, 0>::steal() });
+            }
+        };
 
         let mut res = Ok(());
         let reps = repeats.max(1);
@@ -179,7 +184,8 @@ impl RmtSubGhz {
         let mut flex = Flex::new(self.gdo0_pin.reborrow());
         flex.set_output_enable(false);
         flex.set_input_enable(true);
-        res
+        // SAFETY: `tx` was just dropped, returning CH0 blocks 0..4 to Unconfigured.
+        (res, unsafe { ChannelCreator::<Async, 0>::steal() })
     }
 }
 

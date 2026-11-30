@@ -13,7 +13,7 @@ use embassy_executor::Spawner;
 #[cfg(target_arch = "xtensa")]
 use embassy_futures::{
     join::join,
-    select::{Either, Either6, select, select4, select5, select6},
+    select::{Either, Either5, Either6, select, select5, select6},
 };
 #[cfg(target_arch = "xtensa")]
 use embassy_sync::{
@@ -31,14 +31,13 @@ use esp_hal::{
     clock::CpuClock,
     interrupt::{Priority, software::SoftwareInterruptControl},
     otg_fs::asynch::Driver as OtgDriver,
-    peripherals::{BT, GPIO6, GPIO14, RMT, WIFI},
-    rmt::{ChannelCreator, Rmt},
+    peripherals::{BT, GPIO6, GPIO14, WIFI},
+    rmt::ChannelCreator,
     rng::Rng,
     rtc_cntl::{
         Rtc,
         sleep::{Ext0WakeupSource, WakeupLevel},
     },
-    time::Rate,
     timer::timg::TimerGroup,
 };
 #[cfg(target_arch = "xtensa")]
@@ -304,11 +303,26 @@ static SD_STATUS: Signal<CriticalSectionRawMutex, bool> = Signal::new();
 static APP_EVENTS: Channel<CriticalSectionRawMutex, AppEvent, 32> = Channel::new();
 
 #[cfg(target_arch = "xtensa")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RmtBorrowState {
+    Idle,
+    Requested,
+    Granted,
+}
+
+#[cfg(target_arch = "xtensa")]
 static RMT_TX_BORROW_GATE: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
 #[cfg(target_arch = "xtensa")]
-static LED_RMT_RELEASED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+static RMT_BORROW_STATE: Mutex<CriticalSectionRawMutex, RmtBorrowState> =
+    Mutex::new(RmtBorrowState::Idle);
+#[cfg(target_arch = "xtensa")]
+static LED_RMT_RELEASED: Signal<CriticalSectionRawMutex, SendCh0> = Signal::new();
 #[cfg(target_arch = "xtensa")]
 static LED_RMT_RETURN: Signal<CriticalSectionRawMutex, SendCh0> = Signal::new();
+#[cfg(target_arch = "xtensa")]
+static INPUT_STOP: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+#[cfg(target_arch = "xtensa")]
+static INPUT_STOPPED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 #[cfg(target_arch = "xtensa")]
 static RF_SLEEP_DONE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 #[cfg(target_arch = "xtensa")]
@@ -348,13 +362,19 @@ async fn input_task(mut enc: EncoderInputs) {
 
     loop {
         if enc.key.is_high() && enc.back.is_high() {
-            let _ = select4(
+            let ev = select5(
                 enc.ina.wait_for_any_edge(),
                 enc.inb.wait_for_any_edge(),
                 enc.key.wait_for_any_edge(),
                 enc.back.wait_for_any_edge(),
+                INPUT_STOP.wait(),
             )
             .await;
+            if matches!(ev, Either5::Fifth(())) {
+                drop(enc);
+                INPUT_STOPPED.signal(());
+                return;
+            }
 
             let now_ms = Instant::now().as_millis();
             let step = decoder.update(enc.ina.is_high(), enc.inb.is_high(), now_ms);
@@ -371,14 +391,20 @@ async fn input_task(mut enc: EncoderInputs) {
                 last_countdown = 0;
             }
         } else {
-            let _ = select5(
+            let ev = select6(
                 enc.ina.wait_for_any_edge(),
                 enc.inb.wait_for_any_edge(),
                 enc.key.wait_for_any_edge(),
                 enc.back.wait_for_any_edge(),
                 Timer::after(Duration::from_millis(20)),
+                INPUT_STOP.wait(),
             )
             .await;
+            if matches!(ev, Either6::Sixth(())) {
+                drop(enc);
+                INPUT_STOPPED.signal(());
+                return;
+            }
 
             let now_ms = Instant::now().as_millis();
             let step = decoder.update(enc.ina.is_high(), enc.inb.is_high(), now_ms);
@@ -420,6 +446,8 @@ async fn input_task(mut enc: EncoderInputs) {
                     }
                     Timer::after(Duration::from_millis(200)).await;
                     let _ = INPUT_EVENTS.try_send(InputEvent::DeepSleepRequested);
+                    drop(enc);
+                    INPUT_STOPPED.signal(());
                     return;
                 }
             } else if let Some(down) = back_down_ms.take() {
@@ -486,11 +514,32 @@ async fn rgb_led_task(pin: GPIO14<'static>, tx_creator: ChannelCreator<Async, 0>
                 let _ = ring.set_color(user_color, user_brightness).await;
             }
             LedCommand::ReleaseForTx => {
-                let _ = ring.set_rgb(LedColor::Red.base_color(), user_brightness).await;
-                ring.release_channel();
-                LED_RMT_RELEASED.signal(());
-                let SendCh0(ch0) = LED_RMT_RETURN.wait().await;
-                ring.reattach(ch0);
+                let wanted = { *RMT_BORROW_STATE.lock().await == RmtBorrowState::Requested };
+                if !wanted {
+                    continue;
+                }
+                let _ = ring
+                    .set_rgb(LedColor::Red.base_color(), user_brightness)
+                    .await;
+                let released = {
+                    let mut st = RMT_BORROW_STATE.lock().await;
+                    if *st == RmtBorrowState::Requested {
+                        if let Some(ch0) = ring.release_channel() {
+                            *st = RmtBorrowState::Granted;
+                            LED_RMT_RELEASED.signal(SendCh0(ch0));
+                            true
+                        } else {
+                            *st = RmtBorrowState::Idle;
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if released {
+                    let SendCh0(ch0) = LED_RMT_RETURN.wait().await;
+                    ring.reattach(ch0);
+                }
                 if let Some(ov) = override_rgb {
                     let _ = ring.set_rgb(ov, user_brightness).await;
                 } else {
@@ -515,6 +564,15 @@ async fn storage_task(dev: SdCardDevice) {
         match storage.init_dirs() {
             Ok(()) => {
                 let cap = storage.query_capacity_bytes().unwrap_or(0);
+                sub_seq = storage
+                    .next_capture_seq(storage::sd_browser::EtherFolder::SubGhz, "CAP", ".SUB")
+                    .unwrap_or(sub_seq);
+                ir_seq = storage
+                    .next_capture_seq(storage::sd_browser::EtherFolder::Infrared, "IR", ".IR")
+                    .unwrap_or(ir_seq);
+                nfc_seq = storage
+                    .next_capture_seq(storage::sd_browser::EtherFolder::Nfc, "NFC", ".NFC")
+                    .unwrap_or(nfc_seq);
                 println!("[sd] mounted ok cap={}B", cap);
                 SD_STATUS.signal(true);
                 let _ = APP_EVENTS.try_send(AppEvent::SdCapacity(cap));
@@ -532,6 +590,15 @@ async fn storage_task(dev: SdCardDevice) {
                 let _gate = SPI_TRANSACTION_GATE.lock().await;
                 if storage.init_dirs().is_ok() {
                     let cap = storage.query_capacity_bytes().unwrap_or(0);
+                    sub_seq = storage
+                        .next_capture_seq(storage::sd_browser::EtherFolder::SubGhz, "CAP", ".SUB")
+                        .unwrap_or(sub_seq);
+                    ir_seq = storage
+                        .next_capture_seq(storage::sd_browser::EtherFolder::Infrared, "IR", ".IR")
+                        .unwrap_or(ir_seq);
+                    nfc_seq = storage
+                        .next_capture_seq(storage::sd_browser::EtherFolder::Nfc, "NFC", ".NFC")
+                        .unwrap_or(nfc_seq);
                     println!("[sd] refresh ok cap={}B", cap);
                     SD_STATUS.signal(true);
                     let _ = APP_EVENTS.try_send(AppEvent::SdCapacity(cap));
@@ -846,6 +913,43 @@ async fn rf_task(mut radio: Cc1101, mut rmt_rf: RmtSubGhz) {
 }
 
 #[cfg(target_arch = "xtensa")]
+async fn acquire_led_ch0() -> Option<ChannelCreator<Async, 0>> {
+    {
+        let mut st = RMT_BORROW_STATE.lock().await;
+        *st = RmtBorrowState::Requested;
+    }
+    LED_RMT_RELEASED.reset();
+    LED_RMT_RETURN.reset();
+    LED_COMMANDS.send(LedCommand::ReleaseForTx).await;
+
+    match embassy_time::with_timeout(Duration::from_millis(200), LED_RMT_RELEASED.wait()).await {
+        Ok(SendCh0(ch0)) => Some(ch0),
+        Err(_) => {
+            let granted = {
+                let mut st = RMT_BORROW_STATE.lock().await;
+                let was_granted = *st == RmtBorrowState::Granted;
+                *st = RmtBorrowState::Idle;
+                was_granted
+            };
+            if granted {
+                let ch0 = LED_RMT_RELEASED.wait().await;
+                LED_RMT_RETURN.signal(ch0);
+            }
+            None
+        }
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+async fn release_led_ch0(ch0: ChannelCreator<Async, 0>) {
+    {
+        let mut st = RMT_BORROW_STATE.lock().await;
+        *st = RmtBorrowState::Idle;
+    }
+    LED_RMT_RETURN.signal(SendCh0(ch0));
+}
+
+#[cfg(target_arch = "xtensa")]
 async fn transmit_ook_borrowed(
     radio: &mut Cc1101,
     rmt_rf: &mut RmtSubGhz,
@@ -862,17 +966,14 @@ async fn transmit_ook_borrowed(
     }
 
     let _tx_gate = RMT_TX_BORROW_GATE.lock().await;
-    LED_RMT_RELEASED.reset();
-    LED_COMMANDS.send(LedCommand::ReleaseForTx).await;
-    let _ = embassy_time::with_timeout(Duration::from_millis(200), LED_RMT_RELEASED.wait()).await;
+    let Some(mut ch0) = acquire_led_ch0().await else {
+        return;
+    };
 
-    rmt_rf.release_rx();
-    let rmt = Rmt::new(unsafe { RMT::steal() }, Rate::from_mhz(80))
-        .expect("RMT RF TX reacquire")
-        .into_async();
-
+    let ch6 = rmt_rf.release_rx();
     if radio.set_frequency_mhz(tx_freq_mhz).await.is_ok() && radio.enter_tx().await.is_ok() {
-        let _ = rmt_rf.transmit_with_ch0(rmt.channel0, &pulses, 3).await;
+        let (_, returned_ch0) = rmt_rf.transmit_with_ch0(ch0, &pulses, 3).await;
+        ch0 = returned_ch0;
     }
 
     let _ = radio.set_frequency_mhz(restore_freq_mhz).await;
@@ -880,11 +981,10 @@ async fn transmit_ook_borrowed(
         let _ = radio.enter_rx().await;
     }
 
-    let rmt_restored = Rmt::new(unsafe { RMT::steal() }, Rate::from_mhz(80))
-        .expect("RMT RX/LED restore")
-        .into_async();
-    rmt_rf.reattach_rx(rmt_restored.channel6);
-    LED_RMT_RETURN.signal(SendCh0(rmt_restored.channel0));
+    if let Some(ch6) = ch6 {
+        rmt_rf.reattach_rx(ch6);
+    }
+    release_led_ch0(ch0).await;
 }
 
 #[cfg(target_arch = "xtensa")]
@@ -971,19 +1071,11 @@ async fn transmit_ir_borrowed(ir: &mut IrTransceiver, freq_hz: u32, timings: &[i
         return;
     }
     let _tx_gate = RMT_TX_BORROW_GATE.lock().await;
-    LED_RMT_RELEASED.reset();
-    LED_COMMANDS.send(LedCommand::ReleaseForTx).await;
-    let _ = embassy_time::with_timeout(Duration::from_millis(200), LED_RMT_RELEASED.wait()).await;
-
-    let rmt = Rmt::new(unsafe { RMT::steal() }, Rate::from_mhz(80))
-        .expect("RMT IR TX acquire")
-        .into_async();
-    let _ = ir.transmit_raw_with_ch0(rmt.channel0, freq_hz, timings).await;
-
-    let rmt_restored = Rmt::new(unsafe { RMT::steal() }, Rate::from_mhz(80))
-        .expect("RMT IR LED restore")
-        .into_async();
-    LED_RMT_RETURN.signal(SendCh0(rmt_restored.channel0));
+    let Some(ch0) = acquire_led_ch0().await else {
+        return;
+    };
+    let (_, ch0) = ir.transmit_raw_with_ch0(ch0, freq_hz, timings).await;
+    release_led_ch0(ch0).await;
 }
 
 #[cfg(target_arch = "xtensa")]
@@ -1881,12 +1973,15 @@ async fn handle_input_event(
             dash.dirty_status = true;
         }
         InputEvent::DeepSleepRequested => {
+            INPUT_STOP.signal(());
             let _ = RF_COMMANDS.try_send(RfCommand::Sleep);
             let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
             let _ = NFC_COMMANDS.try_send(NfcCommand::PowerDown);
             let _ = WIFI_COMMANDS.try_send(WifiCommand::StopScan);
             let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
             let _ = USB_COMMANDS.try_send(UsbCommand::Abort);
+            let _ = embassy_time::with_timeout(Duration::from_millis(250), INPUT_STOPPED.wait())
+                .await;
             let _ = embassy_time::with_timeout(Duration::from_millis(250), RF_SLEEP_DONE.wait())
                 .await;
             let _ = embassy_time::with_timeout(Duration::from_millis(250), NFC_SLEEP_DONE.wait())

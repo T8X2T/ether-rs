@@ -223,8 +223,8 @@ fn decode_nec_or_samsung(timings: &[i32]) -> Option<IrFrame> {
     if timings.len() < 3 {
         return None;
     }
-    let m0 = timings[0].abs();
-    let s0 = timings[1].abs();
+    let m0 = timings[0].saturating_abs();
+    let s0 = timings[1].saturating_abs();
 
     if (8000..=10_000).contains(&m0) {
         if (1800..=2700).contains(&s0) {
@@ -284,8 +284,8 @@ fn decode_nec_or_samsung(timings: &[i32]) -> Option<IrFrame> {
 fn decode_pulse_distance_32(timings: &[i32], start: usize) -> Option<u32> {
     let mut word: u32 = 0;
     for bit in 0..32 {
-        let mark = timings[start + bit * 2].abs();
-        let space = timings[start + bit * 2 + 1].abs();
+        let mark = timings[start + bit * 2].saturating_abs();
+        let space = timings[start + bit * 2 + 1].saturating_abs();
         if !(350..=800).contains(&mark) {
             return None;
         }
@@ -302,8 +302,8 @@ fn decode_sirc(timings: &[i32]) -> Option<IrFrame> {
     if timings.len() < 26 {
         return None;
     }
-    let m0 = timings[0].abs();
-    let s0 = timings[1].abs();
+    let m0 = timings[0].saturating_abs();
+    let s0 = timings[1].saturating_abs();
     if !(2000..=2800).contains(&m0) || !(400..=800).contains(&s0) {
         return None;
     }
@@ -321,8 +321,8 @@ fn decode_sirc(timings: &[i32]) -> Option<IrFrame> {
 
     let mut word: u32 = 0;
     for bit in 0..bits {
-        let mark = timings[2 + bit * 2].abs();
-        let space = timings[3 + bit * 2].abs();
+        let mark = timings[2 + bit * 2].saturating_abs();
+        let space = timings[3 + bit * 2].saturating_abs();
         if !(400..=800).contains(&space) {
             return None;
         }
@@ -356,7 +356,7 @@ fn decode_rc5(timings: &[i32]) -> Option<IrFrame> {
     let mut half_bits: Vec<bool, 32> = Vec::new();
     let _ = half_bits.push(false);
     for (i, &raw) in timings.iter().enumerate() {
-        let mag = raw.abs();
+        let mag = raw.saturating_abs();
         let high = if raw != 0 { raw > 0 } else { i % 2 == 0 };
         let count = if (650..=1150).contains(&mag) {
             1
@@ -403,15 +403,15 @@ fn decode_rc6(timings: &[i32]) -> Option<IrFrame> {
     if timings.len() < 14 {
         return None;
     }
-    let m0 = timings[0].abs();
-    let s0 = timings[1].abs();
+    let m0 = timings[0].saturating_abs();
+    let s0 = timings[1].saturating_abs();
     if !(2300..=3000).contains(&m0) || !(650..=1150).contains(&s0) {
         return None;
     }
 
     let mut half_bits: Vec<bool, 48> = Vec::new();
     for &raw in &timings[2..] {
-        let mag = raw.abs();
+        let mag = raw.saturating_abs();
         let high = raw > 0;
         let count = if (280..=620).contains(&mag) {
             1

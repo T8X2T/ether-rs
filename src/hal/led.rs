@@ -252,9 +252,6 @@ pub struct Ws2812Ring {
 }
 
 #[cfg(target_arch = "xtensa")]
-unsafe impl Send for Ws2812Ring {}
-
-#[cfg(target_arch = "xtensa")]
 impl Ws2812Ring {
     pub fn new(pin: GPIO14<'static>, tx_creator: ChannelCreator<Async, 0>) -> Self {
         let mut ring = Self {
@@ -266,10 +263,12 @@ impl Ws2812Ring {
         ring
     }
 
-    pub fn release_channel(&mut self) {
-        self.tx = None;
+    pub fn release_channel(&mut self) -> Option<ChannelCreator<Async, 0>> {
+        self.tx.take()?;
         // Keep GPIO14 explicitly LOW while RMT CH0 is borrowed so WS2812B latches stay stable.
         let _ = Output::new(self.pin.reborrow(), Level::Low, OutputConfig::default());
+        // SAFETY: `self.tx` was just dropped, returning CH0 blocks 0..4 to Unconfigured.
+        Some(unsafe { ChannelCreator::<Async, 0>::steal() })
     }
 
     pub fn reattach(&mut self, tx_creator: ChannelCreator<Async, 0>) {

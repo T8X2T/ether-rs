@@ -296,6 +296,7 @@ impl DuckyParser {
         }
 
         if cmd.eq_ignore_ascii_case("REPEAT") {
+            const MAX_REPEAT_COUNT: usize = 64;
             let count = if arg.trim().is_empty() {
                 1
             } else {
@@ -303,6 +304,7 @@ impl DuckyParser {
                     .parse::<usize>()
                     .ok()
                     .filter(|&c| c > 0)
+                    .map(|c| c.min(MAX_REPEAT_COUNT))
                     .ok_or(DuckyError::InvalidRepeatCount)?
             };
             let action = self
@@ -482,5 +484,19 @@ STRINGLN A1!
         ];
 
         assert_eq!(events.as_slice(), &expected);
+    }
+
+    #[test]
+    fn ducky_repeat_is_capped() {
+        let mut parser = DuckyParser::new();
+        let mut count = 0usize;
+        parser.parse_line_with("ENTER", |_| {}).unwrap();
+        parser
+            .parse_line_with("REPEAT 10000", |_| {
+                count += 1;
+            })
+            .unwrap();
+        // Each ENTER emits press + release (2 events), capped at 64 repeats = 128 events.
+        assert_eq!(count, 128);
     }
 }

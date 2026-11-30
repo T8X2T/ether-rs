@@ -780,8 +780,10 @@ impl DashboardState {
             }
             ActiveView::SubGhzAnalyzer => {
                 const LABELS: [&str; 7] = ["300", "304", "315", "390", "434", "868", "915"];
-                let peak_mhz =
-                    crate::modules::rf::cc1101::ISM_SCAN_FREQS_MHZ[self.analyzer_peak_idx];
+                let peak_mhz = crate::modules::rf::cc1101::ISM_SCAN_FREQS_MHZ
+                    .get(self.analyzer_peak_idx)
+                    .copied()
+                    .unwrap_or(crate::modules::rf::cc1101::ISM_SCAN_FREQS_MHZ[0]);
                 let mut hdr: String<40> = String::new();
                 let mhz_int = peak_mhz as u32;
                 let mhz_frac = ((peak_mhz - mhz_int as f64) * 100.0 + 0.5) as u32;
@@ -956,11 +958,15 @@ impl DashboardState {
                         } else {
                             ap.ssid.as_str()
                         };
+                        let trunc_name = name
+                            .char_indices()
+                            .nth(16)
+                            .map_or(name, |(idx, _)| &name[..idx]);
                         let mut line: String<52> = String::new();
                         let _ = write!(
                             line,
                             "{:<16} c{:02} {:>3} {}",
-                            &name[..name.len().min(16)],
+                            trunc_name,
                             ap.channel,
                             ap.rssi,
                             ap.auth.as_str()
@@ -1013,7 +1019,10 @@ impl DashboardState {
                             } else {
                                 dev.name.as_str()
                             };
-                            let trunc = &dev_name[..dev_name.len().min(16)];
+                            let trunc = dev_name
+                                .char_indices()
+                                .nth(16)
+                                .map_or(dev_name, |(idx, _)| &dev_name[..idx]);
                             let mut line: String<52> = String::new();
                             let _ = write!(
                                 line,

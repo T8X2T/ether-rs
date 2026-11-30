@@ -483,6 +483,23 @@ pub fn folder_for_path_and_name(path: &str, filename: &str) -> EtherFolder {
     }
 }
 
+#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
+pub fn parse_seq_filename(name: &str, prefix: &str, ext: &str) -> Option<u16> {
+    if name.len() <= prefix.len() + ext.len() {
+        return None;
+    }
+    let head = name.get(..prefix.len())?;
+    let tail = name.get(name.len() - ext.len()..)?;
+    if !head.eq_ignore_ascii_case(prefix) || !tail.eq_ignore_ascii_case(ext) {
+        return None;
+    }
+    let digits = name.get(prefix.len()..name.len() - ext.len())?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u16>().ok()
+}
+
 #[cfg(target_arch = "xtensa")]
 pub struct StorageManager {
     vol_mgr: VolumeManager<SdCard<AsyncSpiBridge, Delay>, DummyTimeSource, 8, 4, 1>,
@@ -879,6 +896,34 @@ impl StorageManager {
         Ok(browser.page(page, page_size))
     }
 
+    pub fn next_capture_seq(
+        &mut self,
+        folder: EtherFolder,
+        prefix: &str,
+        ext: &str,
+    ) -> Result<u16, StorageError> {
+        let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
+        let root = volume.open_root_dir()?;
+        let ether = root.open_dir("ether")?;
+        let dir = ether.open_dir(folder.dir_name())?;
+
+        let mut max_seq: u16 = 0;
+        let mut name_buf: String<64> = String::new();
+        dir.iterate_dir(|entry| {
+            if !entry.attributes.is_directory() {
+                name_buf.clear();
+                let _ = write!(name_buf, "{}", entry.name);
+                if let Some(n) = parse_seq_filename(name_buf.as_str(), prefix, ext) {
+                    if n > max_seq {
+                        max_seq = n;
+                    }
+                }
+            }
+            core::ops::ControlFlow::Continue(())
+        })?;
+        Ok(max_seq.saturating_add(1).max(1))
+    }
+
     pub fn inspect_file(
         &mut self,
         folder: EtherFolder,
@@ -890,21 +935,21 @@ impl StorageManager {
         let dir = ether.open_dir(folder.dir_name())?;
         let file = dir.open_file_in_dir(filename, Mode::ReadOnly)?;
 
+        let size_bytes: u32 = file.length();
         let mut buf = [0u8; 256];
         let mut text: String<2048> = String::new();
-        let mut size_bytes: u32 = 0;
 
-        while !file.is_eof() {
+        while !file.is_eof() && text.len() < 2048 {
             let n = file.read(&mut buf)?;
             if n == 0 {
                 break;
             }
             for &b in &buf[..n] {
-                size_bytes = size_bytes.saturating_add(1);
-                if text.len() < 2048 {
-                    let ch = if b.is_ascii() { b as char } else { '?' };
-                    let _ = text.push(ch);
+                if text.len() >= 2048 {
+                    break;
                 }
+                let ch = if b.is_ascii() { b as char } else { '?' };
+                let _ = text.push(ch);
             }
         }
 
@@ -961,21 +1006,21 @@ impl StorageManager {
         }
         let file = dir.open_file_in_dir(filename, Mode::ReadOnly)?;
 
+        let size_bytes: u32 = file.length();
         let mut buf = [0u8; 256];
         let mut text: String<2048> = String::new();
-        let mut size_bytes: u32 = 0;
 
-        while !file.is_eof() {
+        while !file.is_eof() && text.len() < 2048 {
             let n = file.read(&mut buf)?;
             if n == 0 {
                 break;
             }
             for &b in &buf[..n] {
-                size_bytes = size_bytes.saturating_add(1);
-                if text.len() < 2048 {
-                    let ch = if b.is_ascii() { b as char } else { '?' };
-                    let _ = text.push(ch);
+                if text.len() >= 2048 {
+                    break;
                 }
+                let ch = if b.is_ascii() { b as char } else { '?' };
+                let _ = text.push(ch);
             }
         }
 
@@ -1261,5 +1306,16 @@ mod tests {
         assert_eq!(d_p.lines.len(), 4);
         assert_eq!(d_p.lines[0].as_str(), "REM demo");
         assert_eq!(d_p.lines[3].as_str(), "STRING calc");
+    }
+
+    #[test]
+    fn parse_seq_filename_extracts_capture_numbers() {
+        assert_eq!(parse_seq_filename("CAP001.SUB", "CAP", ".SUB"), Some(1));
+        assert_eq!(parse_seq_filename("cap042.sub", "CAP", ".SUB"), Some(42));
+        assert_eq!(parse_seq_filename("IR007.IR", "IR", ".IR"), Some(7));
+        assert_eq!(parse_seq_filename("NFC123.NFC", "NFC", ".NFC"), Some(123));
+        assert_eq!(parse_seq_filename("GATE.SUB", "CAP", ".SUB"), None);
+        assert_eq!(parse_seq_filename("CAP.SUB", "CAP", ".SUB"), None);
+        assert_eq!(parse_seq_filename("CAP12A.SUB", "CAP", ".SUB"), None);
     }
 }

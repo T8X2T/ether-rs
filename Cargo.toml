@@ -12,7 +12,6 @@ path = "src/main.rs"
 embassy-sync = "0.6.2"
 embedded-hal = "1.0.0"
 embedded-hal-async = "1.0.0"
-embedded-hal-bus = { version = "0.3.0", features = ["async"] }
 embedded-graphics = "0.8.2"
 embedded-graphics-core = "0.4.1"
 embedded-sdmmc = { version = "0.10.0", default-features = false }
@@ -33,8 +32,6 @@ embassy-usb = "0.4.0"
 embedded-io-async = "0.6.1"
 esp-wifi = { version = "0.15.0", features = ["esp32s3", "wifi", "ble", "coex", "sniffer", "esp-alloc", "builtin-scheduler"] }
 esp-alloc = "0.8.0"
-critical-section = "1.2.0"
-xtensa-lx = "0.12.0"
 
 [profile.dev]
 opt-level = "s"

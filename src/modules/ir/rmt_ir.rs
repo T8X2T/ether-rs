@@ -56,7 +56,7 @@ impl IrTransceiver {
         tx_creator: ChannelCreator<Async, 0>,
         freq_hz: u32,
         timings: &[i32],
-    ) -> Result<(), esp_hal::rmt::Error> {
+    ) -> (Result<(), esp_hal::rmt::Error>, ChannelCreator<Async, 0>) {
         let total_ticks = 80_000_000u32 / freq_hz.clamp(30_000, 56_000);
         let high = (total_ticks / 3) as u16;
         let low = (total_ticks - high as u32) as u16;
@@ -71,10 +71,13 @@ impl IrTransceiver {
             .with_carrier_level(Level::High)
             .with_memsize(4);
 
-        let mut tx = tx_creator
-            .configure_tx(self.tx_pin.reborrow(), tx_cfg)
-            .expect("IR RMT TX config")
-            .degrade();
+        let mut tx = match tx_creator.configure_tx(self.tx_pin.reborrow(), tx_cfg) {
+            Ok(ch) => ch.degrade(),
+            Err(e) => {
+                // SAFETY: `configure_tx` failed before claiming CH0; reclaim exclusive creator token.
+                return (Err(e), unsafe { ChannelCreator::<Async, 0>::steal() });
+            }
+        };
 
         let mut res = Ok(());
         for chunk in timings.chunks(382) {
@@ -99,7 +102,8 @@ impl IrTransceiver {
         drop(tx);
         // Ensure IR diode stays off when releasing RMT TX back to Ws2812Ring.
         let _ = Output::new(self.tx_pin.reborrow(), Level::Low, OutputConfig::default());
-        res
+        // SAFETY: `tx` was just dropped, returning CH0 blocks 0..4 to Unconfigured.
+        (res, unsafe { ChannelCreator::<Async, 0>::steal() })
     }
 
     pub async fn capture_raw(&mut self, out: &mut Vec<i32, MAX_IR_TIMINGS>) -> usize {
