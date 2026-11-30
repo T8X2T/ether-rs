@@ -644,6 +644,34 @@ pub fn parse_config_text(text: &str) -> DeviceConfig {
     cfg
 }
 
+pub const MAX_CUSTOM_MIFARE_KEYS: usize = 64;
+
+/// Parses a Flipper/Bruce MIFARE key dictionary (`/ether/nfc/KEYS.DIC`):
+/// one 12-hex-char (6-byte) key per line, ignoring `#` comments and blank lines.
+pub fn parse_mifare_keys_dic(text: &str, out: &mut Vec<[u8; 6], MAX_CUSTOM_MIFARE_KEYS>) {
+    for raw_line in text.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.len() != 12 {
+            continue;
+        }
+        let mut key = [0u8; 6];
+        let mut ok = true;
+        for i in 0..6 {
+            if let Some(byte_str) = line.get(i * 2..i * 2 + 2)
+                && let Ok(v) = u8::from_str_radix(byte_str, 16)
+            {
+                key[i] = v;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok && !out.contains(&key) {
+            let _ = out.push(key);
+        }
+    }
+}
+
 #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
 pub fn parse_seq_filename(name: &str, prefix: &str, ext: &str) -> Option<u16> {
     if name.len() <= prefix.len() + ext.len() {
@@ -1121,6 +1149,109 @@ impl StorageManager {
         })?;
         browser.finalize_sorted();
         Ok(browser.page(page, page_size))
+    }
+
+    /// Reads a bounded chunk from `(path, filename)` starting at `offset` bytes.
+    /// Returns `(bytes_read, reached_eof)` so callers can release `SPI_TRANSACTION_GATE` between chunks.
+    pub fn read_file_chunk_at_offset(
+        &mut self,
+        path: &str,
+        filename: &str,
+        offset: u32,
+        buf: &mut [u8],
+    ) -> Result<(usize, bool), StorageError> {
+        let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
+        let mut dir = volume.open_root_dir()?;
+        for seg in path.split('/').filter(|s| !s.is_empty()) {
+            let next = dir.open_dir(seg)?;
+            dir = next;
+        }
+        let file = dir.open_file_in_dir(filename, Mode::ReadOnly)?;
+        if offset >= file.length() {
+            return Ok((0, true));
+        }
+        file.seek_from_start(offset)
+            .map_err(|_| StorageError::EndOfFile)?;
+        let n = file.read(buf)?;
+        let eof = file.is_eof() || n == 0;
+        Ok((n, eof))
+    }
+
+    pub fn load_custom_mifare_keys(
+        &mut self,
+        out: &mut Vec<[u8; 6], MAX_CUSTOM_MIFARE_KEYS>,
+    ) -> Result<usize, StorageError> {
+        out.clear();
+        let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
+        let root = volume.open_root_dir()?;
+        let ether = root.open_dir("ether")?;
+        let dir = ether.open_dir(EtherFolder::Nfc.dir_name())?;
+        let file = dir.open_file_in_dir("KEYS.DIC", Mode::ReadOnly)?;
+
+        let mut buf = [0u8; 256];
+        let mut line: String<64> = String::new();
+        while !file.is_eof() && out.len() < MAX_CUSTOM_MIFARE_KEYS {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            for &b in &buf[..n] {
+                if b == b'\n' {
+                    parse_mifare_keys_dic(line.as_str(), out);
+                    line.clear();
+                } else if b != b'\r' {
+                    let _ = line.push(b as char);
+                }
+            }
+        }
+        if !line.is_empty() {
+            parse_mifare_keys_dic(line.as_str(), out);
+        }
+        Ok(out.len())
+    }
+
+    /// Streams a Flipper `.nfc` file at `(path, filename)` directly into `out` (zero stack copy).
+    pub fn load_nfc_at_path_into(
+        &mut self,
+        path: &str,
+        filename: &str,
+        out: &mut NfcDump,
+    ) -> Result<(), StorageError> {
+        let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
+        let mut dir = volume.open_root_dir()?;
+        for seg in path.split('/').filter(|s| !s.is_empty()) {
+            let next = dir.open_dir(seg)?;
+            dir = next;
+        }
+        let file = dir.open_file_in_dir(filename, Mode::ReadOnly)?;
+
+        out.device_type = NfcDeviceType::Iso14443a;
+        out.uid.clear();
+        out.atqa = [0, 0];
+        out.sak = 0;
+        out.blocks.clear();
+        out.pages.clear();
+
+        let mut buf = [0u8; 256];
+        let mut line: String<128> = String::new();
+        while !file.is_eof() {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            for &b in &buf[..n] {
+                if b == b'\n' {
+                    parse_nfc_line(line.as_str(), out);
+                    line.clear();
+                } else if b != b'\r' {
+                    let _ = line.push(b as char);
+                }
+            }
+        }
+        if !line.is_empty() {
+            parse_nfc_line(line.as_str(), out);
+        }
+        Ok(())
     }
 
     pub fn load_config(&mut self) -> Result<DeviceConfig, StorageError> {
@@ -1653,5 +1784,62 @@ command: 0F 00 00 00
         assert_eq!(s2.command, 0x0F);
 
         assert!(parse_ir_signal_by_index(ir, 3).is_none());
+    }
+
+    #[test]
+    fn mifare_keys_dic_and_full_4k_ntag216_dump_roundtrip() {
+        let dic = "\
+# Custom MIFARE keys
+A0A1A2A3A4A5
+ffffffffffff
+deadbeef0102 # inline comment
+invalid_key
+A0A1A2A3A4A5
+";
+        let mut keys: Vec<[u8; 6], MAX_CUSTOM_MIFARE_KEYS> = Vec::new();
+        parse_mifare_keys_dic(dic, &mut keys);
+        assert_eq!(keys.len(), 3);
+        assert_eq!(keys[0], [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5]);
+        assert_eq!(keys[1], [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        assert_eq!(keys[2], [0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02]);
+
+        // Full 4K (256 blocks) serialize/parse roundtrip
+        let mut uid: Vec<u8, 10> = Vec::new();
+        let _ = uid.extend_from_slice(&[0x04, 0x11, 0x22, 0x33]);
+        let mut dump4k = NfcDump::new(NfcDeviceType::MifareClassic4K, uid.clone(), [0x00, 0x02], 0x18);
+        for i in 0..256usize {
+            let _ = dump4k.blocks.push([i as u8; 16]);
+        }
+        let mut parsed4k = NfcDump::new(NfcDeviceType::Iso14443a, Vec::new(), [0, 0], 0);
+        let mut hdr: String<192> = String::new();
+        format_nfc_header(&dump4k, &mut hdr);
+        for l in hdr.lines() {
+            parse_nfc_line(l, &mut parsed4k);
+        }
+        let mut blk_line: String<96> = String::new();
+        for (idx, blk) in dump4k.blocks.iter().enumerate() {
+            format_nfc_block(idx, blk, &mut blk_line);
+            parse_nfc_line(blk_line.trim(), &mut parsed4k);
+        }
+        assert_eq!(parsed4k.blocks.len(), 256);
+        assert_eq!(parsed4k.blocks[255], [255u8; 16]);
+
+        // Full NTAG216 (231 pages) roundtrip
+        let mut dump216 = NfcDump::new(NfcDeviceType::Ntag216, uid, [0x00, 0x44], 0x00);
+        for i in 0..231usize {
+            let _ = dump216.pages.push([i as u8, 0xAA, 0x55, (230 - i) as u8]);
+        }
+        let mut parsed216 = NfcDump::new(NfcDeviceType::Iso14443a, Vec::new(), [0, 0], 0);
+        format_nfc_header(&dump216, &mut hdr);
+        for l in hdr.lines() {
+            parse_nfc_line(l, &mut parsed216);
+        }
+        let mut pg_line: String<64> = String::new();
+        for (idx, pg) in dump216.pages.iter().enumerate() {
+            format_nfc_page(idx, pg, &mut pg_line);
+            parse_nfc_line(pg_line.trim(), &mut parsed216);
+        }
+        assert_eq!(parsed216.pages.len(), 231);
+        assert_eq!(parsed216.pages[230], [230, 0xAA, 0x55, 0]);
     }
 }

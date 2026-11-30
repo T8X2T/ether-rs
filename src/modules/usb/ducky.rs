@@ -23,10 +23,10 @@ pub const BOOT_KEYBOARD_REPORT_DESCRIPTOR: &[u8] = &[
     0x95, 0x06, //   Report Count (6)
     0x75, 0x08, //   Report Size (8)
     0x15, 0x00, //   Logical Minimum (0)
-    0x25, 0x65, //   Logical Maximum (101)
+    0x25, 0x73, //   Logical Maximum (115, includes F13..F24)
     0x05, 0x07, //   Usage Page (Key Codes)
     0x19, 0x00, //   Usage Minimum (0)
-    0x29, 0x65, //   Usage Maximum (101)
+    0x29, 0x73, //   Usage Maximum (115, includes F13..F24)
     0x81, 0x00, //   Input (Data, Array) - 6 keycodes
     0xC0, // End Collection
 ];
@@ -56,7 +56,10 @@ pub const KEY_RIGHT: u8 = 0x4F;
 pub const KEY_LEFT: u8 = 0x50;
 pub const KEY_DOWN: u8 = 0x51;
 pub const KEY_UP: u8 = 0x52;
+pub const KEY_KP_1: u8 = 0x59;
+pub const KEY_KP_0: u8 = 0x62;
 pub const KEY_MENU: u8 = 0x65;
+pub const KEY_F13: u8 = 0x68;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DuckyEvent {
@@ -77,8 +80,16 @@ pub enum DuckyError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum LastAction {
     Delay(u32),
-    String { text: String<128>, newline: bool },
-    Combo { modifiers: u8, keys: [u8; 6] },
+    String {
+        text: String<128>,
+        newline: bool,
+        char_delay_ms: u32,
+    },
+    AltCode(String<8>),
+    Combo {
+        modifiers: u8,
+        keys: [u8; 6],
+    },
 }
 
 pub fn ascii_to_hid(byte: u8) -> Option<(u8, u8)> {
@@ -178,7 +189,11 @@ pub fn named_key_to_hid(token: &str) -> Option<(u8, u8)> {
     } else if token.eq_ignore_ascii_case("SYSREQ") {
         Some((MOD_LALT, KEY_PRINTSCREEN))
     } else if let Some(fn_num) = parse_f_key(token) {
-        Some((0, KEY_F1 + (fn_num - 1)))
+        if fn_num <= 12 {
+            Some((0, KEY_F1 + (fn_num - 1)))
+        } else {
+            Some((0, KEY_F13 + (fn_num - 13)))
+        }
     } else if token.len() == 1 {
         ascii_to_hid(token.as_bytes()[0])
     } else {
@@ -191,16 +206,27 @@ fn parse_f_key(token: &str) -> Option<u8> {
     if (bytes.len() == 2 || bytes.len() == 3) && (bytes[0] == b'F' || bytes[0] == b'f') {
         let s = core::str::from_utf8(&bytes[1..]).ok()?;
         let n = s.parse::<u8>().ok()?;
-        if (1..=12).contains(&n) {
+        if (1..=24).contains(&n) {
             return Some(n);
         }
     }
     None
 }
 
+fn digit_to_keypad_hid(b: u8) -> Option<u8> {
+    match b {
+        b'1'..=b'9' => Some(KEY_KP_1 + (b - b'1')),
+        b'0' => Some(KEY_KP_0),
+        _ => None,
+    }
+}
+
+const MAX_DEFINES: usize = 8;
+
 pub struct DuckyParser {
     default_delay_ms: u32,
     last_action: Option<LastAction>,
+    defines: Vec<(String<16>, String<48>), MAX_DEFINES>,
 }
 
 impl Default for DuckyParser {
@@ -214,7 +240,30 @@ impl DuckyParser {
         Self {
             default_delay_ms: 0,
             last_action: None,
+            defines: Vec::new(),
         }
+    }
+
+    fn expand_defines(&self, input: &str, out: &mut String<160>) {
+        out.clear();
+        if self.defines.is_empty() {
+            let _ = out.push_str(input);
+            return;
+        }
+        let mut cur: String<160> = String::new();
+        let _ = cur.push_str(input);
+        for (name, val) in &self.defines {
+            let mut next: String<160> = String::new();
+            let mut rest = cur.as_str();
+            while let Some(pos) = rest.find(name.as_str()) {
+                let _ = next.push_str(&rest[..pos]);
+                let _ = next.push_str(val.as_str());
+                rest = &rest[pos + name.len()..];
+            }
+            let _ = next.push_str(rest);
+            cur = next;
+        }
+        *out = cur;
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -269,6 +318,27 @@ impl DuckyParser {
             return Ok(());
         }
 
+        if cmd.eq_ignore_ascii_case("DEFINE") {
+            let (name, val) = split_command_arg(arg.trim());
+            if name.is_empty() {
+                return Err(DuckyError::UnknownCommand);
+            }
+            let mut k: String<16> = String::new();
+            k.push_str(name).map_err(|_| DuckyError::TextTooLong)?;
+            let mut v: String<48> = String::new();
+            v.push_str(val.trim()).map_err(|_| DuckyError::TextTooLong)?;
+            if let Some(existing) = self.defines.iter_mut().find(|(ek, _)| ek == &k) {
+                existing.1 = v;
+            } else {
+                let _ = self.defines.push((k, v));
+            }
+            return Ok(());
+        }
+
+        let mut expanded: String<160> = String::new();
+        self.expand_defines(trimmed, &mut expanded);
+        let (cmd, arg) = split_command_arg(expanded.as_str());
+
         if cmd.eq_ignore_ascii_case("DEFAULT_DELAY") || cmd.eq_ignore_ascii_case("DEFAULTDELAY") {
             let ms = arg.trim().parse::<u32>().map_err(|_| DuckyError::InvalidDelay)?;
             self.default_delay_ms = ms;
@@ -283,13 +353,45 @@ impl DuckyParser {
             return Ok(());
         }
 
+        if cmd.eq_ignore_ascii_case("STRING_DELAY") || cmd.eq_ignore_ascii_case("STRINGDELAY") {
+            let (ms_str, text_arg) = split_command_arg(arg);
+            let char_delay_ms = ms_str
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| DuckyError::InvalidDelay)?;
+            let mut text = String::new();
+            text.push_str(text_arg).map_err(|_| DuckyError::TextTooLong)?;
+            let action = LastAction::String {
+                text,
+                newline: false,
+                char_delay_ms,
+            };
+            Self::emit_action(&action, self.default_delay_ms, &mut emit);
+            self.last_action = Some(action);
+            return Ok(());
+        }
+
         if cmd.eq_ignore_ascii_case("STRING") || cmd.eq_ignore_ascii_case("STRINGLN") {
             let mut text = String::new();
             text.push_str(arg).map_err(|_| DuckyError::TextTooLong)?;
             let action = LastAction::String {
                 text,
                 newline: cmd.eq_ignore_ascii_case("STRINGLN"),
+                char_delay_ms: 0,
             };
+            Self::emit_action(&action, self.default_delay_ms, &mut emit);
+            self.last_action = Some(action);
+            return Ok(());
+        }
+
+        if cmd.eq_ignore_ascii_case("ALTCODE") || cmd.eq_ignore_ascii_case("ALTCHAR") {
+            let digits = arg.trim();
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(DuckyError::UnknownCommand);
+            }
+            let mut code: String<8> = String::new();
+            code.push_str(digits).map_err(|_| DuckyError::TextTooLong)?;
+            let action = LastAction::AltCode(code);
             Self::emit_action(&action, self.default_delay_ms, &mut emit);
             self.last_action = Some(action);
             return Ok(());
@@ -317,7 +419,7 @@ impl DuckyParser {
             return Ok(());
         }
 
-        let action = Self::parse_combo_line(trimmed)?;
+        let action = Self::parse_combo_line(expanded.as_str())?;
         Self::emit_action(&action, self.default_delay_ms, &mut emit);
         self.last_action = Some(action);
         Ok(())
@@ -361,17 +463,38 @@ impl DuckyParser {
                     emit(DuckyEvent::DelayMs(default_delay_ms));
                 }
             }
-            LastAction::String { text, newline } => {
+            LastAction::String {
+                text,
+                newline,
+                char_delay_ms,
+            } => {
                 for &b in text.as_bytes() {
                     if let Some((mods, key)) = ascii_to_hid(b) {
                         emit(DuckyEvent::Report([mods, 0, key, 0, 0, 0, 0, 0]));
                         emit(DuckyEvent::Report(RELEASE_REPORT));
+                        if *char_delay_ms > 0 {
+                            emit(DuckyEvent::DelayMs(*char_delay_ms));
+                        }
                     }
                 }
                 if *newline {
                     emit(DuckyEvent::Report([0, 0, KEY_ENTER, 0, 0, 0, 0, 0]));
                     emit(DuckyEvent::Report(RELEASE_REPORT));
                 }
+                if default_delay_ms > 0 {
+                    emit(DuckyEvent::DelayMs(default_delay_ms));
+                }
+            }
+            LastAction::AltCode(digits) => {
+                // Hold LALT, tap each numeric keypad digit, then release LALT.
+                emit(DuckyEvent::Report([MOD_LALT, 0, 0, 0, 0, 0, 0, 0]));
+                for &b in digits.as_bytes() {
+                    if let Some(kp) = digit_to_keypad_hid(b) {
+                        emit(DuckyEvent::Report([MOD_LALT, 0, kp, 0, 0, 0, 0, 0]));
+                        emit(DuckyEvent::Report([MOD_LALT, 0, 0, 0, 0, 0, 0, 0]));
+                    }
+                }
+                emit(DuckyEvent::Report(RELEASE_REPORT));
                 if default_delay_ms > 0 {
                     emit(DuckyEvent::DelayMs(default_delay_ms));
                 }
@@ -498,5 +621,43 @@ STRINGLN A1!
             .unwrap();
         // Each ENTER emits press + release (2 events), capped at 64 repeats = 128 events.
         assert_eq!(count, 128);
+    }
+
+    #[test]
+    fn ducky_supports_define_string_delay_altcode_and_f13_f24() {
+        let script = "\
+DEFINE #WAIT 25
+DEFINE #MSG Hi
+STRING_DELAY #WAIT #MSG
+ALTCODE 65
+F13
+F24
+";
+        let mut parser = DuckyParser::new();
+        let mut events: Vec<DuckyEvent, 64> = Vec::new();
+        parser.parse_script(script, &mut events).unwrap();
+
+        let expected = [
+            // STRING_DELAY 25 Hi
+            DuckyEvent::Report([MOD_LSHIFT, 0, 0x0B, 0, 0, 0, 0, 0]), // 'H'
+            DuckyEvent::Report(RELEASE_REPORT),
+            DuckyEvent::DelayMs(25),
+            DuckyEvent::Report([0, 0, 0x0C, 0, 0, 0, 0, 0]), // 'i'
+            DuckyEvent::Report(RELEASE_REPORT),
+            DuckyEvent::DelayMs(25),
+            // ALTCODE 65 -> LALT + KP6 + KP5 + release
+            DuckyEvent::Report([MOD_LALT, 0, 0, 0, 0, 0, 0, 0]),
+            DuckyEvent::Report([MOD_LALT, 0, KEY_KP_1 + 5, 0, 0, 0, 0, 0]),
+            DuckyEvent::Report([MOD_LALT, 0, 0, 0, 0, 0, 0, 0]),
+            DuckyEvent::Report([MOD_LALT, 0, KEY_KP_1 + 4, 0, 0, 0, 0, 0]),
+            DuckyEvent::Report([MOD_LALT, 0, 0, 0, 0, 0, 0, 0]),
+            DuckyEvent::Report(RELEASE_REPORT),
+            // F13 (0x68), F24 (0x73)
+            DuckyEvent::Report([0, 0, KEY_F13, 0, 0, 0, 0, 0]),
+            DuckyEvent::Report(RELEASE_REPORT),
+            DuckyEvent::Report([0, 0, KEY_F13 + 11, 0, 0, 0, 0, 0]),
+            DuckyEvent::Report(RELEASE_REPORT),
+        ];
+        assert_eq!(events.as_slice(), &expected);
     }
 }

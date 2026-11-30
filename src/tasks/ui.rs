@@ -120,6 +120,13 @@ async fn handle_input_event(
                             filename: dash.file_preview.name.clone(),
                             signal_idx: dash.ir_signal_selected,
                         });
+                    } else if matches_ext(dash.file_preview.name.as_str(), "NFC") {
+                        dash.last_input_label = "NFC WRITE";
+                        let _ = STORAGE_COMMANDS.try_send(StorageCommand::LoadNfcForAction {
+                            path: dash.dir_path.clone(),
+                            filename: dash.file_preview.name.clone(),
+                            emulate: false,
+                        });
                     } else if matches_ext(dash.file_preview.name.as_str(), "TXT") {
                         dash.last_input_label = "RUN HID";
                         let fname = dash.file_preview.name.clone();
@@ -290,6 +297,16 @@ async fn handle_input_event(
                 }
                 ActiveView::NfcLive => {
                     let _ = STORAGE_COMMANDS.try_send(StorageCommand::SaveNfcCapture);
+                }
+                ActiveView::FilePreview => {
+                    if matches_ext(dash.file_preview.name.as_str(), "NFC") {
+                        dash.last_input_label = "NFC EMU";
+                        let _ = STORAGE_COMMANDS.try_send(StorageCommand::LoadNfcForAction {
+                            path: dash.dir_path.clone(),
+                            filename: dash.file_preview.name.clone(),
+                            emulate: true,
+                        });
+                    }
                 }
                 ActiveView::FileBrowser(_) if dash.dir_page.total_pages() > 1 => {
                     let next_page = (dash.dir_page.page + 1) % dash.dir_page.total_pages();

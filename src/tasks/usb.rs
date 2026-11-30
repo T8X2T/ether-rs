@@ -1,12 +1,9 @@
-//! USB OTG FS HID keyboard task for DuckyScript playback.
+//! USB OTG FS HID keyboard task with unbounded streaming DuckyScript playback.
 
 use crate::{
-    sys::{
-        bus::{
-            APP_EVENTS, AppEvent, LED_COMMANDS, LedCommand, UI_FIRST_FRAME, USB_COMMANDS,
-            UsbCommand,
-        },
-        staging::DUCKY_STAGING,
+    sys::bus::{
+        APP_EVENTS, AppEvent, DUCKY_ABORT, DUCKY_STREAM, DuckyStreamMsg, LED_COMMANDS, LedCommand,
+        UI_FIRST_FRAME, USB_COMMANDS, UsbCommand,
     },
     hal::{board::UsbOtgResources, led::Rgb},
     modules::usb::{
@@ -21,6 +18,7 @@ use embassy_futures::{
 use embassy_time::{Duration, Timer};
 use embassy_usb::class::hid::HidWriter;
 use esp_hal::otg_fs::asynch::Driver as OtgDriver;
+use heapless::Vec;
 
 async fn send_ducky_event<'d>(
     writer: &mut HidWriter<'d, OtgDriver<'d>, 8>,
@@ -98,8 +96,28 @@ pub async fn usb_hid_task(usb_res: UsbOtgResources) {
                 Some(c) => c,
                 None => USB_COMMANDS.receive().await,
             };
-            let (lines, total_events): (u16, usize) = match cmd {
-                UsbCommand::Abort => continue,
+            if matches!(cmd, UsbCommand::Abort) {
+                DUCKY_ABORT.signal(());
+                while DUCKY_STREAM.try_receive().is_ok() {}
+                continue;
+            }
+
+            let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
+                r: 0,
+                g: 220,
+                b: 32,
+            }));
+            let mut lines: u16 = 0;
+            let mut reports: u32 = 0;
+            let mut aborted = false;
+
+            let _ = APP_EVENTS.try_send(AppEvent::UsbProgress {
+                lines,
+                reports,
+                running: true,
+            });
+
+            match cmd {
                 UsbCommand::RunQuickTest => {
                     const QUICK_LINES: [&str; 3] = [
                         "DELAY 300",
@@ -107,57 +125,60 @@ pub async fn usb_hid_task(usb_res: UsbOtgResources) {
                         "ENTER",
                     ];
                     let mut parser = DuckyParser::new();
-                    let mut slot = DUCKY_STAGING.lock().await;
-                    slot.clear();
-                    let mut count: u16 = 0;
-                    for line in QUICK_LINES {
-                        if parser
-                            .parse_line_with(line, |ev| {
-                                let _ = slot.push(ev);
-                            })
-                            .is_ok()
-                        {
-                            count = count.saturating_add(1);
+                    let mut line_evs: Vec<DuckyEvent, 64> = Vec::new();
+                    'quick: for line in QUICK_LINES {
+                        line_evs.clear();
+                        if parser.parse_line(line, &mut line_evs).is_ok() {
+                            lines = lines.saturating_add(1);
+                            for &ev in &line_evs {
+                                if send_ducky_event(&mut writer, ev, &mut reports).await {
+                                    aborted = true;
+                                    break 'quick;
+                                }
+                            }
                         }
                     }
-                    (count, slot.len())
                 }
-                UsbCommand::RunStaged { lines } => {
-                    let len = DUCKY_STAGING.lock().await.len();
-                    (lines, len)
+                UsbCommand::RunStream => {
+                    let mut ev_idx: u32 = 0;
+                    loop {
+                        match select(DUCKY_STREAM.receive(), USB_COMMANDS.receive()).await {
+                            Either::First(DuckyStreamMsg::Event(ev)) => {
+                                if send_ducky_event(&mut writer, ev, &mut reports).await {
+                                    aborted = true;
+                                    break;
+                                }
+                                ev_idx = ev_idx.wrapping_add(1);
+                                if ev_idx & 7 == 7 {
+                                    let _ = APP_EVENTS.try_send(AppEvent::UsbProgress {
+                                        lines,
+                                        reports,
+                                        running: true,
+                                    });
+                                }
+                            }
+                            Either::First(DuckyStreamMsg::LineDone) => {
+                                lines = lines.saturating_add(1);
+                            }
+                            Either::First(DuckyStreamMsg::EndOfScript) => {
+                                break;
+                            }
+                            Either::Second(next_cmd) => {
+                                if !matches!(next_cmd, UsbCommand::Abort) {
+                                    pending = Some(next_cmd);
+                                }
+                                aborted = true;
+                                break;
+                            }
+                        }
+                    }
+                    if aborted {
+                        DUCKY_ABORT.signal(());
+                        while DUCKY_STREAM.try_receive().is_ok() {}
+                    }
                 }
-            };
-
-            let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
-                r: 0,
-                g: 220,
-                b: 32,
-            }));
-            let mut reports: u32 = 0;
-            let _ = APP_EVENTS.try_send(AppEvent::UsbProgress {
-                lines,
-                reports,
-                running: true,
-            });
-
-            let mut aborted = false;
-            for idx in 0..total_events {
-                let Some(ev) = DUCKY_STAGING.lock().await.get(idx).copied() else {
-                    break;
-                };
-                if send_ducky_event(&mut writer, ev, &mut reports).await {
-                    aborted = true;
-                    break;
-                }
-                if idx & 7 == 7 {
-                    let _ = APP_EVENTS.try_send(AppEvent::UsbProgress {
-                        lines,
-                        reports,
-                        running: true,
-                    });
-                }
+                UsbCommand::Abort => {}
             }
-            DUCKY_STAGING.lock().await.clear();
 
             if aborted {
                 let release = async {

@@ -1248,6 +1248,8 @@ impl DashboardState {
                         "[SEL: TX RF  BACK: Dir]"
                     } else if matches_ext(self.file_preview.name.as_str(), "IR") {
                         "[SEL: TX IR  BACK: Dir]"
+                    } else if matches_ext(self.file_preview.name.as_str(), "NFC") {
+                        "[SEL: Write  HOLD: Emulate  BACK: Dir]"
                     } else if matches_ext(self.file_preview.name.as_str(), "TXT") {
                         "[SEL: Run HID  BACK: Dir]"
                     } else {

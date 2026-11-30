@@ -11,6 +11,7 @@ use crate::{
         ir::protocols::IrFrame,
         nfc::protocols::NfcDeviceType,
         rf::{cc1101::ModulationProfile, protocols::DecodedSubGhz},
+        usb::ducky::DuckyEvent,
         wifi::scan::WifiApRecord,
     },
     storage::flipper_fs::DeviceConfig,
@@ -79,6 +80,8 @@ pub struct IrTelemetry {
 #[derive(Clone, Copy, Debug)]
 pub enum NfcCommand {
     StartPoll { dump: bool },
+    StartWrite,
+    StartEmulate,
     StopPoll,
     PowerDown,
 }
@@ -101,8 +104,15 @@ pub enum BleCommand {
 #[derive(Clone, Copy, Debug)]
 pub enum UsbCommand {
     RunQuickTest,
-    RunStaged { lines: u16 },
+    RunStream,
     Abort,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum DuckyStreamMsg {
+    Event(DuckyEvent),
+    LineDone,
+    EndOfScript,
 }
 
 #[derive(Clone, Debug)]
@@ -137,6 +147,11 @@ pub enum StorageCommand {
         frame: Option<IrFrame>,
     },
     SaveNfcCapture,
+    LoadNfcForAction {
+        path: String<128>,
+        filename: String<64>,
+        emulate: bool,
+    },
     SaveConfig(DeviceConfig),
 }
 
@@ -205,6 +220,8 @@ pub static NFC_COMMANDS: Channel<CriticalSectionRawMutex, NfcCommand, 4> = Chann
 pub static WIFI_COMMANDS: Channel<CriticalSectionRawMutex, WifiCommand, 8> = Channel::new();
 pub static BLE_COMMANDS: Channel<CriticalSectionRawMutex, BleCommand, 8> = Channel::new();
 pub static USB_COMMANDS: Channel<CriticalSectionRawMutex, UsbCommand, 8> = Channel::new();
+pub static DUCKY_STREAM: Channel<CriticalSectionRawMutex, DuckyStreamMsg, 32> = Channel::new();
+pub static DUCKY_ABORT: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 pub static STORAGE_COMMANDS: Channel<CriticalSectionRawMutex, StorageCommand, 8> = Channel::new();
 pub static SD_STATUS: Signal<CriticalSectionRawMutex, bool> = Signal::new();
 pub static APP_EVENTS: Channel<CriticalSectionRawMutex, AppEvent, 32> = Channel::new();

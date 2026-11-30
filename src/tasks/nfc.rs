@@ -1,4 +1,4 @@
-//! PN532 I2C NFC task: tag detection, MIFARE/NTAG dump, and runtime I2C0 recovery.
+//! PN532 I2C NFC task: full 1K/4K/NTAG216 dump, write/clone, TgInitAsTarget emulate, and I2C recovery.
 
 use crate::{
     sys::{
@@ -6,7 +6,7 @@ use crate::{
             APP_EVENTS, AppEvent, LED_COMMANDS, LedCommand, NFC_COMMANDS, NFC_SLEEP_DONE,
             NfcCommand,
         },
-        staging::NFC_SAVE_STAGING,
+        staging::{NFC_CUSTOM_KEYS, NFC_SAVE_STAGING},
     },
     hal::{
         board::{Pn532Device, recover_i2c0_runtime},
@@ -14,17 +14,20 @@ use crate::{
     },
     modules::nfc::{
         pn532::Pn532,
-        protocols::{NfcDump, classify_iso14443a},
+        protocols::{NfcDeviceType, NfcDump, classify_iso14443a},
     },
 };
 use embassy_futures::select::{Either, select};
 use embassy_time::{Duration, Timer};
 use esp_println::println;
+use heapless::Vec;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NfcMode {
     Idle,
     Poll { dump: bool },
+    Write,
+    Emulate,
 }
 
 async fn probe_and_configure_pn532(pn532: &mut Pn532) -> Option<(u8, u8)> {
@@ -92,6 +95,44 @@ pub async fn nfc_task(dev: Pn532Device) {
                     }));
                     mode = NfcMode::Poll { dump };
                 }
+                NfcCommand::StartWrite => {
+                    if fw_info.is_none() || pn532.sam_configuration().await.is_err() {
+                        fw_info = probe_and_configure_pn532(&mut pn532).await;
+                    }
+                    armed = fw_info.is_some() && pn532.start_passive_target_detection().await.is_ok();
+                    idle_ticks = 0;
+                    let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
+                        r: 255,
+                        g: 64,
+                        b: 0,
+                    }));
+                    mode = NfcMode::Write;
+                }
+                NfcCommand::StartEmulate => {
+                    if fw_info.is_none() || pn532.sam_configuration().await.is_err() {
+                        fw_info = probe_and_configure_pn532(&mut pn532).await;
+                    }
+                    let emu_params = {
+                        let guard = NFC_SAVE_STAGING.lock().await;
+                        guard
+                            .as_ref()
+                            .map(|d| (d.uid.clone(), d.atqa, d.sak))
+                    };
+                    if let Some((uid, atqa, sak)) = emu_params
+                        && fw_info.is_some()
+                        && pn532.start_emulate_iso14443a(&uid, atqa, sak).await.is_ok()
+                    {
+                        let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
+                            r: 180,
+                            g: 0,
+                            b: 255,
+                        }));
+                        let _ = APP_EVENTS.try_send(AppEvent::SavedFile("NFC EMU ON"));
+                        mode = NfcMode::Emulate;
+                    } else {
+                        let _ = APP_EVENTS.try_send(AppEvent::SavedFile("EMU FAIL"));
+                    }
+                }
                 NfcCommand::StopPoll => {
                     armed = false;
                     let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
@@ -102,13 +143,37 @@ pub async fn nfc_task(dev: Pn532Device) {
                     NFC_SLEEP_DONE.signal(());
                 }
             },
-            NfcMode::Poll { dump } => {
+            NfcMode::Emulate => match select(NFC_COMMANDS.receive(), Timer::after(Duration::from_millis(250))).await {
+                Either::First(cmd) => match cmd {
+                    NfcCommand::StopPoll => {
+                        let _ = pn532.sam_configuration().await;
+                        let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
+                        mode = NfcMode::Idle;
+                    }
+                    NfcCommand::PowerDown => {
+                        let _ = pn532.power_down().await;
+                        NFC_SLEEP_DONE.signal(());
+                        mode = NfcMode::Idle;
+                    }
+                    other => {
+                        let _ = NFC_COMMANDS.try_send(other);
+                        mode = NfcMode::Idle;
+                    }
+                },
+                Either::Second(()) => {}
+            },
+            NfcMode::Poll { .. } | NfcMode::Write => {
                 if !armed {
                     match select(NFC_COMMANDS.receive(), Timer::after(Duration::from_millis(250)))
                         .await
                     {
                         Either::First(cmd) => match cmd {
                             NfcCommand::StartPoll { dump: d } => mode = NfcMode::Poll { dump: d },
+                            NfcCommand::StartWrite => mode = NfcMode::Write,
+                            NfcCommand::StartEmulate => {
+                                let _ = NFC_COMMANDS.try_send(NfcCommand::StartEmulate);
+                                mode = NfcMode::Idle;
+                            }
                             NfcCommand::StopPoll => {
                                 let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
                                 mode = NfcMode::Idle;
@@ -149,6 +214,17 @@ pub async fn nfc_task(dev: Pn532Device) {
                             idle_ticks = 0;
                             mode = NfcMode::Poll { dump: d };
                         }
+                        NfcCommand::StartWrite => {
+                            armed = fw_info.is_some()
+                                && pn532.start_passive_target_detection().await.is_ok();
+                            idle_ticks = 0;
+                            mode = NfcMode::Write;
+                        }
+                        NfcCommand::StartEmulate => {
+                            armed = false;
+                            let _ = NFC_COMMANDS.try_send(NfcCommand::StartEmulate);
+                            mode = NfcMode::Idle;
+                        }
                         NfcCommand::StopPoll => {
                             armed = false;
                             let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
@@ -166,36 +242,91 @@ pub async fn nfc_task(dev: Pn532Device) {
                         if ready {
                             armed = false;
                             if let Ok(Some(tag)) = pn532.read_detected_passive_target().await {
-                                let atqa = tag.atqa;
-                                let sak = tag.sak;
-                                let tag_dump = if dump {
-                                    pn532.dump_tag(&tag).await
-                                } else {
-                                    let dev_type = classify_iso14443a(atqa, sak, None);
-                                    NfcDump::new(dev_type, tag.uid, atqa, sak)
-                                };
-                                let blocks = tag_dump.blocks.len() as u16;
-                                let pages = tag_dump.pages.len() as u16;
-                                let device_type = tag_dump.device_type;
-                                let uid = tag_dump.uid.clone();
-                                {
-                                    let mut slot = NFC_SAVE_STAGING.lock().await;
-                                    *slot = Some(tag_dump);
+                                let custom_keys = NFC_CUSTOM_KEYS.lock().await;
+                                match mode {
+                                    NfcMode::Poll { dump } => {
+                                        let mut slot = NFC_SAVE_STAGING.lock().await;
+                                        let out = slot.get_or_insert_with(|| {
+                                            NfcDump::new(
+                                                NfcDeviceType::Iso14443a,
+                                                Vec::new(),
+                                                [0, 0],
+                                                0,
+                                            )
+                                        });
+                                        if dump {
+                                            pn532.dump_tag_into(&tag, &custom_keys, out).await;
+                                        } else {
+                                            let dev_type =
+                                                classify_iso14443a(tag.atqa, tag.sak, None);
+                                            out.device_type = dev_type;
+                                            out.uid.clear();
+                                            let _ = out.uid.extend_from_slice(&tag.uid);
+                                            out.atqa = tag.atqa;
+                                            out.sak = tag.sak;
+                                            out.blocks.clear();
+                                            out.pages.clear();
+                                        }
+                                        let blocks = out.blocks.len() as u16;
+                                        let pages = out.pages.len() as u16;
+                                        let device_type = out.device_type;
+                                        let uid = out.uid.clone();
+                                        let atqa = out.atqa;
+                                        let sak = out.sak;
+                                        drop(slot);
+                                        drop(custom_keys);
+
+                                        let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(
+                                            Rgb {
+                                                r: 0,
+                                                g: 220,
+                                                b: 48,
+                                            },
+                                        ));
+                                        let _ = APP_EVENTS.try_send(AppEvent::NfcTag {
+                                            device_type,
+                                            uid,
+                                            atqa,
+                                            sak,
+                                            blocks,
+                                            pages,
+                                        });
+                                        mode = NfcMode::Idle;
+                                    }
+                                    NfcMode::Write => {
+                                        let slot = NFC_SAVE_STAGING.lock().await;
+                                        let written = if let Some(dump_ref) = slot.as_ref() {
+                                            let (w, _s) = pn532
+                                                .write_dump(&tag, dump_ref, &custom_keys)
+                                                .await;
+                                            w
+                                        } else {
+                                            0
+                                        };
+                                        drop(slot);
+                                        drop(custom_keys);
+                                        let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(
+                                            if written > 0 {
+                                                Rgb {
+                                                    r: 0,
+                                                    g: 220,
+                                                    b: 48,
+                                                }
+                                            } else {
+                                                Rgb { r: 220, g: 0, b: 0 }
+                                            },
+                                        ));
+                                        let _ = APP_EVENTS.try_send(AppEvent::SavedFile(
+                                            if written > 0 {
+                                                "NFC WRITTEN"
+                                            } else {
+                                                "WRITE FAIL"
+                                            },
+                                        ));
+                                        mode = NfcMode::Idle;
+                                    }
+                                    _ => {}
                                 }
-                                let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
-                                    r: 0,
-                                    g: 220,
-                                    b: 48,
-                                }));
-                                let _ = APP_EVENTS.try_send(AppEvent::NfcTag {
-                                    device_type,
-                                    uid,
-                                    atqa,
-                                    sak,
-                                    blocks,
-                                    pages,
-                                });
-                                mode = NfcMode::Idle;
                             } else {
                                 Timer::after(Duration::from_millis(20)).await;
                                 armed = pn532.start_passive_target_detection().await.is_ok();
@@ -203,7 +334,6 @@ pub async fn nfc_task(dev: Pn532Device) {
                             }
                         } else {
                             idle_ticks = idle_ticks.saturating_add(1);
-                            // Refresh InListPassiveTarget after ~900 ms idle (matching SAM 1s timeout).
                             if idle_ticks >= 60 {
                                 idle_ticks = 0;
                                 armed = pn532.start_passive_target_detection().await.is_ok();

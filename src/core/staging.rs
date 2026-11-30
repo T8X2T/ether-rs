@@ -4,9 +4,11 @@ use crate::{
     hal::display::STRIP_BUF_BYTES,
     modules::{
         ir::rmt_ir::MAX_IR_TIMINGS, nfc::protocols::NfcDump, rf::rmt_subghz::MAX_PULSE_TIMINGS,
-        usb::ducky::DuckyEvent,
     },
-    storage::{flipper_fs::FilePreview, sd_browser::DirPage},
+    storage::{
+        flipper_fs::{FilePreview, MAX_CUSTOM_MIFARE_KEYS},
+        sd_browser::DirPage,
+    },
     ui::dashboard::DashboardState,
 };
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, mutex::Mutex};
@@ -30,5 +32,5 @@ pub static SUB_SAVE_STAGING: Mutex<CriticalSectionRawMutex, Vec<i32, MAX_PULSE_T
 pub static IR_RAW_STAGING: Mutex<CriticalSectionRawMutex, Vec<i32, MAX_IR_TIMINGS>> =
     Mutex::new(Vec::new());
 pub static NFC_SAVE_STAGING: Mutex<CriticalSectionRawMutex, Option<NfcDump>> = Mutex::new(None);
-pub static DUCKY_STAGING: Mutex<CriticalSectionRawMutex, Vec<DuckyEvent, 512>> =
+pub static NFC_CUSTOM_KEYS: Mutex<CriticalSectionRawMutex, Vec<[u8; 6], MAX_CUSTOM_MIFARE_KEYS>> =
     Mutex::new(Vec::new());

@@ -3,11 +3,12 @@
 use crate::{
     sys::{
         bus::{
-            APP_EVENTS, AppEvent, IR_COMMANDS, IrCommand, LED_CONFIG_READY, RF_COMMANDS, RfCommand,
+            APP_EVENTS, AppEvent, DUCKY_ABORT, DUCKY_STREAM, DuckyStreamMsg, IR_COMMANDS,
+            IrCommand, LED_CONFIG_READY, NFC_COMMANDS, NfcCommand, RF_COMMANDS, RfCommand,
             SD_STATUS, STORAGE_COMMANDS, StorageCommand, UI_CONFIG_READY, USB_COMMANDS, UsbCommand,
         },
         staging::{
-            DIR_PAGE_STAGING, DUCKY_STAGING, FILE_PREVIEW_STAGING, IR_RAW_STAGING,
+            DIR_PAGE_STAGING, FILE_PREVIEW_STAGING, IR_RAW_STAGING, NFC_CUSTOM_KEYS,
             NFC_SAVE_STAGING, RF_TX_STAGING, SUB_SAVE_STAGING,
         },
     },
@@ -17,10 +18,12 @@ use crate::{
     },
     modules::{
         ir::protocols::IrFrame,
+        nfc::protocols::{NfcDeviceType, NfcDump},
         rf::{
             cc1101::ModulationProfile,
             protocols::{DecodedSubGhz, encode_ook},
         },
+        usb::ducky::{DuckyEvent, DuckyParser},
     },
     storage::{
         flipper_fs::{DeviceConfig, FilePreview, StorageManager, folder_for_path_and_name},
@@ -28,6 +31,7 @@ use crate::{
     },
 };
 use core::fmt::Write as _;
+use embassy_futures::select::{Either, select};
 use embassy_time::{Duration, Timer};
 use esp_println::println;
 use heapless::{String, Vec};
@@ -61,6 +65,10 @@ pub async fn storage_task(dev: SdCardDevice) {
                 SD_STATUS.signal(true);
                 let _ = APP_EVENTS.try_send(AppEvent::SdCapacity(cap));
                 let cfg = storage.load_config().unwrap_or_default();
+                {
+                    let mut keys = NFC_CUSTOM_KEYS.lock().await;
+                    let _ = storage.load_custom_mifare_keys(&mut keys);
+                }
                 LED_CONFIG_READY.signal(cfg);
                 UI_CONFIG_READY.signal(cfg);
             }
@@ -96,6 +104,10 @@ pub async fn storage_task(dev: SdCardDevice) {
                     let _ = APP_EVENTS.try_send(AppEvent::SdCapacity(cap));
                     if let Ok(cfg) = storage.load_config() {
                         let _ = APP_EVENTS.try_send(AppEvent::ConfigLoaded(cfg));
+                    }
+                    {
+                        let mut keys = NFC_CUSTOM_KEYS.lock().await;
+                        let _ = storage.load_custom_mifare_keys(&mut keys);
                     }
                 } else {
                     println!("[sd] refresh fail");
@@ -200,28 +212,99 @@ pub async fn storage_task(dev: SdCardDevice) {
                 }
             }
             StorageCommand::LoadDuckyForHid { path, filename } => {
-                let res = {
-                    let mut slot = DUCKY_STAGING.lock().await;
-                    slot.clear();
-                    let _gate = SPI_TRANSACTION_GATE.lock().await;
-                    set_spi_freq_khz(spi_bus, SPI_FREQ_SD_DATA_KHZ).await;
-                    storage.stream_ducky_at_path(path.as_str(), filename.as_str(), |ev| {
-                        let _ = slot.push(ev);
-                    })
-                };
-                match res {
-                    Ok(lines) => {
-                        println!("[sd] ducky {} lines={}", filename.as_str(), lines);
-                        let _ = USB_COMMANDS.try_send(UsbCommand::RunStaged { lines });
+                DUCKY_ABORT.reset();
+                while DUCKY_STREAM.try_receive().is_ok() {}
+                let _ = USB_COMMANDS.try_send(UsbCommand::RunStream);
+
+                let mut parser = DuckyParser::new();
+                let mut offset: u32 = 0;
+                let mut line_buf: String<160> = String::new();
+                let mut chunk = [0u8; 256];
+                let mut line_events: Vec<DuckyEvent, 64> = Vec::new();
+                let mut aborted = false;
+
+                'stream: loop {
+                    if DUCKY_ABORT.signaled() {
+                        break 'stream;
                     }
-                    Err(_) => {
+                    let read_res = {
+                        let _gate = SPI_TRANSACTION_GATE.lock().await;
+                        set_spi_freq_khz(spi_bus, SPI_FREQ_SD_DATA_KHZ).await;
+                        storage.read_file_chunk_at_offset(
+                            path.as_str(),
+                            filename.as_str(),
+                            offset,
+                            &mut chunk,
+                        )
+                    };
+                    let Ok((n, eof)) = read_res else {
                         println!("[sd] ducky load failed {}", filename.as_str());
-                        let _ = APP_EVENTS.try_send(AppEvent::UsbProgress {
-                            lines: 0,
-                            reports: 0,
-                            running: false,
-                        });
+                        break 'stream;
+                    };
+                    offset = offset.saturating_add(n as u32);
+
+                    for &b in &chunk[..n] {
+                        if b == b'\n' {
+                            line_events.clear();
+                            if parser.parse_line_with(line_buf.as_str(), |ev| {
+                                let _ = line_events.push(ev);
+                            }).is_ok()
+                            {
+                                for &ev in &line_events {
+                                    match select(
+                                        DUCKY_STREAM.send(DuckyStreamMsg::Event(ev)),
+                                        DUCKY_ABORT.wait(),
+                                    )
+                                    .await
+                                    {
+                                        Either::First(()) => {}
+                                        Either::Second(()) => {
+                                            aborted = true;
+                                            break 'stream;
+                                        }
+                                    }
+                                }
+                                let _ = DUCKY_STREAM.try_send(DuckyStreamMsg::LineDone);
+                            }
+                            line_buf.clear();
+                        } else if b != b'\r' {
+                            let _ = line_buf.push(b as char);
+                        }
                     }
+
+                    if eof {
+                        if !line_buf.is_empty() {
+                            line_events.clear();
+                            if parser.parse_line_with(line_buf.as_str(), |ev| {
+                                let _ = line_events.push(ev);
+                            }).is_ok()
+                            {
+                                for &ev in &line_events {
+                                    match select(
+                                        DUCKY_STREAM.send(DuckyStreamMsg::Event(ev)),
+                                        DUCKY_ABORT.wait(),
+                                    )
+                                    .await
+                                    {
+                                        Either::First(()) => {}
+                                        Either::Second(()) => {
+                                            aborted = true;
+                                            break 'stream;
+                                        }
+                                    }
+                                }
+                                let _ = DUCKY_STREAM.try_send(DuckyStreamMsg::LineDone);
+                            }
+                        }
+                        break 'stream;
+                    }
+                }
+                if !aborted {
+                    let _ = select(
+                        DUCKY_STREAM.send(DuckyStreamMsg::EndOfScript),
+                        DUCKY_ABORT.wait(),
+                    )
+                    .await;
                 }
             }
             StorageCommand::SaveSubCapture { freq_hz, decoded } => {
@@ -284,6 +367,33 @@ pub async fn storage_task(dev: SdCardDevice) {
                 if saved.is_ok() {
                     println!("[sd] saved {}", fname.as_str());
                     let _ = APP_EVENTS.try_send(AppEvent::SavedFile("SAVED .NFC"));
+                }
+            }
+            StorageCommand::LoadNfcForAction {
+                path,
+                filename,
+                emulate,
+            } => {
+                let mut slot = NFC_SAVE_STAGING.lock().await;
+                let out = slot.get_or_insert_with(|| {
+                    NfcDump::new(NfcDeviceType::Iso14443a, Vec::new(), [0, 0], 0)
+                });
+                let ok = {
+                    let _gate = SPI_TRANSACTION_GATE.lock().await;
+                    set_spi_freq_khz(spi_bus, SPI_FREQ_SD_DATA_KHZ).await;
+                    storage
+                        .load_nfc_at_path_into(path.as_str(), filename.as_str(), out)
+                        .is_ok()
+                };
+                drop(slot);
+                if ok {
+                    let _ = NFC_COMMANDS.try_send(if emulate {
+                        NfcCommand::StartEmulate
+                    } else {
+                        NfcCommand::StartWrite
+                    });
+                } else {
+                    let _ = APP_EVENTS.try_send(AppEvent::SavedFile("LOAD NFC ERR"));
                 }
             }
             StorageCommand::SaveConfig(cfg) => {

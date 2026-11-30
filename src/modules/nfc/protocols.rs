@@ -37,6 +37,8 @@ pub const CMD_POWERDOWN: u8 = 0x16;
 #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
 pub const CMD_INDATAEXCHANGE: u8 = 0x40;
 pub const CMD_INLISTPASSIVETARGET: u8 = 0x4A;
+#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
+pub const CMD_TGINITASTARGET: u8 = 0x8C;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FirmwareVersion {
@@ -221,6 +223,47 @@ impl NfcDeviceType {
             _ => 0,
         }
     }
+
+    pub const fn mifare_sector_count(self) -> u8 {
+        match self {
+            Self::MifareClassic1K => 16,
+            Self::MifareClassic4K => 40,
+            _ => 0,
+        }
+    }
+}
+
+/// Returns `(first_block, block_count)` for a MIFARE Classic 1K/4K sector.
+/// Sectors `0..32` have 4 blocks each; sectors `32..40` (4K) have 16 blocks each.
+pub const fn mifare_sector_layout(sector: u8) -> (u8, u8) {
+    if sector < 32 {
+        (sector * 4, 4)
+    } else {
+        (128 + (sector - 32) * 16, 16)
+    }
+}
+
+/// Returns `true` if `block` is a safe writable MIFARE Classic data block
+/// (skips block 0 manufacturer UID and every sector trailer block).
+pub const fn is_writable_mifare_block(block: u8) -> bool {
+    if block == 0 {
+        return false;
+    }
+    if block < 128 {
+        (block % 4) != 3
+    } else {
+        ((block - 128) % 16) != 15
+    }
+}
+
+/// Returns `true` if `page` is a safe writable NTAG/Ultralight user page
+/// (skips pages 0..4 UID/lock/CC and the final 5 configuration/lock/password pages).
+pub const fn is_writable_ntag_page(dev_type: NfcDeviceType, page: u8) -> bool {
+    let total = dev_type.ntag_page_count();
+    if total <= 9 {
+        return false;
+    }
+    page >= 4 && page < total.saturating_sub(5)
 }
 
 #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
@@ -244,8 +287,8 @@ pub struct NfcDump {
     pub uid: Vec<u8, 10>,
     pub atqa: [u8; 2],
     pub sak: u8,
-    pub blocks: Vec<[u8; 16], 64>,
-    pub pages: Vec<[u8; 4], 45>,
+    pub blocks: Vec<[u8; 16], 256>,
+    pub pages: Vec<[u8; 4], 231>,
 }
 
 impl NfcDump {
@@ -335,5 +378,30 @@ mod tests {
 
         // Empty target count
         assert_eq!(parse_in_list_passive_target(&[0x00]), Ok(None));
+    }
+
+    #[test]
+    fn mifare_4k_sector_layout_and_write_safety_guards() {
+        assert_eq!(NfcDeviceType::MifareClassic1K.mifare_sector_count(), 16);
+        assert_eq!(NfcDeviceType::MifareClassic4K.mifare_sector_count(), 40);
+        assert_eq!(mifare_sector_layout(0), (0, 4));
+        assert_eq!(mifare_sector_layout(31), (124, 4));
+        assert_eq!(mifare_sector_layout(32), (128, 16));
+        assert_eq!(mifare_sector_layout(39), (240, 16));
+
+        // Block 0 (manufacturer) and sector trailers (3, 7, ..., 127, 143, ..., 255) are protected.
+        assert!(!is_writable_mifare_block(0));
+        assert!(is_writable_mifare_block(1));
+        assert!(!is_writable_mifare_block(3));
+        assert!(!is_writable_mifare_block(127));
+        assert!(is_writable_mifare_block(128));
+        assert!(!is_writable_mifare_block(143));
+        assert!(!is_writable_mifare_block(255));
+
+        // NTAG user pages skip 0..4 and last 5 config/lock pages.
+        assert!(!is_writable_ntag_page(NfcDeviceType::Ntag215, 3));
+        assert!(is_writable_ntag_page(NfcDeviceType::Ntag215, 4));
+        assert!(is_writable_ntag_page(NfcDeviceType::Ntag215, 129));
+        assert!(!is_writable_ntag_page(NfcDeviceType::Ntag215, 130));
     }
 }
