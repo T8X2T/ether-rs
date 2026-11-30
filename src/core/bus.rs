@@ -1,0 +1,259 @@
+//! Shared IPC command/telemetry types, channels, signals, and RMT CH0 borrow helpers.
+
+use crate::{
+    hal::{
+        input::InputEvent,
+        led::{LedBrightness, LedColor, Rgb},
+        power::BatteryTelemetry,
+    },
+    modules::{
+        ble::advert::BleScanRecord,
+        ir::protocols::IrFrame,
+        nfc::protocols::NfcDeviceType,
+        rf::protocols::DecodedSubGhz,
+        wifi::scan::WifiApRecord,
+    },
+    storage::flipper_fs::DeviceConfig,
+};
+use embassy_sync::{
+    blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel, mutex::Mutex, signal::Signal,
+};
+use embassy_time::Duration;
+use esp_hal::{Async, rmt::ChannelCreator};
+use heapless::{String, Vec};
+
+#[derive(Clone, Copy, Debug)]
+pub enum LedCommand {
+    SetUser {
+        color: LedColor,
+        brightness: LedBrightness,
+    },
+    SetOverride(Rgb),
+    RestoreUser,
+    ReleaseForTx,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum RfCommand {
+    SetFreq(f64),
+    StartRx,
+    StartAnalyzer,
+    StopRx,
+    TransmitRaw,
+    TransmitTempFreq(f64),
+    Sleep,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum RfTelemetry {
+    Sniffed {
+        rssi_dbm: i16,
+        pulse_count: u32,
+        decoded: Option<DecodedSubGhz>,
+    },
+    AnalyzerSweep {
+        rssi: [i16; 7],
+        peak_idx: usize,
+        peak_dbm: i16,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum IrCommand {
+    StartRx,
+    StopRx,
+    StartTvBGone,
+    SendFrame(IrFrame),
+    SendRaw { freq_hz: u32 },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct IrTelemetry {
+    pub frame: Option<IrFrame>,
+    pub raw_pulses: u16,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum NfcCommand {
+    StartPoll { dump: bool },
+    StopPoll,
+    PowerDown,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum WifiCommand {
+    StartScan { hop_all: bool },
+    SetHopMode(bool),
+    StopScan,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum BleCommand {
+    StartScan,
+    StartAdvertIBeacon,
+    StartAdvertSwiftPair,
+    Stop,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum UsbCommand {
+    RunQuickTest,
+    RunStaged { lines: u16 },
+    Abort,
+}
+
+#[derive(Clone, Debug)]
+pub enum StorageCommand {
+    MountRefresh,
+    ListPath {
+        path: String<128>,
+        page: usize,
+    },
+    InspectPath {
+        path: String<128>,
+        filename: String<64>,
+    },
+    LoadSubForTx {
+        path: String<128>,
+        filename: String<64>,
+    },
+    LoadIrForTx {
+        path: String<128>,
+        filename: String<64>,
+    },
+    LoadDuckyForHid {
+        path: String<128>,
+        filename: String<64>,
+    },
+    SaveSubCapture {
+        freq_hz: u32,
+        decoded: Option<DecodedSubGhz>,
+    },
+    SaveIrCapture {
+        frame: Option<IrFrame>,
+    },
+    SaveNfcCapture,
+    SaveConfig(DeviceConfig),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum PowerCommand {
+    SetOtg(bool),
+}
+
+#[derive(Clone, Debug)]
+pub enum AppEvent {
+    DirReady,
+    PreviewReady,
+    SdCapacity(u64),
+    ConfigLoaded(DeviceConfig),
+    SavedFile(&'static str),
+    TvBGoneProgress {
+        sent: u8,
+        total: u8,
+        proto: &'static str,
+        done: bool,
+    },
+    NfcStatus {
+        ok: bool,
+        ver: u8,
+        rev: u8,
+        irq_low: bool,
+    },
+    NfcTag {
+        device_type: NfcDeviceType,
+        uid: Vec<u8, 10>,
+        atqa: [u8; 2],
+        sak: u8,
+        blocks: u16,
+        pages: u16,
+    },
+    WifiAp(WifiApRecord),
+    BleDevice(BleScanRecord),
+    BleAdvertTick,
+    UsbProgress {
+        lines: u16,
+        reports: u32,
+        running: bool,
+    },
+}
+
+pub struct SendCh0(pub ChannelCreator<Async, 0>);
+unsafe impl Send for SendCh0 {}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RmtBorrowState {
+    Idle,
+    Requested,
+    Granted,
+}
+
+pub static INPUT_EVENTS: Channel<CriticalSectionRawMutex, InputEvent, 16> = Channel::new();
+pub static BATTERY_TELEMETRY: Channel<CriticalSectionRawMutex, BatteryTelemetry, 4> =
+    Channel::new();
+pub static POWER_COMMANDS: Channel<CriticalSectionRawMutex, PowerCommand, 4> = Channel::new();
+pub static LED_COMMANDS: Channel<CriticalSectionRawMutex, LedCommand, 4> = Channel::new();
+pub static RF_COMMANDS: Channel<CriticalSectionRawMutex, RfCommand, 8> = Channel::new();
+pub static RF_TELEMETRY: Channel<CriticalSectionRawMutex, RfTelemetry, 8> = Channel::new();
+pub static IR_COMMANDS: Channel<CriticalSectionRawMutex, IrCommand, 8> = Channel::new();
+pub static IR_TELEMETRY: Channel<CriticalSectionRawMutex, IrTelemetry, 4> = Channel::new();
+pub static NFC_COMMANDS: Channel<CriticalSectionRawMutex, NfcCommand, 4> = Channel::new();
+pub static WIFI_COMMANDS: Channel<CriticalSectionRawMutex, WifiCommand, 8> = Channel::new();
+pub static BLE_COMMANDS: Channel<CriticalSectionRawMutex, BleCommand, 8> = Channel::new();
+pub static USB_COMMANDS: Channel<CriticalSectionRawMutex, UsbCommand, 8> = Channel::new();
+pub static STORAGE_COMMANDS: Channel<CriticalSectionRawMutex, StorageCommand, 8> = Channel::new();
+pub static SD_STATUS: Signal<CriticalSectionRawMutex, bool> = Signal::new();
+pub static APP_EVENTS: Channel<CriticalSectionRawMutex, AppEvent, 32> = Channel::new();
+
+pub static RMT_TX_BORROW_GATE: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
+pub static RMT_BORROW_STATE: Mutex<CriticalSectionRawMutex, RmtBorrowState> =
+    Mutex::new(RmtBorrowState::Idle);
+pub static LED_RMT_RELEASED: Signal<CriticalSectionRawMutex, SendCh0> = Signal::new();
+pub static LED_RMT_RETURN: Signal<CriticalSectionRawMutex, SendCh0> = Signal::new();
+
+pub static INPUT_STOP: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+pub static INPUT_STOPPED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+pub static RF_SLEEP_DONE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+pub static NFC_SLEEP_DONE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+pub static SLEEP_READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+pub static UI_FIRST_FRAME: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+pub static LED_CONFIG_READY: Signal<CriticalSectionRawMutex, DeviceConfig> = Signal::new();
+pub static UI_CONFIG_READY: Signal<CriticalSectionRawMutex, DeviceConfig> = Signal::new();
+
+/// Borrows RMT `CH0` from `rgb_led_task` with a 200 ms timeout and race-free cancellation.
+pub async fn acquire_led_ch0() -> Option<ChannelCreator<Async, 0>> {
+    {
+        let mut st = RMT_BORROW_STATE.lock().await;
+        *st = RmtBorrowState::Requested;
+    }
+    LED_RMT_RELEASED.reset();
+    LED_RMT_RETURN.reset();
+    LED_COMMANDS.send(LedCommand::ReleaseForTx).await;
+
+    match embassy_time::with_timeout(Duration::from_millis(200), LED_RMT_RELEASED.wait()).await {
+        Ok(SendCh0(ch0)) => Some(ch0),
+        Err(_) => {
+            let granted = {
+                let mut st = RMT_BORROW_STATE.lock().await;
+                let was_granted = *st == RmtBorrowState::Granted;
+                *st = RmtBorrowState::Idle;
+                was_granted
+            };
+            if granted {
+                let ch0 = LED_RMT_RELEASED.wait().await;
+                LED_RMT_RETURN.signal(ch0);
+            }
+            None
+        }
+    }
+}
+
+/// Returns RMT `CH0` back to `rgb_led_task`.
+pub async fn release_led_ch0(ch0: ChannelCreator<Async, 0>) {
+    {
+        let mut st = RMT_BORROW_STATE.lock().await;
+        *st = RmtBorrowState::Idle;
+    }
+    LED_RMT_RETURN.signal(SendCh0(ch0));
+}

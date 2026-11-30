@@ -21,18 +21,12 @@ use esp_hal::{
     ledc::{LowSpeed, channel::{self as ledc_channel, ChannelHW as _}},
 };
 
-#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
-pub const SCREEN_WIDTH: u16 = 320;
-#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
-pub const SCREEN_HEIGHT: u16 = 170;
-#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
-pub const STRIP_HEIGHT: u16 = 10;
+#[cfg_attr(not(target_arch = "xtensa"), allow(unused_imports))]
+pub use crate::boards::active::{SCREEN_HEIGHT, SCREEN_WIDTH, STRIP_HEIGHT};
+#[cfg(target_arch = "xtensa")]
+use crate::boards::active::{DISPLAY_X_OFFSET as X_OFFSET, DISPLAY_Y_OFFSET as Y_OFFSET};
 #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
 pub const STRIP_BUF_BYTES: usize = SCREEN_WIDTH as usize * STRIP_HEIGHT as usize * 2;
-#[cfg(target_arch = "xtensa")]
-const X_OFFSET: u16 = 0;
-#[cfg(target_arch = "xtensa")]
-const Y_OFFSET: u16 = 35;
 
 /// Discrete display backlight brightness levels mapped with a gamma ~2.2 curve (8-bit LEDC PWM).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

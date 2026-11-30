@@ -1,8 +1,7 @@
+use crate::boards::active::BATTERY_DESIGN_CAPACITY_MAH;
 use crate::hal::board::{BQ25896_I2C_ADDR, BQ27220_I2C_ADDR, PowerGaugeDevices, SharedI2cBus};
 use embassy_time::{Duration, Timer};
 use embedded_hal_async::i2c::I2c as AsyncI2c;
-
-pub const BATTERY_DESIGN_CAPACITY_MAH: u16 = 1300;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChargeState {

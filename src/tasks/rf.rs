@@ -1,0 +1,228 @@
+//! Priority-2 Sub-GHz RF task: CC1101 + RMT OOK capture, analyzer sweep, and borrowed-CH0 TX.
+
+use crate::{
+    sys::{
+        bus::{
+            LED_COMMANDS, LedCommand, RF_COMMANDS, RF_SLEEP_DONE, RF_TELEMETRY, RMT_TX_BORROW_GATE,
+            RfCommand, RfTelemetry, acquire_led_ch0, release_led_ch0,
+        },
+        staging::{RF_TX_STAGING, SUB_SAVE_STAGING},
+    },
+    hal::led::Rgb,
+    modules::rf::{
+        cc1101::{Cc1101, ISM_SCAN_FREQS_MHZ, ModulationProfile},
+        protocols::decode_ook,
+        rmt_subghz::{MAX_PULSE_TIMINGS, RmtSubGhz},
+    },
+};
+use embassy_futures::select::{Either, select};
+use embassy_time::{Duration, Timer};
+use heapless::Vec;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RfMode {
+    Idle,
+    Rx,
+    Analyzer,
+}
+
+#[embassy_executor::task]
+pub async fn rf_task(mut radio: Cc1101, mut rmt_rf: RmtSubGhz) {
+    let _ = radio.reset().await;
+    let _ = radio.read_part_version().await;
+    let _ = radio.configure_profile(ModulationProfile::Ook650Khz).await;
+    let mut active_freq_mhz: f64 = 433.92;
+    let _ = radio.set_frequency_mhz(active_freq_mhz).await;
+
+    let mut mode = RfMode::Idle;
+    let mut total_pulses: u32 = 0;
+    let mut pulse_buf: Vec<i32, MAX_PULSE_TIMINGS> = Vec::new();
+
+    loop {
+        match mode {
+            RfMode::Rx => match select(RF_COMMANDS.receive(), rmt_rf.capture_pulses(&mut pulse_buf)).await {
+                Either::First(cmd) => {
+                    mode = handle_rf_cmd(&mut radio, &mut rmt_rf, &mut active_freq_mhz, cmd, mode)
+                        .await;
+                }
+                Either::Second(count) => {
+                    if count > 0 {
+                        total_pulses = total_pulses.saturating_add(count as u32);
+                        let rssi_dbm = radio.rssi_dbm().await.unwrap_or(-120);
+                        let decoded = decode_ook(&pulse_buf);
+                        {
+                            let mut tx_buf = RF_TX_STAGING.lock().await;
+                            tx_buf.clear();
+                            let _ = tx_buf.extend_from_slice(&pulse_buf);
+                        }
+                        {
+                            let mut save_buf = SUB_SAVE_STAGING.lock().await;
+                            save_buf.clear();
+                            let _ = save_buf.extend_from_slice(&pulse_buf);
+                        }
+                        let _ = RF_TELEMETRY.try_send(RfTelemetry::Sniffed {
+                            rssi_dbm,
+                            pulse_count: total_pulses,
+                            decoded,
+                        });
+                    }
+                }
+            },
+            RfMode::Analyzer => {
+                match select(
+                    RF_COMMANDS.receive(),
+                    Timer::after(Duration::from_millis(20)),
+                )
+                .await
+                {
+                    Either::First(cmd) => {
+                        mode = handle_rf_cmd(
+                            &mut radio,
+                            &mut rmt_rf,
+                            &mut active_freq_mhz,
+                            cmd,
+                            mode,
+                        )
+                        .await;
+                    }
+                    Either::Second(()) => {
+                        let mut rssi = [-120i16; 7];
+                        let mut peak_idx = 0usize;
+                        let mut peak_dbm = -128i16;
+                        for (i, &freq) in ISM_SCAN_FREQS_MHZ.iter().enumerate() {
+                            if !RF_COMMANDS.is_empty() {
+                                break;
+                            }
+                            if radio.set_frequency_mhz(freq).await.is_ok()
+                                && radio.enter_rx().await.is_ok()
+                            {
+                                Timer::after(Duration::from_millis(4)).await;
+                                let val = radio.rssi_dbm().await.unwrap_or(-120);
+                                rssi[i] = val;
+                                if val > peak_dbm {
+                                    peak_dbm = val;
+                                    peak_idx = i;
+                                }
+                            }
+                        }
+                        let _ = RF_TELEMETRY.try_send(RfTelemetry::AnalyzerSweep {
+                            rssi,
+                            peak_idx,
+                            peak_dbm,
+                        });
+                    }
+                }
+            }
+            RfMode::Idle => {
+                let cmd = RF_COMMANDS.receive().await;
+                mode =
+                    handle_rf_cmd(&mut radio, &mut rmt_rf, &mut active_freq_mhz, cmd, mode).await;
+            }
+        }
+    }
+}
+
+async fn transmit_ook_borrowed(
+    radio: &mut Cc1101,
+    rmt_rf: &mut RmtSubGhz,
+    tx_freq_mhz: f64,
+    restore_freq_mhz: f64,
+    return_to_rx: bool,
+) {
+    let _tx_gate = RMT_TX_BORROW_GATE.lock().await;
+    let pulses = RF_TX_STAGING.lock().await;
+    if pulses.is_empty() {
+        return;
+    }
+
+    let Some(mut ch0) = acquire_led_ch0().await else {
+        return;
+    };
+
+    let ch6 = rmt_rf.release_rx();
+    if radio.set_frequency_mhz(tx_freq_mhz).await.is_ok() && radio.enter_tx().await.is_ok() {
+        let (_, returned_ch0) = rmt_rf.transmit_with_ch0(ch0, &pulses, 3).await;
+        ch0 = returned_ch0;
+    }
+    drop(pulses);
+
+    let _ = radio.set_frequency_mhz(restore_freq_mhz).await;
+    if return_to_rx {
+        let _ = radio.enter_rx().await;
+    }
+
+    if let Some(ch6) = ch6 {
+        rmt_rf.reattach_rx(ch6);
+    }
+    release_led_ch0(ch0).await;
+}
+
+async fn handle_rf_cmd(
+    radio: &mut Cc1101,
+    rmt_rf: &mut RmtSubGhz,
+    active_freq_mhz: &mut f64,
+    cmd: RfCommand,
+    mode: RfMode,
+) -> RfMode {
+    match cmd {
+        RfCommand::SetFreq(mhz) => {
+            *active_freq_mhz = mhz;
+            let _ = radio.set_frequency_mhz(mhz).await;
+            if mode == RfMode::Rx {
+                let _ = radio.enter_rx().await;
+            }
+            mode
+        }
+        RfCommand::StartRx => {
+            let _ = radio.set_frequency_mhz(*active_freq_mhz).await;
+            let _ = radio.enter_rx().await;
+            let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
+                r: 0,
+                g: 180,
+                b: 255,
+            }));
+            RfMode::Rx
+        }
+        RfCommand::StartAnalyzer => {
+            let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
+                r: 0,
+                g: 180,
+                b: 255,
+            }));
+            RfMode::Analyzer
+        }
+        RfCommand::StopRx => {
+            let _ = radio.set_idle().await;
+            let _ = radio.set_frequency_mhz(*active_freq_mhz).await;
+            let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
+            RfMode::Idle
+        }
+        RfCommand::TransmitRaw => {
+            transmit_ook_borrowed(
+                radio,
+                rmt_rf,
+                *active_freq_mhz,
+                *active_freq_mhz,
+                mode == RfMode::Rx,
+            )
+            .await;
+            mode
+        }
+        RfCommand::TransmitTempFreq(temp_mhz) => {
+            transmit_ook_borrowed(
+                radio,
+                rmt_rf,
+                temp_mhz,
+                *active_freq_mhz,
+                mode == RfMode::Rx,
+            )
+            .await;
+            mode
+        }
+        RfCommand::Sleep => {
+            let _ = radio.sleep().await;
+            RF_SLEEP_DONE.signal(());
+            RfMode::Idle
+        }
+    }
+}

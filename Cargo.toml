@@ -8,6 +8,10 @@ license = "MIT OR Apache-2.0"
 name = "ether-rs"
 path = "src/main.rs"
 
+[features]
+default = ["board-t-embed-cc1101"]
+board-t-embed-cc1101 = []
+
 [dependencies]
 embassy-sync = "0.6.2"
 embedded-hal = "1.0.0"

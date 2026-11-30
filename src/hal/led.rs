@@ -13,7 +13,7 @@ use esp_hal::{
 #[cfg(target_arch = "xtensa")]
 use esp_println::println;
 
-pub const LED_COUNT: usize = 8;
+pub use crate::boards::active::LED_COUNT;
 pub const WS2812_BITS_PER_LED: usize = 24;
 pub const WS2812_FRAME_BITS: usize = LED_COUNT * WS2812_BITS_PER_LED;
 
