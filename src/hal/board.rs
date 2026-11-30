@@ -1,3 +1,4 @@
+use core::sync::atomic::{AtomicU32, Ordering};
 use embassy_embedded_hal::shared_bus::asynch::{i2c::I2cDevice, spi::SpiDevice};
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, mutex::Mutex};
 use embassy_time::Timer;
@@ -23,6 +24,11 @@ pub const BQ27220_I2C_ADDR: u8 = 0x55;
 
 pub const SPI_DMA_BUF_SIZE: usize = 2048;
 
+pub const SPI_FREQ_DISPLAY_KHZ: u32 = 40_000;
+pub const SPI_FREQ_SD_INIT_KHZ: u32 = 400;
+pub const SPI_FREQ_SD_DATA_KHZ: u32 = 16_000;
+pub const SPI_FREQ_CC1101_KHZ: u32 = 4_000;
+
 pub type SharedSpiBus = Mutex<CriticalSectionRawMutex, SpiDmaBus<'static, Async>>;
 pub type SharedSpiDevice =
     SpiDevice<'static, CriticalSectionRawMutex, SpiDmaBus<'static, Async>, Output<'static>>;
@@ -31,8 +37,24 @@ pub type SharedI2cBus = Mutex<CriticalSectionRawMutex, I2c<'static, Async>>;
 pub type SharedI2cDevice = I2cDevice<'static, CriticalSectionRawMutex, I2c<'static, Async>>;
 
 pub static SPI_BUS: StaticCell<SharedSpiBus> = StaticCell::new();
+static CURRENT_SPI_KHZ: AtomicU32 = AtomicU32::new(0);
 pub static SPI_TRANSACTION_GATE: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
 pub static I2C_BUS: StaticCell<SharedI2cBus> = StaticCell::new();
+
+/// Reconfigure the shared SPI2 clock while the caller holds `SPI_TRANSACTION_GATE`.
+/// All CS lines are deasserted (HIGH) between `SpiDevice` transactions.
+pub async fn set_spi_freq_khz(bus_mutex: &'static SharedSpiBus, khz: u32) {
+    if CURRENT_SPI_KHZ.load(Ordering::Relaxed) == khz {
+        return;
+    }
+    let mut bus = bus_mutex.lock().await;
+    let cfg = SpiConfig::default()
+        .with_frequency(Rate::from_khz(khz))
+        .with_mode(SpiMode::_0);
+    if bus.apply_config(&cfg).is_ok() {
+        CURRENT_SPI_KHZ.store(khz, Ordering::Relaxed);
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RfBand {
@@ -43,12 +65,14 @@ pub enum RfBand {
 
 pub struct DisplayDevice {
     pub spi: SharedSpiDevice,
+    pub spi_bus: &'static SharedSpiBus,
     pub dc: Output<'static>,
     pub bl: Output<'static>,
 }
 
 pub struct Cc1101Device {
     pub spi: SharedSpiDevice,
+    pub spi_bus: &'static SharedSpiBus,
     pub gdo0_pin: GPIO3<'static>,
     pub gdo2: Input<'static>,
     pub sw1: Output<'static>,
@@ -57,6 +81,7 @@ pub struct Cc1101Device {
 
 pub struct SdCardDevice {
     pub spi: SharedSpiDevice,
+    pub spi_bus: &'static SharedSpiBus,
 }
 
 pub struct Pn532Device {
@@ -215,6 +240,7 @@ pub async fn init_board(mut res: BoardResources) -> BoardPeripherals {
     .into_async();
 
     let spi_mutex = SPI_BUS.init(Mutex::new(spi_bus));
+    CURRENT_SPI_KHZ.store(SPI_FREQ_CC1101_KHZ, Ordering::Relaxed);
 
     recover_i2c_bus(&mut res.sda, &mut res.scl).await;
 
@@ -242,11 +268,13 @@ pub async fn init_board(mut res: BoardResources) -> BoardPeripherals {
         power: PowerHold { power_on },
         display: DisplayDevice {
             spi: SpiDevice::new(spi_mutex, tft_cs),
+            spi_bus: spi_mutex,
             dc: Output::new(res.tft_dc, Level::Low, OutputConfig::default()),
             bl: tft_bl,
         },
         cc1101: Cc1101Device {
             spi: SpiDevice::new(spi_mutex, cc_cs),
+            spi_bus: spi_mutex,
             gdo0_pin: res.cc_gdo0,
             gdo2: Input::new(res.cc_gdo2, InputConfig::default().with_pull(Pull::None)),
             sw1: Output::new(res.cc_sw1, Level::High, OutputConfig::default()),
@@ -254,6 +282,7 @@ pub async fn init_board(mut res: BoardResources) -> BoardPeripherals {
         },
         sdcard: SdCardDevice {
             spi: SpiDevice::new(spi_mutex, sd_cs),
+            spi_bus: spi_mutex,
         },
         pn532: Pn532Device {
             i2c: I2cDevice::new(i2c_mutex),

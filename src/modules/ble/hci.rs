@@ -5,7 +5,7 @@ use super::advert::{
     HCI_CMD_SET_EVENT_MASK, HCI_EVT_CMD_COMPLETE, HCI_PKT_EVENT, build_hci_command,
     parse_hci_adv_event,
 };
-use embassy_time::{Duration, Timer};
+use embassy_time::{Duration, Instant};
 use embedded_io_async::{Read as _, Write as _};
 use esp_hal::peripherals::BT;
 use esp_wifi::{EspWifiController, ble::controller::BleConnector};
@@ -57,10 +57,9 @@ impl<'d> BleRadio<'d> {
             .await
     }
 
-    pub async fn stop_scan(&mut self) {
-        let _ = self
-            .send_cmd_wait(HCI_CMD_LE_SET_SCAN_ENABLE, &[0x00, 0x00])
-            .await;
+    pub async fn stop_scan(&mut self) -> Result<(), ()> {
+        self.send_cmd_wait(HCI_CMD_LE_SET_SCAN_ENABLE, &[0x00, 0x00])
+            .await
     }
 
     pub async fn start_advertising(&mut self, adv: &BleAdvBuilder) -> Result<(), ()> {
@@ -82,10 +81,9 @@ impl<'d> BleRadio<'d> {
             .await
     }
 
-    pub async fn stop_advertising(&mut self) {
-        let _ = self
-            .send_cmd_wait(HCI_CMD_LE_SET_ADV_ENABLE, &[0x00])
-            .await;
+    pub async fn stop_advertising(&mut self) -> Result<(), ()> {
+        self.send_cmd_wait(HCI_CMD_LE_SET_ADV_ENABLE, &[0x00])
+            .await
     }
 
     /// Reads one HCI event packet from `BleConnector` and extracts any LE Advertising Reports.
@@ -99,53 +97,75 @@ impl<'d> BleRadio<'d> {
 
     async fn send_cmd_wait(&mut self, opcode: u16, params: &[u8]) -> Result<(), ()> {
         let pkt = build_hci_command(opcode, params);
-        self.conn.write(&pkt).await.map_err(|_| ())?;
+        self.conn.write_all(&pkt).await.map_err(|_| ())?;
 
         let [lo, hi] = opcode.to_le_bytes();
-        for _ in 0..8 {
-            let res = embassy_time::with_timeout(
-                Duration::from_millis(120),
-                self.read_hci_packet(),
-            )
-            .await;
-            if let Ok(Ok(n)) = res
-                && n >= 7
-                && self.rx_buf[0] == HCI_PKT_EVENT
-                && self.rx_buf[1] == HCI_EVT_CMD_COMPLETE
-                && self.rx_buf[4] == lo
-                && self.rx_buf[5] == hi
-            {
-                return if self.rx_buf[6] == 0 { Ok(()) } else { Err(()) };
+        let deadline = Instant::now() + Duration::from_millis(200);
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(());
             }
-            Timer::after(Duration::from_millis(2)).await;
+            let remaining = deadline - now;
+            match embassy_time::with_timeout(remaining, self.read_hci_packet()).await {
+                Ok(Ok(n)) => {
+                    if n >= 7
+                        && self.rx_buf[0] == HCI_PKT_EVENT
+                        && self.rx_buf[1] == HCI_EVT_CMD_COMPLETE
+                        && self.rx_buf[4] == lo
+                        && self.rx_buf[5] == hi
+                    {
+                        return if self.rx_buf[6] == 0 { Ok(()) } else { Err(()) };
+                    }
+                }
+                Ok(Err(())) | Err(_) => return Err(()),
+            }
         }
-        Err(())
     }
 
     async fn read_hci_packet(&mut self) -> Result<usize, ()> {
-        let mut total = 0usize;
-        while total < 3 {
-            let n = self.conn.read(&mut self.rx_buf[total..]).await.map_err(|_| ())?;
-            if n == 0 {
-                return Err(());
-            }
-            total += n;
-        }
-        if self.rx_buf[0] == HCI_PKT_EVENT {
-            let target = 3 + self.rx_buf[2] as usize;
-            let capped = target.min(self.rx_buf.len());
-            while total < capped {
-                let n = self
-                    .conn
-                    .read(&mut self.rx_buf[total..capped])
+        // Read H4 packet type first so coalesced packets stay framed.
+        self.conn
+            .read_exact(&mut self.rx_buf[..1])
+            .await
+            .map_err(|_| ())?;
+
+        match self.rx_buf[0] {
+            HCI_PKT_EVENT => {
+                // Event header: [0x04, event_code, param_len]
+                self.conn
+                    .read_exact(&mut self.rx_buf[1..3])
                     .await
                     .map_err(|_| ())?;
-                if n == 0 {
-                    break;
+                let param_len = self.rx_buf[2] as usize;
+                let total = 3 + param_len;
+                if param_len > 0 {
+                    self.conn
+                        .read_exact(&mut self.rx_buf[3..total])
+                        .await
+                        .map_err(|_| ())?;
                 }
-                total += n;
+                Ok(total)
             }
+            0x02 => {
+                // ACL data packet: [0x02, handle_lo, handle_hi, len_lo, len_hi, payload...]
+                self.conn
+                    .read_exact(&mut self.rx_buf[1..5])
+                    .await
+                    .map_err(|_| ())?;
+                let mut rem = u16::from_le_bytes([self.rx_buf[3], self.rx_buf[4]]) as usize;
+                let mut drain = [0u8; 32];
+                while rem > 0 {
+                    let chunk = rem.min(drain.len());
+                    self.conn
+                        .read_exact(&mut drain[..chunk])
+                        .await
+                        .map_err(|_| ())?;
+                    rem -= chunk;
+                }
+                Ok(5)
+            }
+            _ => Ok(1),
         }
-        Ok(total)
     }
 }

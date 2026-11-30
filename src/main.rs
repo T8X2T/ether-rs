@@ -50,9 +50,10 @@ use esp_wifi::EspWifiController;
 use hal::{
     board::{
         BoardResources, DisplayDevice, EncoderInputs, Pn532Device, PowerGaugeDevices, RmtChannels,
-        SPI_TRANSACTION_GATE, SdCardDevice, UsbOtgResources, init_board,
+        SPI_FREQ_SD_DATA_KHZ, SPI_FREQ_SD_INIT_KHZ, SPI_TRANSACTION_GATE, SdCardDevice,
+        UsbOtgResources, init_board, set_spi_freq_khz,
     },
-    display::St7789,
+    display::{STRIP_BUF_BYTES, St7789},
     input::{InputEvent, QuadratureDecoder},
     led::{LedBrightness, LedColor, Rgb, Ws2812Ring},
     power::{BatteryMonitor, BatteryTelemetry, ChargeState},
@@ -107,6 +108,10 @@ esp_bootloader_esp_idf::esp_app_desc!();
 static HP_EXECUTOR: StaticCell<InterruptExecutor<0>> = StaticCell::new();
 #[cfg(target_arch = "xtensa")]
 static ESP_WIFI_CTRL: StaticCell<EspWifiController<'static>> = StaticCell::new();
+#[cfg(target_arch = "xtensa")]
+static DISPLAY_STRIP_BUF: StaticCell<[u8; STRIP_BUF_BYTES]> = StaticCell::new();
+#[cfg(target_arch = "xtensa")]
+static DASHBOARD_STATE: StaticCell<DashboardState> = StaticCell::new();
 
 #[cfg(target_arch = "xtensa")]
 #[derive(Clone, Copy, Debug)]
@@ -440,7 +445,6 @@ async fn input_task(mut enc: EncoderInputs) {
                     }
                 }
                 if held >= 3000 {
-                    println!("[pwr] sleep");
                     while enc.back.is_low() {
                         Timer::after(Duration::from_millis(20)).await;
                     }
@@ -473,12 +477,9 @@ async fn power_gauge_task(devs: PowerGaugeDevices) {
         init.soc_pct, init.voltage_mv, init.current_ma, init.charge_state
     );
     let _ = BATTERY_TELEMETRY.try_send(init);
-    let mut tick: u32 = 0;
 
     loop {
         Timer::after(Duration::from_secs(2)).await;
-        tick = tick.wrapping_add(1);
-        println!("[alive] tick={}", tick);
         let telem = mon.read_telemetry().await;
         let _ = BATTERY_TELEMETRY.try_send(telem);
     }
@@ -554,6 +555,7 @@ async fn rgb_led_task(pin: GPIO14<'static>, tx_creator: ChannelCreator<Async, 0>
 #[embassy_executor::task]
 async fn storage_task(dev: SdCardDevice) {
     Timer::after(Duration::from_millis(200)).await;
+    let spi_bus = dev.spi_bus;
     let mut storage = StorageManager::new(dev);
     let mut sub_seq: u16 = 1;
     let mut ir_seq: u16 = 1;
@@ -561,8 +563,10 @@ async fn storage_task(dev: SdCardDevice) {
 
     {
         let _gate = SPI_TRANSACTION_GATE.lock().await;
+        set_spi_freq_khz(spi_bus, SPI_FREQ_SD_INIT_KHZ).await;
         match storage.init_dirs() {
             Ok(()) => {
+                set_spi_freq_khz(spi_bus, SPI_FREQ_SD_DATA_KHZ).await;
                 let cap = storage.query_capacity_bytes().unwrap_or(0);
                 sub_seq = storage
                     .next_capture_seq(storage::sd_browser::EtherFolder::SubGhz, "CAP", ".SUB")
@@ -588,7 +592,9 @@ async fn storage_task(dev: SdCardDevice) {
         match STORAGE_COMMANDS.receive().await {
             StorageCommand::MountRefresh => {
                 let _gate = SPI_TRANSACTION_GATE.lock().await;
+                set_spi_freq_khz(spi_bus, SPI_FREQ_SD_INIT_KHZ).await;
                 if storage.init_dirs().is_ok() {
+                    set_spi_freq_khz(spi_bus, SPI_FREQ_SD_DATA_KHZ).await;
                     let cap = storage.query_capacity_bytes().unwrap_or(0);
                     sub_seq = storage
                         .next_capture_seq(storage::sd_browser::EtherFolder::SubGhz, "CAP", ".SUB")
@@ -609,60 +615,55 @@ async fn storage_task(dev: SdCardDevice) {
                 }
             }
             StorageCommand::ListPath { path, page } => {
-                let page_res = {
-                    let _gate = SPI_TRANSACTION_GATE.lock().await;
-                    storage.list_path(path.as_str(), page, 16)
-                };
-                let dir_page = match page_res {
-                    Ok(p) => {
-                        SD_STATUS.signal(true);
-                        p
-                    }
-                    Err(_) => {
-                        SD_STATUS.signal(false);
-                        DirPage {
-                            folder: storage::sd_browser::EtherFolder::SubGhz,
-                            entries: Vec::new(),
-                            page: 0,
-                            page_size: 16,
-                            total_entries: 0,
-                        }
-                    }
-                };
                 {
                     let mut slot = DIR_PAGE_STAGING.lock().await;
-                    *slot = Some(dir_page);
+                    let _gate = SPI_TRANSACTION_GATE.lock().await;
+                    set_spi_freq_khz(spi_bus, SPI_FREQ_SD_DATA_KHZ).await;
+                    *slot = Some(match storage.list_path(path.as_str(), page, 16) {
+                        Ok(p) => {
+                            SD_STATUS.signal(true);
+                            p
+                        }
+                        Err(_) => {
+                            SD_STATUS.signal(false);
+                            DirPage {
+                                folder: storage::sd_browser::EtherFolder::SubGhz,
+                                entries: Vec::new(),
+                                page: 0,
+                                page_size: 16,
+                                total_entries: 0,
+                            }
+                        }
+                    });
                 }
                 let _ = APP_EVENTS.try_send(AppEvent::DirReady);
             }
             StorageCommand::InspectPath { path, filename } => {
-                let preview = {
-                    let _gate = SPI_TRANSACTION_GATE.lock().await;
-                    storage
-                        .inspect_path(path.as_str(), filename.as_str())
-                        .unwrap_or_else(|_| {
-                            FilePreview::empty(
-                                storage::flipper_fs::folder_for_path_and_name(
-                                    path.as_str(),
-                                    filename.as_str(),
-                                ),
-                                filename.as_str(),
-                            )
-                        })
-                };
                 {
                     let mut slot = FILE_PREVIEW_STAGING.lock().await;
-                    *slot = Some(preview);
+                    let _gate = SPI_TRANSACTION_GATE.lock().await;
+                    set_spi_freq_khz(spi_bus, SPI_FREQ_SD_DATA_KHZ).await;
+                    *slot = Some(
+                        storage
+                            .inspect_path(path.as_str(), filename.as_str())
+                            .unwrap_or_else(|_| {
+                                FilePreview::empty(
+                                    storage::flipper_fs::folder_for_path_and_name(
+                                        path.as_str(),
+                                        filename.as_str(),
+                                    ),
+                                    filename.as_str(),
+                                )
+                            }),
+                    );
                 }
                 let _ = APP_EVENTS.try_send(AppEvent::PreviewReady);
             }
             StorageCommand::LoadSubForTx { path, filename } => {
-                let sub_res = {
-                    let _gate = SPI_TRANSACTION_GATE.lock().await;
-                    storage.load_sub_at_path(path.as_str(), filename.as_str())
-                };
-                if let Ok(sub) = sub_res {
-                    let mut tx_buf = RF_TX_STAGING.lock().await;
+                let mut tx_buf = RF_TX_STAGING.lock().await;
+                let _gate = SPI_TRANSACTION_GATE.lock().await;
+                set_spi_freq_khz(spi_bus, SPI_FREQ_SD_DATA_KHZ).await;
+                if let Ok(sub) = storage.load_sub_at_path(path.as_str(), filename.as_str()) {
                     tx_buf.clear();
                     if !sub.raw_data.is_empty() {
                         let _ = tx_buf.extend_from_slice(&sub.raw_data);
@@ -683,17 +684,13 @@ async fn storage_task(dev: SdCardDevice) {
                 }
             }
             StorageCommand::LoadIrForTx { path, filename } => {
-                let ir_res = {
-                    let _gate = SPI_TRANSACTION_GATE.lock().await;
-                    storage.load_ir_at_path(path.as_str(), filename.as_str())
-                };
-                if let Ok(sig) = ir_res {
+                let mut raw = IR_RAW_STAGING.lock().await;
+                let _gate = SPI_TRANSACTION_GATE.lock().await;
+                set_spi_freq_khz(spi_bus, SPI_FREQ_SD_DATA_KHZ).await;
+                if let Ok(sig) = storage.load_ir_at_path(path.as_str(), filename.as_str()) {
                     if sig.is_raw && !sig.raw_data.is_empty() {
-                        {
-                            let mut raw = IR_RAW_STAGING.lock().await;
-                            raw.clear();
-                            let _ = raw.extend_from_slice(&sig.raw_data);
-                        }
+                        raw.clear();
+                        let _ = raw.extend_from_slice(&sig.raw_data);
                         let _ = IR_COMMANDS.try_send(IrCommand::SendRaw {
                             freq_hz: sig.frequency_hz,
                         });
@@ -709,19 +706,17 @@ async fn storage_task(dev: SdCardDevice) {
                 }
             }
             StorageCommand::LoadDuckyForHid { path, filename } => {
-                let mut staged: Vec<DuckyEvent, 512> = Vec::new();
                 let res = {
+                    let mut slot = DUCKY_STAGING.lock().await;
+                    slot.clear();
                     let _gate = SPI_TRANSACTION_GATE.lock().await;
+                    set_spi_freq_khz(spi_bus, SPI_FREQ_SD_DATA_KHZ).await;
                     storage.stream_ducky_at_path(path.as_str(), filename.as_str(), |ev| {
-                        let _ = staged.push(ev);
+                        let _ = slot.push(ev);
                     })
                 };
                 match res {
                     Ok(lines) => {
-                        {
-                            let mut slot = DUCKY_STAGING.lock().await;
-                            *slot = staged;
-                        }
                         println!("[sd] ducky {} lines={}", filename.as_str(), lines);
                         let _ = USB_COMMANDS.try_send(UsbCommand::RunStaged { lines });
                     }
@@ -736,11 +731,8 @@ async fn storage_task(dev: SdCardDevice) {
                 }
             }
             StorageCommand::SaveSubCapture { freq_hz, decoded } => {
-                let pulses = {
-                    let guard = SUB_SAVE_STAGING.lock().await;
-                    guard.clone()
-                };
-                if pulses.is_empty() && decoded.is_none() {
+                let guard = SUB_SAVE_STAGING.lock().await;
+                if guard.is_empty() && decoded.is_none() {
                     continue;
                 }
                 let mut fname: String<16> = String::new();
@@ -748,10 +740,11 @@ async fn storage_task(dev: SdCardDevice) {
                 sub_seq = sub_seq.saturating_add(1);
                 let saved = {
                     let _gate = SPI_TRANSACTION_GATE.lock().await;
+                    set_spi_freq_khz(spi_bus, SPI_FREQ_SD_DATA_KHZ).await;
                     if let Some(dec) = decoded {
                         storage.save_sub_decoded(fname.as_str(), freq_hz, &dec)
                     } else {
-                        storage.save_sub_raw(fname.as_str(), freq_hz, &pulses)
+                        storage.save_sub_raw(fname.as_str(), freq_hz, &guard)
                     }
                 };
                 if saved.is_ok() {
@@ -760,11 +753,8 @@ async fn storage_task(dev: SdCardDevice) {
                 }
             }
             StorageCommand::SaveIrCapture { frame } => {
-                let raw = {
-                    let guard = IR_RAW_STAGING.lock().await;
-                    guard.clone()
-                };
-                if frame.is_none() && raw.is_empty() {
+                let guard = IR_RAW_STAGING.lock().await;
+                if frame.is_none() && guard.is_empty() {
                     continue;
                 }
                 let mut fname: String<16> = String::new();
@@ -772,10 +762,11 @@ async fn storage_task(dev: SdCardDevice) {
                 ir_seq = ir_seq.saturating_add(1);
                 let saved = {
                     let _gate = SPI_TRANSACTION_GATE.lock().await;
+                    set_spi_freq_khz(spi_bus, SPI_FREQ_SD_DATA_KHZ).await;
                     if let Some(f) = frame {
                         storage.save_ir_parsed(fname.as_str(), "Captured", &f)
                     } else {
-                        storage.save_ir_raw(fname.as_str(), "RawCapture", 38_000, &raw)
+                        storage.save_ir_raw(fname.as_str(), "RawCapture", 38_000, &guard)
                     }
                 };
                 if saved.is_ok() {
@@ -784,8 +775,8 @@ async fn storage_task(dev: SdCardDevice) {
                 }
             }
             StorageCommand::SaveNfcCapture => {
-                let dump_opt = { NFC_SAVE_STAGING.lock().await.clone() };
-                let Some(dump) = dump_opt else {
+                let guard = NFC_SAVE_STAGING.lock().await;
+                let Some(dump) = guard.as_ref() else {
                     continue;
                 };
                 let mut fname: String<16> = String::new();
@@ -793,7 +784,8 @@ async fn storage_task(dev: SdCardDevice) {
                 nfc_seq = nfc_seq.saturating_add(1);
                 let saved = {
                     let _gate = SPI_TRANSACTION_GATE.lock().await;
-                    storage.save_nfc_dump(fname.as_str(), &dump)
+                    set_spi_freq_khz(spi_bus, SPI_FREQ_SD_DATA_KHZ).await;
+                    storage.save_nfc_dump(fname.as_str(), dump)
                 };
                 if saved.is_ok() {
                     println!("[sd] saved {}", fname.as_str());
@@ -816,10 +808,7 @@ enum RfMode {
 #[embassy_executor::task]
 async fn rf_task(mut radio: Cc1101, mut rmt_rf: RmtSubGhz) {
     let _ = radio.reset().await;
-    match radio.read_part_version().await {
-        Ok((part, ver)) => println!("[rf] CC1101 part=0x{:02X} ver=0x{:02X}", part, ver),
-        Err(_) => println!("[rf] CC1101 probe failed"),
-    }
+    let _ = radio.read_part_version().await;
     let _ = radio.configure_profile(ModulationProfile::Ook650Khz).await;
     let mut active_freq_mhz: f64 = 433.92;
     let _ = radio.set_frequency_mhz(active_freq_mhz).await;
@@ -957,15 +946,12 @@ async fn transmit_ook_borrowed(
     restore_freq_mhz: f64,
     return_to_rx: bool,
 ) {
-    let pulses = {
-        let guard = RF_TX_STAGING.lock().await;
-        guard.clone()
-    };
+    let _tx_gate = RMT_TX_BORROW_GATE.lock().await;
+    let pulses = RF_TX_STAGING.lock().await;
     if pulses.is_empty() {
         return;
     }
 
-    let _tx_gate = RMT_TX_BORROW_GATE.lock().await;
     let Some(mut ch0) = acquire_led_ch0().await else {
         return;
     };
@@ -975,6 +961,7 @@ async fn transmit_ook_borrowed(
         let (_, returned_ch0) = rmt_rf.transmit_with_ch0(ch0, &pulses, 3).await;
         ch0 = returned_ch0;
     }
+    drop(pulses);
 
     let _ = radio.set_frequency_mhz(restore_freq_mhz).await;
     if return_to_rx {
@@ -1487,7 +1474,9 @@ async fn ble_task(wifi_ctrl: &'static EspWifiController<'static>, mut bt: BT<'st
                             },
                         }
                     }
-                    radio.stop_scan().await;
+                    if radio.stop_scan().await.is_err() {
+                        println!("[ble] stop_scan failed");
+                    }
                     let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
                 } else {
                     println!("[ble] scan init failed");
@@ -1528,7 +1517,9 @@ async fn ble_task(wifi_ctrl: &'static EspWifiController<'static>, mut bt: BT<'st
                             },
                         }
                     }
-                    radio.stop_advertising().await;
+                    if radio.stop_advertising().await.is_err() {
+                        println!("[ble] stop_advertising failed");
+                    }
                     let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
                 } else {
                     println!("[ble] advert init failed");
@@ -1617,7 +1608,7 @@ async fn usb_hid_task(usb_res: UsbOtgResources) {
                 Some(c) => c,
                 None => USB_COMMANDS.receive().await,
             };
-            let (lines, script_events): (u16, Vec<DuckyEvent, 512>) = match cmd {
+            let (lines, total_events): (u16, usize) = match cmd {
                 UsbCommand::Abort => continue,
                 UsbCommand::RunQuickTest => {
                     const QUICK_LINES: [&str; 3] = [
@@ -1626,22 +1617,24 @@ async fn usb_hid_task(usb_res: UsbOtgResources) {
                         "ENTER",
                     ];
                     let mut parser = DuckyParser::new();
-                    let mut out: Vec<DuckyEvent, 512> = Vec::new();
+                    let mut slot = DUCKY_STAGING.lock().await;
+                    slot.clear();
                     let mut count: u16 = 0;
                     for line in QUICK_LINES {
-                        if parser.parse_line_with(line, |ev| {
-                            let _ = out.push(ev);
-                        }).is_ok() {
+                        if parser
+                            .parse_line_with(line, |ev| {
+                                let _ = slot.push(ev);
+                            })
+                            .is_ok()
+                        {
                             count = count.saturating_add(1);
                         }
                     }
-                    (count, out)
+                    (count, slot.len())
                 }
                 UsbCommand::RunStaged { lines } => {
-                    let mut slot = DUCKY_STAGING.lock().await;
-                    let evs = slot.clone();
-                    slot.clear();
-                    (lines, evs)
+                    let len = DUCKY_STAGING.lock().await.len();
+                    (lines, len)
                 }
             };
 
@@ -1658,7 +1651,10 @@ async fn usb_hid_task(usb_res: UsbOtgResources) {
             });
 
             let mut aborted = false;
-            for (idx, ev) in script_events.into_iter().enumerate() {
+            for idx in 0..total_events {
+                let Some(ev) = DUCKY_STAGING.lock().await.get(idx).copied() else {
+                    break;
+                };
                 if send_ducky_event(&mut writer, ev, &mut reports).await {
                     aborted = true;
                     break;
@@ -1671,6 +1667,7 @@ async fn usb_hid_task(usb_res: UsbOtgResources) {
                     });
                 }
             }
+            DUCKY_STAGING.lock().await.clear();
 
             if aborted {
                 let release = async {
@@ -2101,11 +2098,14 @@ async fn handle_app_event(app_ev: AppEvent, dash: &mut DashboardState) {
 
 #[cfg(target_arch = "xtensa")]
 #[embassy_executor::task]
-async fn ui_task(display_dev: DisplayDevice) {
-    let mut display = St7789::new(display_dev);
+async fn ui_task(
+    display_dev: DisplayDevice,
+    strip_buf: &'static mut [u8; STRIP_BUF_BYTES],
+    dash: &'static mut DashboardState,
+) {
+    let mut display = St7789::new(display_dev, strip_buf);
     display.init().await;
 
-    let mut dash = DashboardState::new();
     dash.render_dirty(&mut display).await;
     UI_FIRST_FRAME.signal(());
 
@@ -2121,9 +2121,9 @@ async fn ui_task(display_dev: DisplayDevice) {
         .await
         {
             Either6::First(ev) => {
-                handle_input_event(ev, &mut dash, &mut display).await;
+                handle_input_event(ev, dash, &mut display).await;
                 while let Ok(queued) = INPUT_EVENTS.try_receive() {
-                    handle_input_event(queued, &mut dash, &mut display).await;
+                    handle_input_event(queued, dash, &mut display).await;
                 }
             }
             Either6::Second(telem) => match telem {
@@ -2182,9 +2182,9 @@ async fn ui_task(display_dev: DisplayDevice) {
                 }
             }
             Either6::Sixth(app_ev) => {
-                handle_app_event(app_ev, &mut dash).await;
+                handle_app_event(app_ev, dash).await;
                 while let Ok(queued) = APP_EVENTS.try_receive() {
-                    handle_app_event(queued, &mut dash).await;
+                    handle_app_event(queued, dash).await;
                 }
             }
         }
@@ -2203,7 +2203,9 @@ async fn main(spawner: Spawner) {
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     esp_hal_embassy::init(timg0.timer0);
 
-    esp_alloc::heap_allocator!(#[unsafe(link_section = ".dram2_uninit")] size: 65536);
+    // 64 KiB in reclaimed .dram2_uninit (dram2_seg is ~72 KiB) + 24 KiB in primary dram_seg = 88 KiB total heap.
+    esp_alloc::heap_allocator!(#[unsafe(link_section = ".dram2_uninit")] size: 64 * 1024);
+    esp_alloc::heap_allocator!(size: 24 * 1024);
 
     let timg1 = TimerGroup::new(peripherals.TIMG1);
     let rng = Rng::new(peripherals.RNG);
@@ -2294,8 +2296,10 @@ async fn main(spawner: Spawner) {
     spawner
         .spawn(usb_hid_task(board.usb))
         .expect("spawn usb_hid_task");
+    let strip_buf = DISPLAY_STRIP_BUF.init([0u8; STRIP_BUF_BYTES]);
+    let dash_state = DASHBOARD_STATE.init(DashboardState::new());
     spawner
-        .spawn(ui_task(board.display))
+        .spawn(ui_task(board.display, strip_buf, dash_state))
         .expect("spawn ui_task");
 
     let mut keep_power = board.power;

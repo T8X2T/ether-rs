@@ -46,6 +46,9 @@ impl<'d> WifiScanner<'d> {
 
     pub async fn dwell_channel(&mut self, channel: u8) {
         ACTIVE_WIFI_CH.store(channel, Ordering::Relaxed);
+        // Note: `esp-wifi 0.15` does not expose a public `set_channel` or
+        // `scan_with_config_async_max` API (nor a `max` field on `ScanConfig`),
+        // so passive channel dwelling relies on `scan_with_config_async`.
         let cfg = ScanConfig {
             channel: Some(channel),
             show_hidden: true,

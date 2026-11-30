@@ -1,4 +1,7 @@
-use crate::hal::board::{DisplayDevice, SPI_TRANSACTION_GATE, SharedSpiDevice};
+use crate::hal::board::{
+    DisplayDevice, SPI_FREQ_DISPLAY_KHZ, SPI_TRANSACTION_GATE, SharedSpiBus, SharedSpiDevice,
+    set_spi_freq_khz,
+};
 use embassy_time::{Duration, Timer};
 use embedded_graphics_core::{
     Pixel,
@@ -13,6 +16,7 @@ use esp_hal::gpio::Output;
 pub const SCREEN_WIDTH: u16 = 320;
 pub const SCREEN_HEIGHT: u16 = 170;
 pub const STRIP_HEIGHT: u16 = 10;
+pub const STRIP_BUF_BYTES: usize = SCREEN_WIDTH as usize * STRIP_HEIGHT as usize * 2;
 const X_OFFSET: u16 = 0;
 const Y_OFFSET: u16 = 35;
 
@@ -32,20 +36,22 @@ mod cmd {
 
 pub struct St7789 {
     spi: SharedSpiDevice,
+    spi_bus: &'static SharedSpiBus,
     dc: Output<'static>,
     bl: Output<'static>,
     strip_y: u16,
-    strip_buf: [u8; SCREEN_WIDTH as usize * STRIP_HEIGHT as usize * 2],
+    strip_buf: &'static mut [u8; STRIP_BUF_BYTES],
 }
 
 impl St7789 {
-    pub fn new(dev: DisplayDevice) -> Self {
+    pub fn new(dev: DisplayDevice, strip_buf: &'static mut [u8; STRIP_BUF_BYTES]) -> Self {
         Self {
             spi: dev.spi,
+            spi_bus: dev.spi_bus,
             dc: dev.dc,
             bl: dev.bl,
             strip_y: 0,
-            strip_buf: [0u8; SCREEN_WIDTH as usize * STRIP_HEIGHT as usize * 2],
+            strip_buf,
         }
     }
 
@@ -58,6 +64,7 @@ impl St7789 {
 
         {
             let _gate = SPI_TRANSACTION_GATE.lock().await;
+            set_spi_freq_khz(self.spi_bus, SPI_FREQ_DISPLAY_KHZ).await;
             self.write_cmd_locked(cmd::NORON).await;
             self.write_cmd_data_locked(cmd::MADCTL, &[0xA0]).await;
             self.write_cmd_data_locked(cmd::COLMOD, &[0x55]).await;
@@ -66,6 +73,7 @@ impl St7789 {
 
         {
             let _gate = SPI_TRANSACTION_GATE.lock().await;
+            set_spi_freq_khz(self.spi_bus, SPI_FREQ_DISPLAY_KHZ).await;
             self.write_cmd_locked(cmd::INVON).await;
             self.set_window_locked(0, 0, SCREEN_WIDTH - 1, SCREEN_HEIGHT - 1)
                 .await;
@@ -101,6 +109,7 @@ impl St7789 {
         }
 
         let _gate = SPI_TRANSACTION_GATE.lock().await;
+        set_spi_freq_khz(self.spi_bus, SPI_FREQ_DISPLAY_KHZ).await;
         self.set_window_locked(0, y0, SCREEN_WIDTH - 1, y0 + rows - 1)
             .await;
 
@@ -140,6 +149,7 @@ impl St7789 {
 
     async fn write_cmd(&mut self, c: u8) {
         let _gate = SPI_TRANSACTION_GATE.lock().await;
+        set_spi_freq_khz(self.spi_bus, SPI_FREQ_DISPLAY_KHZ).await;
         self.write_cmd_locked(c).await;
     }
 
