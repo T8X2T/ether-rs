@@ -48,6 +48,9 @@ pub enum MenuAction {
     BleScan,
     BleAdvertIBeacon,
     BleAdvertSwiftPair,
+    BleAdvertApple,
+    BleAdvertFastPair,
+    BleAdvertSamsung,
     UsbRunScript,
     UsbQuickTest,
     FilesRoot,
@@ -138,7 +141,10 @@ pub fn build_menu(id: MenuId) -> OptionList<12> {
         MenuId::Ble => {
             list.push("BLE Scan", MenuAction::BleScan)
                 .push("Advert: iBeacon", MenuAction::BleAdvertIBeacon)
-                .push("Advert: SwiftPair", MenuAction::BleAdvertSwiftPair);
+                .push("Advert: SwiftPair", MenuAction::BleAdvertSwiftPair)
+                .push("Advert: Apple", MenuAction::BleAdvertApple)
+                .push("Advert: FastPair", MenuAction::BleAdvertFastPair)
+                .push("Advert: Samsung", MenuAction::BleAdvertSamsung);
         }
         MenuId::UsbHid => {
             list.push("Run /scripts/*.txt", MenuAction::UsbRunScript)
@@ -274,10 +280,13 @@ mod tests {
         assert_eq!(wifi.as_slice()[1].action, MenuAction::WifiToggleHopMode);
 
         let ble = build_menu(MenuId::Ble);
-        assert_eq!(ble.as_slice().len(), 3);
+        assert_eq!(ble.as_slice().len(), 6);
         assert_eq!(ble.as_slice()[0].action, MenuAction::BleScan);
         assert_eq!(ble.as_slice()[1].action, MenuAction::BleAdvertIBeacon);
         assert_eq!(ble.as_slice()[2].action, MenuAction::BleAdvertSwiftPair);
+        assert_eq!(ble.as_slice()[3].action, MenuAction::BleAdvertApple);
+        assert_eq!(ble.as_slice()[4].action, MenuAction::BleAdvertFastPair);
+        assert_eq!(ble.as_slice()[5].action, MenuAction::BleAdvertSamsung);
 
         let usb = build_menu(MenuId::UsbHid);
         assert_eq!(usb.as_slice().len(), 2);

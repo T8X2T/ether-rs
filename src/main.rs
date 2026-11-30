@@ -159,7 +159,7 @@ async fn main(spawner: Spawner) {
         .spawn(wifi_task(wifi_ctrl, peripherals.WIFI))
         .expect("spawn wifi_task");
     spawner
-        .spawn(ble_task(wifi_ctrl, peripherals.BT))
+        .spawn(ble_task(wifi_ctrl, peripherals.BT, rng))
         .expect("spawn ble_task");
     spawner
         .spawn(usb_hid_task(board.usb))

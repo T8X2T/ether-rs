@@ -396,6 +396,70 @@ pub async fn storage_task(dev: SdCardDevice) {
                     let _ = APP_EVENTS.try_send(AppEvent::SavedFile("LOAD NFC ERR"));
                 }
             }
+            StorageCommand::DeleteEntry { path, name, page } => {
+                let ok = {
+                    let mut slot = DIR_PAGE_STAGING.lock().await;
+                    let _gate = SPI_TRANSACTION_GATE.lock().await;
+                    set_spi_freq_khz(spi_bus, SPI_FREQ_SD_DATA_KHZ).await;
+                    let res = storage.delete_entry(path.as_str(), name.as_str());
+                    if let Ok(p) = storage.list_path(path.as_str(), page, 16) {
+                        *slot = Some(p);
+                    }
+                    res.is_ok()
+                };
+                let _ = APP_EVENTS.try_send(AppEvent::DirReady);
+                let _ = APP_EVENTS.try_send(AppEvent::SavedFile(if ok {
+                    "DELETED"
+                } else {
+                    "DEL ERR"
+                }));
+            }
+            StorageCommand::RenameFile {
+                path,
+                old_name,
+                new_name,
+                page,
+            } => {
+                let ok = {
+                    let mut slot = DIR_PAGE_STAGING.lock().await;
+                    let _gate = SPI_TRANSACTION_GATE.lock().await;
+                    set_spi_freq_khz(spi_bus, SPI_FREQ_SD_DATA_KHZ).await;
+                    let res =
+                        storage.rename_file(path.as_str(), old_name.as_str(), new_name.as_str());
+                    if let Ok(p) = storage.list_path(path.as_str(), page, 16) {
+                        *slot = Some(p);
+                    }
+                    res.is_ok()
+                };
+                let _ = APP_EVENTS.try_send(AppEvent::DirReady);
+                let _ = APP_EVENTS.try_send(AppEvent::SavedFile(if ok {
+                    "RENAMED"
+                } else {
+                    "REN ERR"
+                }));
+            }
+            StorageCommand::MakeDir {
+                path,
+                dirname,
+                page,
+            } => {
+                let ok = {
+                    let mut slot = DIR_PAGE_STAGING.lock().await;
+                    let _gate = SPI_TRANSACTION_GATE.lock().await;
+                    set_spi_freq_khz(spi_bus, SPI_FREQ_SD_DATA_KHZ).await;
+                    let res = storage.make_dir(path.as_str(), dirname.as_str());
+                    if let Ok(p) = storage.list_path(path.as_str(), page, 16) {
+                        *slot = Some(p);
+                    }
+                    res.is_ok()
+                };
+                let _ = APP_EVENTS.try_send(AppEvent::DirReady);
+                let _ = APP_EVENTS.try_send(AppEvent::SavedFile(if ok {
+                    "MKDIR OK"
+                } else {
+                    "MKDIR ERR"
+                }));
+            }
             StorageCommand::SaveConfig(cfg) => {
                 let _gate = SPI_TRANSACTION_GATE.lock().await;
                 set_spi_freq_khz(spi_bus, SPI_FREQ_SD_DATA_KHZ).await;

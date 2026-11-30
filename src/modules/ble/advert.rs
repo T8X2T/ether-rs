@@ -15,6 +15,62 @@ pub const AD_TYPE_MANUFACTURER_DATA: u8 = 0xFF;
 pub const ADV_FLAGS_LE_GENERAL_NO_BREDR: u8 = 0x06;
 pub const COMPANY_ID_MICROSOFT: u16 = 0x0006;
 pub const COMPANY_ID_APPLE: u16 = 0x004C;
+pub const COMPANY_ID_SAMSUNG: u16 = 0x0075;
+pub const UUID16_FASTPAIR: u16 = 0xFE2C;
+
+/// Apple Continuity ProximityPair device IDs (from Bruce `ble_spam.cpp`, stored in flash).
+pub const APPLE_PROXIMITY_DEVICES: [u16; 27] = [
+    0x0E20, 0x1420, 0x2420, 0x2820, 0x2920, 0x2B20, 0x2C20, 0x0620, 0x0A20, 0x1020, 0x0055,
+    0x0030, 0x0220, 0x0F20, 0x1320, 0x0320, 0x0B20, 0x0C20, 0x1120, 0x0520, 0x0920, 0x1720,
+    0x1220, 0x1620, 0x2520, 0x2620, 0x2F20,
+];
+
+/// Apple Continuity NearbyAction type codes (from Bruce `ble_spam.cpp`, stored in flash).
+pub const APPLE_NEARBY_ACTIONS: [u8; 15] = [
+    0x13, 0x24, 0x05, 0x27, 0x20, 0x19, 0x1E, 0x09, 0x2F, 0x02, 0x0B, 0x01, 0x06, 0x0D, 0x2B,
+];
+
+/// Google FastPair 3-byte model IDs (from Bruce `ble_spam.cpp`, stored in flash).
+pub const ANDROID_FASTPAIR_MODELS: [u32; 82] = [
+    0x0001F0, 0x000047, 0x470000, 0x00000A, 0x0A0000, 0x00000B, 0x0B0000, 0x00000D, 0x000007,
+    0x070000, 0x000009, 0x090000, 0x000048, 0x001000, 0x00B727, 0x01E5CE, 0x0200F0, 0x00F7D4,
+    0xF00002, 0xF00400, 0x1E89A7, 0x0577B1, 0x05A9BC, 0xCD8256, 0x0000F0, 0xF00000, 0x821F66,
+    0xF52494, 0x718FA4, 0x0002F0, 0x92BBBD, 0x000006, 0x060000, 0xD446A7, 0x2D7A23, 0x038B91,
+    0x02F637, 0x02D886, 0xF00001, 0xF00201, 0xF00209, 0xF00205, 0xF00305, 0xF00E97, 0x04ACFC,
+    0x04AA91, 0x04AFB8, 0x05A963, 0x05AA91, 0x05C452, 0x05C95C, 0x0602F0, 0x0603F0, 0x1E8B18,
+    0x1E955B, 0x06AE20, 0x06C197, 0x06C95C, 0x06D8FC, 0x0744B6, 0x07A41C, 0x07C95C, 0x07F426,
+    0x0102F0, 0x054B2D, 0x0660D7, 0x0103F0, 0x0903F0, 0x9ADB11, 0x8B66AB, 0xD99CA1, 0x77FF67,
+    0xAA187F, 0xDCE9EA, 0x87B25F, 0x1448C9, 0x13B39D, 0x7C6CDB, 0x005EF9, 0xE2106F, 0xB37A62,
+    0x92ADC9,
+];
+
+/// Samsung EasySetup Galaxy Watch model codes (from Bruce `ble_spam.cpp`, stored in flash).
+pub const SAMSUNG_WATCH_MODELS: [u8; 48] = [
+    0x1A, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x11, 0x12,
+    0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x1B, 0x1C, 0x1D, 0x1E, 0x20, 0x21, 0x22, 0x23, 0x24,
+    0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x40, 0x41, 0x42,
+    0x60, 0x61, 0x62,
+];
+
+/// Samsung EasySetup Galaxy Buds 3-byte model/color codes (from Bruce `ble_spam.cpp`, stored in flash).
+pub const SAMSUNG_BUDS_MODELS: [u32; 30] = [
+    0xEE7A0C, 0x9D1700, 0x39EA48, 0xA7C62C, 0x850116, 0x3D8F41, 0x3B6D02, 0xAE063C, 0xB8B905,
+    0xEAAA17, 0xD30704, 0x9DB006, 0x101F1A, 0x859608, 0x8E4503, 0x2C6740, 0x3F6718, 0x42C519,
+    0xAE073A, 0x011716, 0x123456, 0x654321, 0x789ABC, 0xDEF123, 0x456789, 0xABC123, 0x321654,
+    0x987654, 0x654987, 0x321987,
+];
+
+/// Formats 6 random bytes as a valid BLE Static Random Address in HCI little-endian order
+/// (top 2 bits of MSB `bytes[5]` set to `0b11`, avoiding all-0 or all-1 in the remaining 46 bits).
+pub fn format_ble_static_random_mac(mut bytes: [u8; 6]) -> [u8; 6] {
+    bytes[5] |= 0xC0;
+    if (bytes[0..5] == [0; 5] && (bytes[5] & 0x3F) == 0)
+        || (bytes[0..5] == [0xFF; 5] && (bytes[5] & 0x3F) == 0x3F)
+    {
+        bytes[0] ^= 0x5A;
+    }
+    bytes
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BleAdvError {
@@ -75,6 +131,15 @@ impl BleAdvBuilder {
         let start = self.len + 2;
         self.data[start..start + payload.len()].copy_from_slice(payload);
         self.len += total_elem;
+        Ok(())
+    }
+
+    pub fn push_raw(&mut self, raw: &[u8]) -> Result<(), BleAdvError> {
+        if raw.len() > self.remaining() {
+            return Err(BleAdvError::PayloadTooLarge);
+        }
+        self.data[self.len..self.len + raw.len()].copy_from_slice(raw);
+        self.len += raw.len();
         Ok(())
     }
 
@@ -361,6 +426,121 @@ pub fn build_swiftpair_adv(name: &str) -> BleAdvBuilder {
     b
 }
 
+/// Builds a cycling Apple Continuity advertisement matching Bruce `ble_spam.cpp`:
+/// even `idx` emits ProximityPair (31 bytes, AirPods/Beats/AirTag);
+/// odd `idx` emits NearbyAction (14 bytes with Flags + Continuity TLV 0x0F).
+pub fn build_apple_continuity_adv(idx: usize, rand_bytes: [u8; 19]) -> BleAdvBuilder {
+    let mut b = BleAdvBuilder::new();
+    if idx.is_multiple_of(2) {
+        let dev_id = APPLE_PROXIMITY_DEVICES[(idx / 2) % APPLE_PROXIMITY_DEVICES.len()];
+        let [dev_hi, dev_lo] = dev_id.to_be_bytes();
+        let mut payload = [0u8; 27];
+        payload[0] = 0x07; // Continuity type: ProximityPair
+        payload[1] = 0x19; // Continuity size: 25
+        payload[2] = 0x07; // Prefix: new device
+        payload[3] = dev_hi;
+        payload[4] = dev_lo;
+        payload[5] = 0x55; // Status
+        payload[6..9].copy_from_slice(&rand_bytes[0..3]); // Battery bytes
+        payload[9] = 0x00; // Color
+        payload[10] = 0x00; // Reserved
+        payload[11..27].copy_from_slice(&rand_bytes[3..19]); // Encrypted payload
+        let _ = b.add_manufacturer_data(COMPANY_ID_APPLE, &payload);
+    } else {
+        let action = APPLE_NEARBY_ACTIONS[(idx / 2) % APPLE_NEARBY_ACTIONS.len()];
+        let mut flags = 0xC0u8;
+        if action == 0x20 && (rand_bytes[0] & 1) != 0 {
+            flags = flags.wrapping_sub(1);
+        }
+        if action == 0x09 && (rand_bytes[0] & 1) != 0 {
+            flags = 0x40;
+        }
+        let payload = [
+            0x0F, // Continuity type: NearbyAction
+            0x05, // Continuity size: 5
+            flags,
+            action,
+            rand_bytes[0],
+            rand_bytes[1],
+            rand_bytes[2],
+        ];
+        let _ = b.add_flags(ADV_FLAGS_LE_GENERAL_NO_BREDR);
+        let _ = b.add_manufacturer_data(COMPANY_ID_APPLE, &payload);
+    }
+    b
+}
+
+/// Builds a Google Android FastPair advertisement (`UUID16 0xFE2C` + 3-byte model + TX power).
+pub fn build_android_fastpair_adv(idx: usize, tx_power: i8) -> BleAdvBuilder {
+    let model = ANDROID_FASTPAIR_MODELS[idx % ANDROID_FASTPAIR_MODELS.len()];
+    let mut b = BleAdvBuilder::new();
+    let _ = b.add_flags(ADV_FLAGS_LE_GENERAL_NO_BREDR);
+    let _ = b.add_uuid16(UUID16_FASTPAIR, true);
+    let svc = [
+        (UUID16_FASTPAIR & 0xFF) as u8,
+        (UUID16_FASTPAIR >> 8) as u8,
+        ((model >> 16) & 0xFF) as u8,
+        ((model >> 8) & 0xFF) as u8,
+        (model & 0xFF) as u8,
+    ];
+    let _ = b.push_ad(AD_TYPE_SERVICE_DATA_16, &svc);
+    let _ = b.add_tx_power(tx_power);
+    b
+}
+
+/// Builds a cycling Samsung EasySetup advertisement matching Bruce `ble_spam.cpp`:
+/// even `idx` emits Galaxy Watch (Flags + 15-byte MFR record);
+/// odd `idx` emits Galaxy Buds (exact 31-byte record with trailing `0x10, 0xFF, 0x75` stub).
+pub fn build_samsung_easysetup_adv(idx: usize) -> BleAdvBuilder {
+    let mut b = BleAdvBuilder::new();
+    if idx.is_multiple_of(2) {
+        let model = SAMSUNG_WATCH_MODELS[(idx / 2) % SAMSUNG_WATCH_MODELS.len()];
+        let _ = b.add_flags(ADV_FLAGS_LE_GENERAL_NO_BREDR);
+        let payload = [
+            0x01, 0x00, 0x02, 0x00, 0x01, 0x01, 0xFF, 0x00, 0x00, 0x43, model,
+        ];
+        let _ = b.add_manufacturer_data(COMPANY_ID_SAMSUNG, &payload);
+    } else {
+        let model = SAMSUNG_BUDS_MODELS[(idx / 2) % SAMSUNG_BUDS_MODELS.len()];
+        let buds_raw: [u8; 31] = [
+            27,
+            AD_TYPE_MANUFACTURER_DATA,
+            (COMPANY_ID_SAMSUNG & 0xFF) as u8,
+            (COMPANY_ID_SAMSUNG >> 8) as u8,
+            0x42,
+            0x09,
+            0x81,
+            0x02,
+            0x14,
+            0x15,
+            0x03,
+            0x21,
+            0x01,
+            0x09,
+            ((model >> 16) & 0xFF) as u8,
+            ((model >> 8) & 0xFF) as u8,
+            0x01,
+            (model & 0xFF) as u8,
+            0x06,
+            0x3C,
+            0x94,
+            0x8E,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0xC7,
+            0x00,
+            // Trailing stub record required for Samsung EasySetup Buds recognition
+            0x10,
+            AD_TYPE_MANUFACTURER_DATA,
+            (COMPANY_ID_SAMSUNG & 0xFF) as u8,
+        ];
+        let _ = b.push_raw(&buds_raw);
+    }
+    b
+}
+
 /// Parses an H4 HCI Event packet (`[0x04, evt_code, param_len, ...]`).
 /// Extracts all `LE Advertising Report` (`0x3E` / subevent `0x02`) records into `out`.
 pub fn parse_hci_adv_event<const N: usize>(
@@ -507,5 +687,47 @@ mod tests {
         assert_eq!(out[0].mac, [0x01, 0x02, 0xDE, 0xAD, 0xBE, 0xEF]);
         assert_eq!(out[0].rssi, -61);
         assert_eq!(out[0].manufacturer_id, Some(COMPANY_ID_MICROSOFT));
+    }
+
+    #[test]
+    fn ble_random_mac_and_spam_builders_match_spec() {
+        // Static random MAC must set top 2 bits of MSB (bytes[5]) to 0b11 and avoid all-0 / all-1
+        let mac_zero = format_ble_static_random_mac([0x00; 6]);
+        assert_eq!(mac_zero[5] & 0xC0, 0xC0);
+        assert_ne!(&mac_zero[..5], &[0x00; 5]);
+
+        let mac_ones = format_ble_static_random_mac([0xFF; 6]);
+        assert_eq!(mac_ones[5] & 0xC0, 0xC0);
+        assert_ne!(&mac_ones[..5], &[0xFF; 5]);
+
+        // Apple Continuity ProximityPair (idx=0) & NearbyAction (idx=1)
+        let seed = [0x11u8; 19];
+        let apple_pair = build_apple_continuity_adv(0, seed);
+        assert_eq!(apple_pair.len(), 31);
+        assert_eq!(apple_pair.as_slice()[0..6], [0x1E, 0xFF, 0x4C, 0x00, 0x07, 0x19]);
+        let parsed_pair = parse_ble_adv(mac_zero, 1, -55, apple_pair.as_slice()).unwrap();
+        assert_eq!(parsed_pair.manufacturer_id, Some(COMPANY_ID_APPLE));
+
+        let apple_act = build_apple_continuity_adv(1, seed);
+        assert_eq!(apple_act.len(), 14);
+        assert_eq!(apple_act.as_slice()[3..9], [0x0A, 0xFF, 0x4C, 0x00, 0x0F, 0x05]);
+
+        // Android FastPair
+        let fp = build_android_fastpair_adv(0, -12);
+        assert_eq!(fp.len(), 17);
+        let parsed_fp = parse_ble_adv(mac_ones, 1, -50, fp.as_slice()).unwrap();
+        assert_eq!(parsed_fp.service_uuid16, Some(UUID16_FASTPAIR));
+        assert_eq!(parsed_fp.tx_power, Some(-12));
+
+        // Samsung EasySetup Watch (idx=0) & Buds (idx=1)
+        let watch = build_samsung_easysetup_adv(0);
+        assert_eq!(watch.len(), 18);
+        let parsed_watch = parse_ble_adv(mac_zero, 1, -58, watch.as_slice()).unwrap();
+        assert_eq!(parsed_watch.manufacturer_id, Some(COMPANY_ID_SAMSUNG));
+
+        let buds = build_samsung_easysetup_adv(1);
+        assert_eq!(buds.len(), 31);
+        assert_eq!(buds.as_slice()[0..4], [27, 0xFF, 0x75, 0x00]);
+        assert_eq!(buds.as_slice()[28..31], [0x10, 0xFF, 0x75]);
     }
 }

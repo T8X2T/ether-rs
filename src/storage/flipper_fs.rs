@@ -1318,6 +1318,73 @@ impl StorageManager {
         Ok(max_seq.saturating_add(1).max(1))
     }
 
+    pub fn delete_entry(&mut self, path: &str, name: &str) -> Result<(), StorageError> {
+        if name.is_empty() || name == "." || name == ".." {
+            return Err(SdmmcError::EndOfFile);
+        }
+        let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
+        let mut dir = volume.open_root_dir()?;
+        for seg in path.split('/').filter(|s| !s.is_empty()) {
+            let next = dir.open_dir(seg)?;
+            dir = next;
+        }
+        dir.delete_entry_in_dir(name)?;
+        Ok(())
+    }
+
+    pub fn make_dir(&mut self, path: &str, dirname: &str) -> Result<(), StorageError> {
+        if !super::sd_browser::is_valid_dir_name(dirname) {
+            return Err(SdmmcError::EndOfFile);
+        }
+        let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
+        let mut dir = volume.open_root_dir()?;
+        for seg in path.split('/').filter(|s| !s.is_empty()) {
+            let next = dir.open_dir(seg)?;
+            dir = next;
+        }
+        dir.make_dir_in_dir(dirname)?;
+        Ok(())
+    }
+
+    /// Renames a file within `path` by streaming a chunked copy to `new_name` and deleting `old_name`.
+    pub fn rename_file(
+        &mut self,
+        path: &str,
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<(), StorageError> {
+        if !super::sd_browser::is_valid_fat_name(new_name)
+            || old_name.is_empty()
+            || old_name.eq_ignore_ascii_case(new_name)
+        {
+            return Err(SdmmcError::EndOfFile);
+        }
+        let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
+        let mut dir = volume.open_root_dir()?;
+        for seg in path.split('/').filter(|s| !s.is_empty()) {
+            let next = dir.open_dir(seg)?;
+            dir = next;
+        }
+        if dir.directory_entry_exists(new_name) {
+            return Err(SdmmcError::FileAlreadyExists);
+        }
+        {
+            let src = dir.open_file_in_dir(old_name, Mode::ReadOnly)?;
+            let dst = dir.open_file_in_dir(new_name, Mode::ReadWriteCreateOrTruncate)?;
+            let mut buf = [0u8; 256];
+            while !src.is_eof() {
+                let n = src.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                dst.write(&buf[..n])?;
+            }
+            dst.flush()?;
+        }
+        dir.delete_entry_in_dir(old_name)?;
+        Ok(())
+    }
+
     pub fn inspect_file(
         &mut self,
         folder: EtherFolder,

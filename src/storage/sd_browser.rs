@@ -61,6 +61,41 @@ impl DirEntry {
     }
 }
 
+pub fn is_valid_fat_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'$' | b'~')
+}
+
+/// Validates a FAT 8.3 directory name (1..=8 safe ASCII characters, no dots or slashes).
+pub fn is_valid_dir_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 8 {
+        return false;
+    }
+    bytes.iter().all(|&b| is_valid_fat_char(b))
+}
+
+/// Validates a FAT 8.3 filename (`1..=8` base chars, optional `.` + `1..=3` ext chars).
+pub fn is_valid_fat_name(name: &str) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return false;
+    }
+    if let Some((base, ext)) = name.split_once('.') {
+        if ext.contains('.') {
+            return false;
+        }
+        let b = base.as_bytes();
+        let e = ext.as_bytes();
+        !b.is_empty()
+            && b.len() <= 8
+            && !e.is_empty()
+            && e.len() <= 3
+            && b.iter().all(|&c| is_valid_fat_char(c))
+            && e.iter().all(|&c| is_valid_fat_char(c))
+    } else {
+        is_valid_dir_name(name)
+    }
+}
+
 pub fn matches_ext(filename: &str, allowed_ext: &str) -> bool {
     if allowed_ext == "*" || allowed_ext.is_empty() {
         return true;
@@ -181,10 +216,12 @@ impl DirPage {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn has_next(&self) -> bool {
         self.page + 1 < self.total_pages()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn has_prev(&self) -> bool {
         self.page > 0
     }
@@ -333,5 +370,30 @@ mod tests {
         assert_eq!(cap.as_str(), "14.8 GB");
         format_capacity_label(512 * 1_048_576, &mut cap);
         assert_eq!(cap.as_str(), "512.0 MB");
+    }
+
+    #[test]
+    fn fat_filename_and_dirname_validation() {
+        assert!(is_valid_dir_name("SUBGHZ"));
+        assert!(is_valid_dir_name("DIR_01"));
+        assert!(!is_valid_dir_name(""));
+        assert!(!is_valid_dir_name("TOO_LONG_DIR"));
+        assert!(!is_valid_dir_name("A.B"));
+        assert!(!is_valid_dir_name("BAD/DIR"));
+
+        assert!(is_valid_fat_name("CAP001.SUB"));
+        assert!(is_valid_fat_name("NOTES.TXT"));
+        assert!(is_valid_fat_name("README"));
+        assert!(is_valid_fat_name("A_B-1.IR"));
+        assert!(!is_valid_fat_name(""));
+        assert!(!is_valid_fat_name("."));
+        assert!(!is_valid_fat_name(".."));
+        assert!(!is_valid_fat_name(".HIDDEN"));
+        assert!(!is_valid_fat_name("TRAILING."));
+        assert!(!is_valid_fat_name("TWO.DOTS.TXT"));
+        assert!(!is_valid_fat_name("LONGFILENAME.TXT"));
+        assert!(!is_valid_fat_name("FILE.LONG"));
+        assert!(!is_valid_fat_name("BAD NAME.TXT"));
+        assert!(!is_valid_fat_name("BAD:NAME.TXT"));
     }
 }

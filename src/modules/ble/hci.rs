@@ -24,7 +24,7 @@ impl<'d> BleRadio<'d> {
         }
     }
 
-    pub async fn init_controller(&mut self) -> Result<(), ()> {
+    pub async fn init_controller(&mut self, random_mac_le: [u8; 6]) -> Result<(), ()> {
         self.send_cmd_wait(HCI_CMD_RESET, &[]).await?;
         // Enable classic/general + LE Meta Events (bit 61)
         self.send_cmd_wait(
@@ -37,13 +37,12 @@ impl<'d> BleRadio<'d> {
             &[0x1F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
         )
         .await?;
-        // Valid static random MAC (MSB top 2 bits = 11 -> 0xE2)
-        self.send_cmd_wait(
-            HCI_CMD_LE_SET_RANDOM_ADDRESS,
-            &[0x4B, 0x1E, 0x55, 0xC0, 0xDE, 0xE2],
-        )
-        .await?;
-        Ok(())
+        self.set_random_address(random_mac_le).await
+    }
+
+    pub async fn set_random_address(&mut self, random_mac_le: [u8; 6]) -> Result<(), ()> {
+        self.send_cmd_wait(HCI_CMD_LE_SET_RANDOM_ADDRESS, &random_mac_le)
+            .await
     }
 
     pub async fn start_scan(&mut self) -> Result<(), ()> {

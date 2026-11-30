@@ -98,6 +98,9 @@ pub enum BleCommand {
     StartScan,
     StartAdvertIBeacon,
     StartAdvertSwiftPair,
+    StartAdvertApple,
+    StartAdvertFastPair,
+    StartAdvertSamsung,
     Stop,
 }
 
@@ -151,6 +154,22 @@ pub enum StorageCommand {
         path: String<128>,
         filename: String<64>,
         emulate: bool,
+    },
+    DeleteEntry {
+        path: String<128>,
+        name: String<64>,
+        page: usize,
+    },
+    RenameFile {
+        path: String<128>,
+        old_name: String<64>,
+        new_name: String<16>,
+        page: usize,
+    },
+    MakeDir {
+        path: String<128>,
+        dirname: String<16>,
+        page: usize,
     },
     SaveConfig(DeviceConfig),
 }

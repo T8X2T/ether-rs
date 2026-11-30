@@ -15,7 +15,10 @@ use crate::modules::{
 use crate::storage::sd_browser::matches_ext;
 use crate::storage::{
     flipper_fs::FilePreview,
-    sd_browser::{DirEntry, DirPage, EtherFolder, format_capacity_label, pop_path_segment, push_path_segment},
+    sd_browser::{
+        DirEntry, DirPage, EtherFolder, format_capacity_label, is_valid_dir_name,
+        is_valid_fat_name, pop_path_segment, push_path_segment,
+    },
 };
 #[cfg(target_arch = "xtensa")]
 use crate::hal::display::{SCREEN_HEIGHT, SCREEN_WIDTH, STRIP_HEIGHT, St7789};
@@ -41,14 +44,50 @@ pub enum ActiveView {
     IrTvBGone,
     NfcLive,
     WifiScan,
+    WifiDetail,
     BleLive { advert_mode: bool },
+    BleDetail,
     UsbDucky,
     FileBrowser(EtherFolder),
     FilePreview,
+    FileActions,
+    ConfirmDelete,
+    TextInput,
     SdInfo,
     BatteryPmic,
     DeviceInfo,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextInputMode {
+    Mkdir,
+    Rename,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileActionItem {
+    Mkdir,
+    Rename,
+    Delete,
+    NextPage,
+}
+
+impl FileActionItem {
+    #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Mkdir => "New Folder (Mkdir)",
+            Self::Rename => "Rename File",
+            Self::Delete => "Delete Entry",
+            Self::NextPage => "Next Page",
+        }
+    }
+}
+
+pub const PICKER_CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.";
+pub const PICKER_DEL_IDX: usize = PICKER_CHARS.len();
+pub const PICKER_OK_IDX: usize = PICKER_CHARS.len() + 1;
+pub const PICKER_TOTAL: usize = PICKER_CHARS.len() + 2;
 
 fn wrap_index(idx: &mut usize, len: usize, delta: i8) {
     if len == 0 {
@@ -84,9 +123,11 @@ pub struct DashboardState {
     pub nfc_irq_low: bool,
     pub wifi_aps: WifiApTable<16>,
     pub wifi_selected: usize,
+    pub wifi_detail_bssid: [u8; 6],
     pub wifi_hop_all: bool,
     pub ble_devices: BleScanTable<16>,
     pub ble_selected: usize,
+    pub ble_detail_mac: [u8; 6],
     pub ble_advert_count: u32,
     pub ble_advert_label: &'static str,
     pub ducky_script_name: String<32>,
@@ -100,6 +141,14 @@ pub struct DashboardState {
     pub sd_cap_bytes: u64,
     pub sd_cap_label: String<16>,
     pub file_preview: FilePreview,
+    pub file_action_selected: usize,
+    pub file_action_target: String<64>,
+    pub file_action_is_dir: bool,
+    pub confirm_delete_yes: bool,
+    pub text_input_mode: TextInputMode,
+    pub text_input_buf: String<16>,
+    pub text_input_cursor: usize,
+    pub text_input_err: &'static str,
     pub ir_signal_selected: usize,
     pub analyzer_rssi: [i16; 7],
     pub analyzer_peak_idx: usize,
@@ -149,9 +198,11 @@ impl DashboardState {
             nfc_irq_low: false,
             wifi_aps: WifiApTable::new(),
             wifi_selected: 0,
+            wifi_detail_bssid: [0; 6],
             wifi_hop_all: false,
             ble_devices: BleScanTable::new(),
             ble_selected: 0,
+            ble_detail_mac: [0; 6],
             ble_advert_count: 0,
             ble_advert_label: "iBeacon / SwiftPair",
             ducky_script_name: String::new(),
@@ -179,6 +230,14 @@ impl DashboardState {
                 s
             },
             file_preview: FilePreview::empty(EtherFolder::SubGhz, ""),
+            file_action_selected: 0,
+            file_action_target: String::new(),
+            file_action_is_dir: false,
+            confirm_delete_yes: false,
+            text_input_mode: TextInputMode::Mkdir,
+            text_input_buf: String::new(),
+            text_input_cursor: 0,
+            text_input_err: "",
             ir_signal_selected: 0,
             analyzer_rssi: [-120; 7],
             analyzer_peak_idx: 4,
@@ -294,6 +353,22 @@ impl DashboardState {
             }
             ActiveView::FileBrowser(_) => {
                 wrap_index(&mut self.dir_selected, self.dir_page.entries.len(), delta);
+                self.dirty_body = true;
+            }
+            ActiveView::FileActions => {
+                let len = self.available_file_actions().len();
+                wrap_index(&mut self.file_action_selected, len, delta);
+                self.dirty_body = true;
+            }
+            ActiveView::ConfirmDelete => {
+                if delta != 0 {
+                    self.confirm_delete_yes = !self.confirm_delete_yes;
+                    self.dirty_body = true;
+                }
+            }
+            ActiveView::TextInput => {
+                wrap_index(&mut self.text_input_cursor, PICKER_TOTAL, delta);
+                self.text_input_err = "";
                 self.dirty_body = true;
             }
             ActiveView::FilePreview if self.file_preview.ir_signals.len() > 1 => {
@@ -448,6 +523,33 @@ impl DashboardState {
                 self.dirty_body = true;
                 Some(entry.action)
             }
+            MenuAction::BleAdvertApple => {
+                self.active_view = ActiveView::BleLive { advert_mode: true };
+                self.active_title = "BLE Advert";
+                self.ble_advert_count = 0;
+                self.ble_advert_label = "Apple Continuity";
+                self.dirty_status = true;
+                self.dirty_body = true;
+                Some(entry.action)
+            }
+            MenuAction::BleAdvertFastPair => {
+                self.active_view = ActiveView::BleLive { advert_mode: true };
+                self.active_title = "BLE Advert";
+                self.ble_advert_count = 0;
+                self.ble_advert_label = "Android FastPair";
+                self.dirty_status = true;
+                self.dirty_body = true;
+                Some(entry.action)
+            }
+            MenuAction::BleAdvertSamsung => {
+                self.active_view = ActiveView::BleLive { advert_mode: true };
+                self.active_title = "BLE Advert";
+                self.ble_advert_count = 0;
+                self.ble_advert_label = "Samsung EasySetup";
+                self.dirty_status = true;
+                self.dirty_body = true;
+                Some(entry.action)
+            }
             MenuAction::UsbRunScript => {
                 self.enter_file_browser(
                     EtherFolder::Scripts,
@@ -573,8 +675,160 @@ impl DashboardState {
         self.dirty_body = true;
     }
 
+    pub fn open_wifi_detail(&mut self) -> bool {
+        let Some(ap) = self.wifi_aps.as_slice().get(self.wifi_selected) else {
+            return false;
+        };
+        self.wifi_detail_bssid = ap.bssid;
+        self.active_view = ActiveView::WifiDetail;
+        self.active_title = "Wi-Fi AP Detail";
+        self.dirty_status = true;
+        self.dirty_body = true;
+        true
+    }
+
+    pub fn open_ble_detail(&mut self) -> bool {
+        let Some(dev) = self.ble_devices.as_slice().get(self.ble_selected) else {
+            return false;
+        };
+        self.ble_detail_mac = dev.mac;
+        self.active_view = ActiveView::BleDetail;
+        self.active_title = "BLE Dev Detail";
+        self.dirty_status = true;
+        self.dirty_body = true;
+        true
+    }
+
+    pub fn available_file_actions(&self) -> Vec<FileActionItem, 4> {
+        let mut items: Vec<FileActionItem, 4> = Vec::new();
+        let _ = items.push(FileActionItem::Mkdir);
+        let has_target = !self.file_action_target.is_empty()
+            && self.file_action_target.as_str() != "."
+            && self.file_action_target.as_str() != "..";
+        if has_target && !self.file_action_is_dir {
+            let _ = items.push(FileActionItem::Rename);
+        }
+        if has_target {
+            let _ = items.push(FileActionItem::Delete);
+        }
+        if self.dir_page.total_pages() > 1 {
+            let _ = items.push(FileActionItem::NextPage);
+        }
+        items
+    }
+
+    pub fn open_file_actions(&mut self, target: &str, is_dir: bool) {
+        self.file_action_target.clear();
+        let _ = self.file_action_target.push_str(target);
+        self.file_action_is_dir = is_dir;
+        self.file_action_selected = 0;
+        self.active_view = ActiveView::FileActions;
+        self.active_title = "File Actions";
+        self.dirty_status = true;
+        self.dirty_body = true;
+    }
+
+    pub fn open_confirm_delete(&mut self) {
+        self.confirm_delete_yes = false;
+        self.active_view = ActiveView::ConfirmDelete;
+        self.active_title = "Confirm Delete";
+        self.dirty_status = true;
+        self.dirty_body = true;
+    }
+
+    pub fn open_text_input(&mut self, mode: TextInputMode, initial: &str) {
+        self.text_input_mode = mode;
+        self.text_input_buf.clear();
+        let limit = match mode {
+            TextInputMode::Mkdir => 8,
+            TextInputMode::Rename => 12,
+        };
+        for ch in initial.chars().take(limit) {
+            let _ = self.text_input_buf.push(ch.to_ascii_uppercase());
+        }
+        self.text_input_cursor = 0;
+        self.text_input_err = "";
+        self.active_view = ActiveView::TextInput;
+        self.active_title = match mode {
+            TextInputMode::Mkdir => "New Folder",
+            TextInputMode::Rename => "Rename File",
+        };
+        self.dirty_status = true;
+        self.dirty_body = true;
+    }
+
+    pub fn text_input_submit(&mut self) -> Option<TextInputMode> {
+        let valid = match self.text_input_mode {
+            TextInputMode::Mkdir => is_valid_dir_name(self.text_input_buf.as_str()),
+            TextInputMode::Rename => is_valid_fat_name(self.text_input_buf.as_str()),
+        };
+        if !valid {
+            self.text_input_err = match self.text_input_mode {
+                TextInputMode::Mkdir => "Need 1-8 A-Z/0-9/_/-",
+                TextInputMode::Rename => "Need valid 8.3 name",
+            };
+            self.dirty_body = true;
+            return None;
+        }
+        let mode = self.text_input_mode;
+        let folder = self.dir_page.folder;
+        self.active_view = ActiveView::FileBrowser(folder);
+        self.active_title = "SD Explorer";
+        self.dir_loading = true;
+        self.dirty_status = true;
+        self.dirty_body = true;
+        Some(mode)
+    }
+
+    pub fn text_input_press(&mut self) -> Option<TextInputMode> {
+        self.text_input_err = "";
+        if self.text_input_cursor == PICKER_DEL_IDX {
+            let _ = self.text_input_buf.pop();
+            self.dirty_body = true;
+            None
+        } else if self.text_input_cursor == PICKER_OK_IDX {
+            self.text_input_submit()
+        } else if let Some(&ch) = PICKER_CHARS.get(self.text_input_cursor) {
+            let max_len = match self.text_input_mode {
+                TextInputMode::Mkdir => 8,
+                TextInputMode::Rename => 12,
+            };
+            if self.text_input_mode == TextInputMode::Mkdir && ch == b'.' {
+                self.text_input_err = "No '.' in folder name";
+            } else if self.text_input_buf.len() < max_len {
+                let _ = self.text_input_buf.push(ch as char);
+            } else {
+                self.text_input_err = "Max length reached";
+            }
+            self.dirty_body = true;
+            None
+        } else {
+            None
+        }
+    }
+
     pub fn back(&mut self) -> bool {
-        if self.active_view == ActiveView::FilePreview {
+        if self.active_view == ActiveView::WifiDetail {
+            self.active_view = ActiveView::WifiScan;
+            self.active_title = "Wi-Fi Scan";
+            self.dirty_status = true;
+            self.dirty_body = true;
+            return true;
+        }
+        if self.active_view == ActiveView::BleDetail {
+            self.active_view = ActiveView::BleLive { advert_mode: false };
+            self.active_title = "BLE Scan";
+            self.dirty_status = true;
+            self.dirty_body = true;
+            return true;
+        }
+        if matches!(
+            self.active_view,
+            ActiveView::FilePreview
+                | ActiveView::FileActions
+                | ActiveView::ConfirmDelete
+                | ActiveView::TextInput
+        ) {
             let folder = self.dir_page.folder;
             self.active_view = ActiveView::FileBrowser(folder);
             self.active_title = "SD Explorer";
@@ -1017,7 +1271,57 @@ impl DashboardState {
                         let _ = Text::new(&line, Point::new(12, y), st).draw(display);
                     }
                 }
-                let _ = Text::new("[ENC: Scroll  BACK: Stop Scan]", Point::new(10, 152), text_sec)
+                let _ = Text::new("[ENC: Scroll  SEL: Detail  BACK: Stop]", Point::new(10, 152), text_sec)
+                    .draw(display);
+            }
+            ActiveView::WifiDetail => {
+                let ap_opt = self
+                    .wifi_aps
+                    .as_slice()
+                    .iter()
+                    .find(|a| a.bssid == self.wifi_detail_bssid)
+                    .or_else(|| self.wifi_aps.as_slice().get(self.wifi_selected));
+                if let Some(ap) = ap_opt {
+                    let mut l1: String<44> = String::new();
+                    let mut l2: String<44> = String::new();
+                    let mut l3: String<44> = String::new();
+                    let mut l4: String<44> = String::new();
+                    let ssid = if ap.hidden_ssid {
+                        "<hidden>"
+                    } else {
+                        ap.ssid.as_str()
+                    };
+                    let _ = write!(l1, "SSID : {}", ssid);
+                    let _ = write!(
+                        l2,
+                        "BSSID: {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+                        ap.bssid[0],
+                        ap.bssid[1],
+                        ap.bssid[2],
+                        ap.bssid[3],
+                        ap.bssid[4],
+                        ap.bssid[5]
+                    );
+                    let _ = write!(
+                        l3,
+                        "Ch   : {}   RSSI: {} dBm",
+                        ap.channel, ap.rssi
+                    );
+                    let _ = write!(
+                        l4,
+                        "Auth : {}   Type: {}",
+                        ap.auth.as_str(),
+                        if ap.is_probe_resp { "ProbeRsp" } else { "Beacon" }
+                    );
+                    let _ = Text::new(&l1, Point::new(12, 44), text_pri).draw(display);
+                    let _ = Text::new(&l2, Point::new(12, 68), text_sec).draw(display);
+                    let _ = Text::new(&l3, Point::new(12, 92), text_sec).draw(display);
+                    let _ = Text::new(&l4, Point::new(12, 116), text_chg).draw(display);
+                } else {
+                    let _ = Text::new("AP no longer in table", Point::new(12, 68), text_warn)
+                        .draw(display);
+                }
+                let _ = Text::new("[BACK: Return to Scan]", Point::new(12, 150), text_sec)
                     .draw(display);
             }
             ActiveView::BleLive { advert_mode } => {
@@ -1082,9 +1386,80 @@ impl DashboardState {
                             let _ = Text::new(&line, Point::new(12, y), st).draw(display);
                         }
                     }
-                    let _ = Text::new("[ENC: Scroll  BACK: Stop Scan]", Point::new(10, 152), text_sec)
+                    let _ = Text::new("[ENC: Scroll  SEL: Detail  BACK: Stop]", Point::new(10, 152), text_sec)
                         .draw(display);
                 }
+            }
+            ActiveView::BleDetail => {
+                let dev_opt = self
+                    .ble_devices
+                    .as_slice()
+                    .iter()
+                    .find(|d| d.mac == self.ble_detail_mac)
+                    .or_else(|| self.ble_devices.as_slice().get(self.ble_selected));
+                if let Some(dev) = dev_opt {
+                    let mut l1: String<44> = String::new();
+                    let mut l2: String<44> = String::new();
+                    let mut l3: String<44> = String::new();
+                    let mut l4: String<48> = String::new();
+                    let name = if dev.name.is_empty() {
+                        "<unnamed>"
+                    } else {
+                        dev.name.as_str()
+                    };
+                    let _ = write!(l1, "Name: {}", name);
+                    let addr_lbl = match dev.addr_type {
+                        0 => "Public",
+                        1 => "Random",
+                        2 => "PubID",
+                        3 => "RndID",
+                        _ => "Other",
+                    };
+                    let _ = write!(
+                        l2,
+                        "MAC : {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X} ({})",
+                        dev.mac[0],
+                        dev.mac[1],
+                        dev.mac[2],
+                        dev.mac[3],
+                        dev.mac[4],
+                        dev.mac[5],
+                        addr_lbl
+                    );
+                    let _ = write!(l3, "RSSI: {} dBm", dev.rssi);
+                    if let Some(tx) = dev.tx_power {
+                        let _ = write!(l3, "  TX: {}dBm", tx);
+                    }
+                    if let Some(fl) = dev.flags {
+                        let _ = write!(l3, "  Fl:0x{:02X}", fl);
+                    }
+                    if let Some(mid) = dev.manufacturer_id {
+                        let vendor = match mid {
+                            0x004C => "Apple",
+                            0x0006 => "MSFT",
+                            0x0075 => "Samsung",
+                            0x00E0 => "Google",
+                            _ => "Mfr",
+                        };
+                        let _ = write!(l4, "{}(0x{:04X}):", vendor, mid);
+                        for &b in dev.manufacturer_data.iter().take(6) {
+                            let _ = write!(l4, " {:02X}", b);
+                        }
+                    } else if let Some(uuid) = dev.service_uuid16 {
+                        let _ = write!(l4, "Service UUID16: 0x{:04X}", uuid);
+                    } else {
+                        let _ = l4.push_str("Adv: No MFR / UUID16 data");
+                    }
+                    let _ = Text::new(&l1, Point::new(10, 44), text_pri).draw(display);
+                    let _ = Text::new(&l2, Point::new(10, 68), text_sec).draw(display);
+                    let _ = Text::new(&l3, Point::new(10, 92), text_sec).draw(display);
+                    let _ = Text::new(&l4, Point::new(10, 116), text_chg).draw(display);
+                } else {
+                    let _ = Text::new("Device no longer in table", Point::new(12, 68), text_warn)
+                        .draw(display);
+                }
+                let _ = Text::new("[BACK: Return to Scan]", Point::new(10, 150), text_sec)
+                    .draw(display);
             }
             ActiveView::UsbDucky => {
                 let mut l1: String<48> = String::new();
@@ -1165,13 +1540,136 @@ impl DashboardState {
                         }
                         let _ = Text::new(&line, Point::new(12, y), st).draw(display);
                     }
-                    let hint = match (self.dir_page.has_prev(), self.dir_page.has_next()) {
-                        (_, true) => "[SEL: Open  HOLD: NextPg  BACK: Up]",
-                        (true, false) => "[SEL: Open  HOLD: Page1   BACK: Up]",
-                        (false, false) => "[SEL: Open  BACK: Up/Menu]",
+                    let hint = if self.dir_page.total_pages() > 1 {
+                        "[SEL: Open  HOLD: Actions/Pg  BACK: Up]"
+                    } else {
+                        "[SEL: Open  HOLD: Actions  BACK: Up]"
                     };
                     let _ = Text::new(hint, Point::new(10, 152), text_sec).draw(display);
                 }
+            }
+            ActiveView::FileActions => {
+                let mut hdr: String<52> = String::new();
+                if self.file_action_target.is_empty() {
+                    let _ = write!(hdr, "Dir: {}", self.dir_path);
+                } else {
+                    let _ = write!(hdr, "Target: {}", self.file_action_target);
+                }
+                let _ = Text::new(&hdr, Point::new(10, 36), text_pri).draw(display);
+
+                let actions = self.available_file_actions();
+                for (idx, act) in actions.iter().enumerate() {
+                    let y = 56 + (idx as i32 * 22);
+                    let rect = Rectangle::new(Point::new(8, y - 12), Size::new(304, 18));
+                    let st = if idx == self.file_action_selected {
+                        let _ = rect
+                            .into_styled(PrimitiveStyle::with_fill(pri))
+                            .draw(display);
+                        text_sel
+                    } else if *act == FileActionItem::Delete {
+                        text_warn
+                    } else {
+                        text_sec
+                    };
+                    let _ = Text::new(act.label(), Point::new(16, y), st).draw(display);
+                }
+                let _ = Text::new("[ENC: Pick  SEL: Run  BACK: Cancel]", Point::new(10, 152), text_sec)
+                    .draw(display);
+            }
+            ActiveView::ConfirmDelete => {
+                let mut msg: String<52> = String::new();
+                let _ = write!(msg, "Delete {}?", self.file_action_target);
+                let _ = Text::new(&msg, Point::new(14, 48), text_warn).draw(display);
+                let _ = Text::new("This cannot be undone.", Point::new(14, 68), text_sec)
+                    .draw(display);
+
+                let cancel_rect = Rectangle::new(Point::new(24, 92), Size::new(120, 24));
+                let del_rect = Rectangle::new(Point::new(172, 92), Size::new(120, 24));
+                if !self.confirm_delete_yes {
+                    let _ = cancel_rect
+                        .into_styled(PrimitiveStyle::with_fill(pri))
+                        .draw(display);
+                    let _ = Text::new("Cancel", Point::new(62, 108), text_sel).draw(display);
+                    let _ = del_rect
+                        .into_styled(PrimitiveStyle::with_stroke(warn, 1))
+                        .draw(display);
+                    let _ = Text::new("DELETE", Point::new(212, 108), text_warn).draw(display);
+                } else {
+                    let _ = cancel_rect
+                        .into_styled(PrimitiveStyle::with_stroke(dim, 1))
+                        .draw(display);
+                    let _ = Text::new("Cancel", Point::new(62, 108), text_sec).draw(display);
+                    let _ = del_rect
+                        .into_styled(PrimitiveStyle::with_fill(warn))
+                        .draw(display);
+                    let _ = Text::new("DELETE", Point::new(212, 108), text_sel).draw(display);
+                }
+                let _ = Text::new("[ENC: Toggle  SEL: Confirm  BACK: Cancel]", Point::new(10, 150), text_sec)
+                    .draw(display);
+            }
+            ActiveView::TextInput => {
+                let mut hdr: String<48> = String::new();
+                match self.text_input_mode {
+                    TextInputMode::Mkdir => {
+                        let _ = write!(hdr, "Mkdir in {} (1-8 chars)", self.dir_path);
+                    }
+                    TextInputMode::Rename => {
+                        let _ = write!(hdr, "Rename {} (8.3)", self.file_action_target);
+                    }
+                }
+                let _ = Text::new(&hdr, Point::new(10, 36), text_pri).draw(display);
+
+                let _ = Rectangle::new(Point::new(10, 46), Size::new(300, 22))
+                    .into_styled(PrimitiveStyle::with_stroke(pri, 1))
+                    .draw(display);
+                let mut input_line: String<24> = String::new();
+                let _ = write!(input_line, "> {}_", self.text_input_buf);
+                let _ = Text::new(&input_line, Point::new(16, 61), text_sec).draw(display);
+
+                // Compact rotary character wheel centered on text_input_cursor (7 visible slots)
+                const SLOTS: isize = 7;
+                let half = SLOTS / 2;
+                for offset in -half..=half {
+                    let idx = (self.text_input_cursor as isize + offset)
+                        .rem_euclid(PICKER_TOTAL as isize) as usize;
+                    let slot_x = 16 + ((offset + half) as i32 * 42);
+                    let rect = Rectangle::new(Point::new(slot_x, 82), Size::new(36, 22));
+                    let st = if offset == 0 {
+                        let _ = rect
+                            .into_styled(PrimitiveStyle::with_fill(pri))
+                            .draw(display);
+                        text_sel
+                    } else {
+                        let _ = rect
+                            .into_styled(PrimitiveStyle::with_stroke(dim, 1))
+                            .draw(display);
+                        text_sec
+                    };
+                    let mut tok: String<4> = String::new();
+                    if idx == PICKER_DEL_IDX {
+                        let _ = tok.push_str("DEL");
+                    } else if idx == PICKER_OK_IDX {
+                        let _ = tok.push_str("OK");
+                    } else if let Some(&c) = PICKER_CHARS.get(idx) {
+                        let _ = tok.push(c as char);
+                    }
+                    let tx = slot_x + if tok.len() == 1 { 15 } else { 8 };
+                    let _ = Text::new(&tok, Point::new(tx, 97), st).draw(display);
+                }
+
+                if !self.text_input_err.is_empty() {
+                    let _ = Text::new(self.text_input_err, Point::new(10, 126), text_warn)
+                        .draw(display);
+                } else {
+                    let _ = Text::new(
+                        "Pick char + SEL, or select OK / HOLD SEL",
+                        Point::new(10, 126),
+                        text_chg,
+                    )
+                    .draw(display);
+                }
+                let _ = Text::new("[ENC: Wheel  SEL: Pick  BACK: Cancel]", Point::new(10, 152), text_sec)
+                    .draw(display);
             }
             ActiveView::FilePreview => {
                 let mut hdr: String<52> = String::new();
@@ -1576,5 +2074,71 @@ mod tests {
         assert_eq!(dash.select(), Some(MenuAction::NfcSaved));
         assert_eq!(dash.active_view, ActiveView::FileBrowser(EtherFolder::Nfc));
         assert_eq!(dash.dir_path.as_str(), "/ether/nfc");
+    }
+
+    #[test]
+    fn wifi_ble_detail_and_sd_file_actions_picker() {
+        let mut dash = DashboardState::new();
+        // Wi-Fi detail view
+        let ap = crate::modules::wifi::scan::WifiApRecord {
+            bssid: [0x11, 0x22, 0x33, 0x44, 0x55, 0x66],
+            ssid: String::try_from("TestAP").unwrap(),
+            hidden_ssid: false,
+            channel: 6,
+            rssi: -52,
+            auth: crate::modules::wifi::scan::WifiAuthMode::Wpa2,
+            is_probe_resp: false,
+        };
+        dash.wifi_aps.upsert(ap);
+        dash.active_view = ActiveView::WifiScan;
+        assert!(dash.open_wifi_detail());
+        assert_eq!(dash.active_view, ActiveView::WifiDetail);
+        assert_eq!(dash.wifi_detail_bssid, [0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+        assert!(dash.back());
+        assert_eq!(dash.active_view, ActiveView::WifiScan);
+
+        // BLE detail view
+        let dev = crate::modules::ble::advert::parse_ble_adv(
+            [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF],
+            1,
+            -60,
+            &[0x02, 0x01, 0x06],
+        )
+        .unwrap();
+        dash.ble_devices.upsert(dev);
+        dash.active_view = ActiveView::BleLive { advert_mode: false };
+        assert!(dash.open_ble_detail());
+        assert_eq!(dash.active_view, ActiveView::BleDetail);
+        assert!(dash.back());
+        assert_eq!(dash.active_view, ActiveView::BleLive { advert_mode: false });
+
+        // File actions + ConfirmDelete + TextInput
+        dash.enter_file_browser(EtherFolder::SubGhz, "/ether/subghz", "Files");
+        dash.open_file_actions("CAP001.SUB", false);
+        assert_eq!(dash.active_view, ActiveView::FileActions);
+        let acts = dash.available_file_actions();
+        assert_eq!(acts.as_slice(), &[FileActionItem::Mkdir, FileActionItem::Rename, FileActionItem::Delete]);
+
+        dash.open_confirm_delete();
+        assert!(!dash.confirm_delete_yes);
+        dash.move_selection(1);
+        assert!(dash.confirm_delete_yes);
+        assert!(dash.back());
+        assert_eq!(dash.active_view, ActiveView::FileBrowser(EtherFolder::SubGhz));
+
+        dash.open_text_input(TextInputMode::Mkdir, "");
+        assert_eq!(dash.active_view, ActiveView::TextInput);
+        // Cursor 0 is 'A', pick 'A', move +1 to 'B', pick 'B', then submit
+        assert_eq!(dash.text_input_press(), None);
+        dash.move_selection(1);
+        assert_eq!(dash.text_input_press(), None);
+        assert_eq!(dash.text_input_buf.as_str(), "AB");
+        assert_eq!(dash.text_input_submit(), Some(TextInputMode::Mkdir));
+        assert_eq!(dash.active_view, ActiveView::FileBrowser(EtherFolder::SubGhz));
+
+        dash.open_text_input(TextInputMode::Rename, "CAP001.SUB");
+        assert_eq!(dash.text_input_buf.as_str(), "CAP001.SUB");
+        assert_eq!(dash.text_input_submit(), Some(TextInputMode::Rename));
+        assert_eq!(dash.active_view, ActiveView::FileBrowser(EtherFolder::SubGhz));
     }
 }

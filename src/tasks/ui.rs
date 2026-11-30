@@ -22,7 +22,7 @@ use crate::{
     modules::ir::protocols::TVBGONE_CODES,
     storage::{flipper_fs::DeviceConfig, sd_browser::matches_ext},
     ui::{
-        dashboard::{ActiveView, DashboardState},
+        dashboard::{ActiveView, DashboardState, FileActionItem, TextInputMode},
         menu::MenuAction,
     },
 };
@@ -72,6 +72,81 @@ async fn handle_input_event(
                     dash.dirty_body = true;
                     let dump = dash.active_title == "NFC Dump";
                     let _ = NFC_COMMANDS.try_send(NfcCommand::StartPoll { dump });
+                }
+                ActiveView::WifiScan => {
+                    let _ = dash.open_wifi_detail();
+                }
+                ActiveView::BleLive { advert_mode: false } => {
+                    let _ = dash.open_ble_detail();
+                }
+                ActiveView::FileActions => {
+                    let actions = dash.available_file_actions();
+                    if let Some(&act) = actions.get(dash.file_action_selected) {
+                        match act {
+                            FileActionItem::Mkdir => {
+                                dash.open_text_input(TextInputMode::Mkdir, "");
+                            }
+                            FileActionItem::Rename => {
+                                let initial = dash.file_action_target.clone();
+                                dash.open_text_input(TextInputMode::Rename, initial.as_str());
+                            }
+                            FileActionItem::Delete => {
+                                dash.open_confirm_delete();
+                            }
+                            FileActionItem::NextPage => {
+                                let next_page =
+                                    (dash.dir_page.page + 1) % dash.dir_page.total_pages().max(1);
+                                let folder = dash.dir_page.folder;
+                                dash.active_view = ActiveView::FileBrowser(folder);
+                                dash.active_title = "SD Explorer";
+                                dash.dir_loading = true;
+                                dash.dirty_status = true;
+                                dash.dirty_body = true;
+                                let _ = STORAGE_COMMANDS.try_send(StorageCommand::ListPath {
+                                    path: dash.dir_path.clone(),
+                                    page: next_page,
+                                });
+                            }
+                        }
+                    }
+                }
+                ActiveView::ConfirmDelete => {
+                    if dash.confirm_delete_yes {
+                        let folder = dash.dir_page.folder;
+                        dash.active_view = ActiveView::FileBrowser(folder);
+                        dash.active_title = "SD Explorer";
+                        dash.dir_loading = true;
+                        dash.dirty_status = true;
+                        dash.dirty_body = true;
+                        let _ = STORAGE_COMMANDS.try_send(StorageCommand::DeleteEntry {
+                            path: dash.dir_path.clone(),
+                            name: dash.file_action_target.clone(),
+                            page: dash.dir_page.page,
+                        });
+                    } else {
+                        dash.back();
+                    }
+                }
+                ActiveView::TextInput => {
+                    if let Some(mode) = dash.text_input_press() {
+                        match mode {
+                            TextInputMode::Mkdir => {
+                                let _ = STORAGE_COMMANDS.try_send(StorageCommand::MakeDir {
+                                    path: dash.dir_path.clone(),
+                                    dirname: dash.text_input_buf.clone(),
+                                    page: dash.dir_page.page,
+                                });
+                            }
+                            TextInputMode::Rename => {
+                                let _ = STORAGE_COMMANDS.try_send(StorageCommand::RenameFile {
+                                    path: dash.dir_path.clone(),
+                                    old_name: dash.file_action_target.clone(),
+                                    new_name: dash.text_input_buf.clone(),
+                                    page: dash.dir_page.page,
+                                });
+                            }
+                        }
+                    }
                 }
                 ActiveView::FileBrowser(_) => {
                     if let Some(entry) = dash.selected_dir_entry().cloned() {
@@ -231,6 +306,27 @@ async fn handle_input_event(
                                 let _ = WIFI_COMMANDS.try_send(WifiCommand::StopScan);
                                 let _ = BLE_COMMANDS.try_send(BleCommand::StartAdvertSwiftPair);
                             }
+                            MenuAction::BleAdvertApple => {
+                                let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
+                                let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
+                                let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::StopScan);
+                                let _ = BLE_COMMANDS.try_send(BleCommand::StartAdvertApple);
+                            }
+                            MenuAction::BleAdvertFastPair => {
+                                let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
+                                let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
+                                let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::StopScan);
+                                let _ = BLE_COMMANDS.try_send(BleCommand::StartAdvertFastPair);
+                            }
+                            MenuAction::BleAdvertSamsung => {
+                                let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
+                                let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
+                                let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::StopScan);
+                                let _ = BLE_COMMANDS.try_send(BleCommand::StartAdvertSamsung);
+                            }
                             MenuAction::UsbQuickTest => {
                                 let _ = USB_COMMANDS.try_send(UsbCommand::RunQuickTest);
                             }
@@ -306,16 +402,38 @@ async fn handle_input_event(
                             filename: dash.file_preview.name.clone(),
                             emulate: true,
                         });
+                    } else {
+                        let name = dash.file_preview.name.clone();
+                        dash.open_file_actions(name.as_str(), false);
                     }
                 }
-                ActiveView::FileBrowser(_) if dash.dir_page.total_pages() > 1 => {
-                    let next_page = (dash.dir_page.page + 1) % dash.dir_page.total_pages();
-                    dash.dir_loading = true;
-                    dash.dirty_body = true;
-                    let _ = STORAGE_COMMANDS.try_send(StorageCommand::ListPath {
-                        path: dash.dir_path.clone(),
-                        page: next_page,
-                    });
+                ActiveView::FileBrowser(_) => {
+                    if let Some(entry) = dash.selected_dir_entry().cloned() {
+                        dash.open_file_actions(entry.name.as_str(), entry.is_dir);
+                    } else {
+                        dash.open_file_actions("", true);
+                    }
+                }
+                ActiveView::TextInput => {
+                    if let Some(mode) = dash.text_input_submit() {
+                        match mode {
+                            TextInputMode::Mkdir => {
+                                let _ = STORAGE_COMMANDS.try_send(StorageCommand::MakeDir {
+                                    path: dash.dir_path.clone(),
+                                    dirname: dash.text_input_buf.clone(),
+                                    page: dash.dir_page.page,
+                                });
+                            }
+                            TextInputMode::Rename => {
+                                let _ = STORAGE_COMMANDS.try_send(StorageCommand::RenameFile {
+                                    path: dash.dir_path.clone(),
+                                    old_name: dash.file_action_target.clone(),
+                                    new_name: dash.text_input_buf.clone(),
+                                    page: dash.dir_page.page,
+                                });
+                            }
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -473,14 +591,17 @@ async fn handle_app_event(
         AppEvent::WifiAp(ap) => {
             dash.wifi_aps.upsert(ap);
             dash.wifi_aps.sort_by_rssi();
-            if dash.active_view == ActiveView::WifiScan {
+            if matches!(dash.active_view, ActiveView::WifiScan | ActiveView::WifiDetail) {
                 dash.dirty_body = true;
             }
         }
         AppEvent::BleDevice(dev) => {
             dash.ble_devices.upsert(dev);
             dash.ble_devices.sort_by_rssi();
-            if dash.active_view == (ActiveView::BleLive { advert_mode: false }) {
+            if matches!(
+                dash.active_view,
+                ActiveView::BleLive { advert_mode: false } | ActiveView::BleDetail
+            ) {
                 dash.dirty_body = true;
             }
         }
