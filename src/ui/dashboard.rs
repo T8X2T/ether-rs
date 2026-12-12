@@ -45,6 +45,7 @@ pub enum ActiveView {
     NfcLive,
     WifiScan,
     WifiDetail,
+    WifiWebUi,
     BleLive { advert_mode: bool },
     BleDetail,
     UsbDucky,
@@ -125,6 +126,9 @@ pub struct DashboardState {
     pub wifi_selected: usize,
     pub wifi_detail_bssid: [u8; 6],
     pub wifi_hop_all: bool,
+    pub webui_running: bool,
+    pub webui_clients: u8,
+    pub webui_requests: u32,
     pub ble_devices: BleScanTable<16>,
     pub ble_selected: usize,
     pub ble_detail_mac: [u8; 6],
@@ -200,6 +204,9 @@ impl DashboardState {
             wifi_selected: 0,
             wifi_detail_bssid: [0; 6],
             wifi_hop_all: false,
+            webui_running: false,
+            webui_clients: 0,
+            webui_requests: 0,
             ble_devices: BleScanTable::new(),
             ble_selected: 0,
             ble_detail_mac: [0; 6],
@@ -493,6 +500,16 @@ impl DashboardState {
             }
             MenuAction::WifiToggleHopMode => {
                 self.wifi_hop_all = !self.wifi_hop_all;
+                self.dirty_body = true;
+                Some(entry.action)
+            }
+            MenuAction::WifiWebUi => {
+                self.active_view = ActiveView::WifiWebUi;
+                self.active_title = "Wi-Fi WebUI";
+                self.webui_running = false;
+                self.webui_clients = 0;
+                self.webui_requests = 0;
+                self.dirty_status = true;
                 self.dirty_body = true;
                 Some(entry.action)
             }
@@ -1273,6 +1290,32 @@ impl DashboardState {
                     }
                 }
                 let _ = Text::new("[ENC: Scroll  SEL: Detail  BACK: Stop]", Point::new(10, 152), text_sec)
+                    .draw(display);
+            }
+            ActiveView::WifiWebUi => {
+                let status_str = if self.webui_running {
+                    "RUNNING"
+                } else {
+                    "STARTING..."
+                };
+                let status_style = if self.webui_running { text_pri } else { text_sec };
+                let mut l1: String<40> = String::new();
+                let mut l2: String<40> = String::new();
+                let mut l3: String<40> = String::new();
+                let mut l4: String<40> = String::new();
+                let _ = write!(l1, "Status : {}", status_str);
+                let _ = write!(l2, "SSID   : Ether-RS (Open, Ch 6)");
+                let _ = write!(l3, "URL    : http://192.168.4.1");
+                let _ = write!(
+                    l4,
+                    "Clients: {}   HTTP Req: {}",
+                    self.webui_clients, self.webui_requests
+                );
+                let _ = Text::new(&l1, Point::new(14, 48), status_style).draw(display);
+                let _ = Text::new(&l2, Point::new(14, 72), text_sec).draw(display);
+                let _ = Text::new(&l3, Point::new(14, 96), text_pri).draw(display);
+                let _ = Text::new(&l4, Point::new(14, 120), text_sec).draw(display);
+                let _ = Text::new("BACK: Stop SoftAP & WebUI", Point::new(14, 152), text_sec)
                     .draw(display);
             }
             ActiveView::WifiDetail => {

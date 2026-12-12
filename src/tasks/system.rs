@@ -4,6 +4,7 @@ use crate::{
     sys::bus::{
         BATTERY_TELEMETRY, LED_COMMANDS, LED_CONFIG_READY, LED_RMT_RELEASED, LED_RMT_RETURN,
         LedCommand, POWER_COMMANDS, PowerCommand, RMT_BORROW_STATE, RmtBorrowState, SendCh0,
+        TELEMETRY_SNAPSHOT,
     },
     hal::{
         board::{PowerGaugeDevices, recover_i2c0_runtime},
@@ -26,6 +27,13 @@ pub async fn power_gauge_task(devs: PowerGaugeDevices) {
             "[bat] BQ27220 soc={}% v={}mV i={}mA chg={:?}",
             init.soc_pct, init.voltage_mv, init.current_ma, init.charge_state
         );
+        {
+            let mut snap = TELEMETRY_SNAPSHOT.lock().await;
+            snap.voltage_mv = init.voltage_mv;
+            snap.current_ma = init.current_ma;
+            snap.soc_pct = init.soc_pct;
+            snap.charge_state = init.charge_state;
+        }
         let _ = BATTERY_TELEMETRY.try_send(init);
     }
 
@@ -41,6 +49,13 @@ pub async fn power_gauge_task(devs: PowerGaugeDevices) {
             Either::First(()) => match mon.read_telemetry().await {
                 Ok(telem) => {
                     consecutive_i2c_errs = 0;
+                    {
+                        let mut snap = TELEMETRY_SNAPSHOT.lock().await;
+                        snap.voltage_mv = telem.voltage_mv;
+                        snap.current_ma = telem.current_ma;
+                        snap.soc_pct = telem.soc_pct;
+                        snap.charge_state = telem.charge_state;
+                    }
                     let _ = BATTERY_TELEMETRY.try_send(telem);
                 }
                 Err(()) => {

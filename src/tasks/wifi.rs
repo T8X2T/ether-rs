@@ -1,16 +1,21 @@
-//! Wi-Fi task: clean mode switcher across Passive Sniffer, SoftAP (`embassy-net`),
-//! and STA (`embassy-net` DHCPv4) without leaking `esp-wifi` resources.
+//! Wi-Fi task: clean mode switcher across Passive Sniffer, SoftAP + DHCPv4 + WebUI
+//! (`embassy-net`), SoftAP, and STA (`embassy-net` DHCPv4) without leaking `esp-wifi` resources.
 
 use crate::{
     hal::led::Rgb,
     modules::wifi::{
+        dhcp::run_dhcp_server,
         net::{WIFI_NET_RESOURCES, WifiMode, WifiNetSession},
         scan::{WIFI_ALL_CHANNELS, WIFI_PRIORITY_CHANNELS},
         sniffer::{WIFI_SNIFFER_QUEUE, WifiScanner},
+        webui::{WEBUI_CHANNEL, WEBUI_SSID, run_webui_server},
     },
     sys::bus::{APP_EVENTS, AppEvent, LED_COMMANDS, LedCommand, WIFI_COMMANDS, WifiCommand},
 };
-use embassy_futures::select::{Either, select};
+use embassy_futures::{
+    join::{join, join3},
+    select::{Either, select},
+};
 use embassy_net::StackResources;
 use esp_hal::peripherals::WIFI;
 use esp_println::println;
@@ -99,6 +104,63 @@ pub async fn wifi_task(
                     }
                 }
             }
+            WifiCommand::StartWebUi => {
+                match WifiNetSession::start_ap(
+                    wifi_ctrl,
+                    wifi.reborrow(),
+                    net_res,
+                    net_seed,
+                    WEBUI_SSID,
+                    "",
+                    WEBUI_CHANNEL,
+                )
+                .await
+                {
+                    Ok(mut session) => {
+                        _active_mode = WifiMode::Ap;
+                        println!(
+                            "[wifi] WebUI SoftAP '{}' ch={} up (http://192.168.4.1)",
+                            WEBUI_SSID, WEBUI_CHANNEL
+                        );
+                        let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
+                            r: 0,
+                            g: 220,
+                            b: 180,
+                        }));
+
+                        let stack = session.stack;
+                        let services = join3(
+                            session.runner.run(),
+                            run_dhcp_server(stack),
+                            run_webui_server(stack),
+                        );
+                        match select(services, WIFI_COMMANDS.receive()).await {
+                            Either::First(_) => {}
+                            Either::Second(next) => match next {
+                                WifiCommand::Stop | WifiCommand::StopScan => {}
+                                other => pending_cmd = Some(other),
+                            },
+                        }
+
+                        session.stop().await;
+                        let _ = APP_EVENTS.try_send(AppEvent::WebUiStatus {
+                            running: false,
+                            clients: 0,
+                            requests: 0,
+                        });
+                        _active_mode = WifiMode::Idle;
+                        let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
+                    }
+                    Err(e) => {
+                        println!("[wifi] WebUI start error: {:?}", e);
+                        let _ = APP_EVENTS.try_send(AppEvent::WebUiStatus {
+                            running: false,
+                            clients: 0,
+                            requests: 0,
+                        });
+                    }
+                }
+            }
             WifiCommand::StartAp {
                 ssid,
                 password,
@@ -117,14 +179,20 @@ pub async fn wifi_task(
                 {
                     Ok(mut session) => {
                         _active_mode = WifiMode::Ap;
-                        println!("[wifi] SoftAP '{}' ch={} up (192.168.4.1)", ssid.as_str(), channel);
+                        println!(
+                            "[wifi] SoftAP '{}' ch={} up (192.168.4.1)",
+                            ssid.as_str(),
+                            channel
+                        );
                         let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
                             r: 0,
                             g: 180,
                             b: 220,
                         }));
 
-                        match select(session.runner.run(), WIFI_COMMANDS.receive()).await {
+                        let stack = session.stack;
+                        let services = join(session.runner.run(), run_dhcp_server(stack));
+                        match select(services, WIFI_COMMANDS.receive()).await {
                             Either::First(_) => {}
                             Either::Second(next) => match next {
                                 WifiCommand::Stop | WifiCommand::StopScan => {}

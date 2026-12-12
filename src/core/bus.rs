@@ -4,7 +4,7 @@ use crate::{
     hal::{
         input::InputEvent,
         led::{LedBrightness, LedColor, Rgb},
-        power::BatteryTelemetry,
+        power::{BatteryTelemetry, ChargeState},
     },
     modules::{
         ble::advert::BleScanRecord,
@@ -94,6 +94,7 @@ pub enum WifiCommand {
     },
     SetHopMode(bool),
     StopScan,
+    StartWebUi,
     StartAp {
         ssid: String<32>,
         password: String<64>,
@@ -104,6 +105,64 @@ pub enum WifiCommand {
         password: String<64>,
     },
     Stop,
+}
+
+#[derive(Clone, Debug)]
+pub enum WebUiSdRequest {
+    ListDir {
+        path: String<128>,
+    },
+    FileLength {
+        path: String<128>,
+        filename: String<64>,
+    },
+    ReadChunk {
+        path: String<128>,
+        filename: String<64>,
+        offset: u32,
+        max_len: u16,
+    },
+    WriteChunk {
+        path: String<128>,
+        filename: String<64>,
+        len: u16,
+        truncate: bool,
+    },
+    DeleteEntry {
+        path: String<128>,
+        filename: String<64>,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum WebUiSdResponse {
+    DirListed { ok: bool },
+    FileLength(Option<u32>),
+    ChunkRead { len: u16, eof: bool, ok: bool },
+    Ok(bool),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DeviceTelemetrySnapshot {
+    pub voltage_mv: u16,
+    pub current_ma: i16,
+    pub soc_pct: u8,
+    pub charge_state: ChargeState,
+    pub sd_mounted: bool,
+    pub sd_capacity_bytes: u64,
+}
+
+impl DeviceTelemetrySnapshot {
+    pub const fn new() -> Self {
+        Self {
+            voltage_mv: 0,
+            current_ma: 0,
+            soc_pct: 0,
+            charge_state: ChargeState::NotCharging,
+            sd_mounted: false,
+            sd_capacity_bytes: 0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -220,6 +279,11 @@ pub enum AppEvent {
         pages: u16,
     },
     WifiAp(WifiApRecord),
+    WebUiStatus {
+        running: bool,
+        clients: u8,
+        requests: u32,
+    },
     BleDevice(BleScanRecord),
     BleAdvertTick,
     UsbProgress {
@@ -255,6 +319,10 @@ pub static USB_COMMANDS: Channel<CriticalSectionRawMutex, UsbCommand, 8> = Chann
 pub static DUCKY_STREAM: Channel<CriticalSectionRawMutex, DuckyStreamMsg, 32> = Channel::new();
 pub static DUCKY_ABORT: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 pub static STORAGE_COMMANDS: Channel<CriticalSectionRawMutex, StorageCommand, 8> = Channel::new();
+pub static WEBUI_SD_REQ: Channel<CriticalSectionRawMutex, WebUiSdRequest, 1> = Channel::new();
+pub static WEBUI_SD_RESP: Signal<CriticalSectionRawMutex, WebUiSdResponse> = Signal::new();
+pub static TELEMETRY_SNAPSHOT: Mutex<CriticalSectionRawMutex, DeviceTelemetrySnapshot> =
+    Mutex::new(DeviceTelemetrySnapshot::new());
 pub static SD_STATUS: Signal<CriticalSectionRawMutex, bool> = Signal::new();
 pub static APP_EVENTS: Channel<CriticalSectionRawMutex, AppEvent, 32> = Channel::new();
 

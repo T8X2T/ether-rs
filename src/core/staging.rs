@@ -34,3 +34,5 @@ pub static IR_RAW_STAGING: Mutex<CriticalSectionRawMutex, Vec<i32, MAX_IR_TIMING
 pub static NFC_SAVE_STAGING: Mutex<CriticalSectionRawMutex, Option<NfcDump>> = Mutex::new(None);
 pub static NFC_CUSTOM_KEYS: Mutex<CriticalSectionRawMutex, Vec<[u8; 6], MAX_CUSTOM_MIFARE_KEYS>> =
     Mutex::new(Vec::new());
+pub static WEBUI_SD_BUF: Mutex<CriticalSectionRawMutex, [u8; 512]> = Mutex::new([0u8; 512]);
+pub static WEBUI_DIR_STAGING: Mutex<CriticalSectionRawMutex, Option<DirPage>> = Mutex::new(None);

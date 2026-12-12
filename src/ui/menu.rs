@@ -45,6 +45,7 @@ pub enum MenuAction {
     NfcSaved,
     WifiScanAps,
     WifiToggleHopMode,
+    WifiWebUi,
     BleScan,
     BleAdvertIBeacon,
     BleAdvertSwiftPair,
@@ -136,7 +137,8 @@ pub fn build_menu(id: MenuId) -> OptionList<12> {
         }
         MenuId::Wifi => {
             list.push("Scan APs", MenuAction::WifiScanAps)
-                .push("Hop Mode: All / 1-6-11", MenuAction::WifiToggleHopMode);
+                .push("Hop Mode: All / 1-6-11", MenuAction::WifiToggleHopMode)
+                .push("WebUI (SoftAP)", MenuAction::WifiWebUi);
         }
         MenuId::Ble => {
             list.push("BLE Scan", MenuAction::BleScan)

@@ -33,11 +33,12 @@ use crate::{
         bus::{
             APP_EVENTS, AppEvent, DUCKY_ABORT, DUCKY_STREAM, DuckyStreamMsg, IR_COMMANDS,
             IrCommand, LED_CONFIG_READY, NFC_COMMANDS, NfcCommand, RF_COMMANDS, RfCommand,
-            SD_STATUS, STORAGE_COMMANDS, StorageCommand, UI_CONFIG_READY, USB_COMMANDS, UsbCommand,
+            SD_STATUS, STORAGE_COMMANDS, StorageCommand, TELEMETRY_SNAPSHOT, UI_CONFIG_READY,
+            USB_COMMANDS, UsbCommand, WEBUI_SD_REQ, WEBUI_SD_RESP, WebUiSdRequest, WebUiSdResponse,
         },
         staging::{
             DIR_PAGE_STAGING, FILE_PREVIEW_STAGING, IR_RAW_STAGING, NFC_CUSTOM_KEYS,
-            NFC_SAVE_STAGING, RF_TX_STAGING, SUB_SAVE_STAGING,
+            NFC_SAVE_STAGING, RF_TX_STAGING, SUB_SAVE_STAGING, WEBUI_DIR_STAGING, WEBUI_SD_BUF,
         },
     },
 };
@@ -598,12 +599,22 @@ pub async fn storage_task(dev: SdCardDevice) {
         mount_and_init_chunked(&mut storage, spi_bus, &mut sub_seq, &mut ir_seq, &mut nfc_seq).await
     {
         println!("[sd] mounted ok cap={}B", cap);
+        {
+            let mut snap = TELEMETRY_SNAPSHOT.lock().await;
+            snap.sd_mounted = true;
+            snap.sd_capacity_bytes = cap;
+        }
         SD_STATUS.signal(true);
         let _ = APP_EVENTS.try_send(AppEvent::SdCapacity(cap));
         LED_CONFIG_READY.signal(cfg);
         UI_CONFIG_READY.signal(cfg);
     } else {
         println!("[sd] not mounted");
+        {
+            let mut snap = TELEMETRY_SNAPSHOT.lock().await;
+            snap.sd_mounted = false;
+            snap.sd_capacity_bytes = 0;
+        }
         SD_STATUS.signal(false);
         let cfg = DeviceConfig::default();
         LED_CONFIG_READY.signal(cfg);
@@ -611,7 +622,14 @@ pub async fn storage_task(dev: SdCardDevice) {
     }
 
     loop {
-        match STORAGE_COMMANDS.receive().await {
+        let cmd = match select(STORAGE_COMMANDS.receive(), WEBUI_SD_REQ.receive()).await {
+            Either::First(c) => c,
+            Either::Second(req) => {
+                handle_webui_sd_req(&mut storage, spi_bus, req).await;
+                continue;
+            }
+        };
+        match cmd {
             StorageCommand::MountRefresh => {
                 if let Some((cap, cfg)) = mount_and_init_chunked(
                     &mut storage,
@@ -623,11 +641,21 @@ pub async fn storage_task(dev: SdCardDevice) {
                 .await
                 {
                     println!("[sd] refresh ok cap={}B", cap);
+                    {
+                        let mut snap = TELEMETRY_SNAPSHOT.lock().await;
+                        snap.sd_mounted = true;
+                        snap.sd_capacity_bytes = cap;
+                    }
                     SD_STATUS.signal(true);
                     let _ = APP_EVENTS.try_send(AppEvent::SdCapacity(cap));
                     let _ = APP_EVENTS.try_send(AppEvent::ConfigLoaded(cfg));
                 } else {
                     println!("[sd] refresh fail");
+                    {
+                        let mut snap = TELEMETRY_SNAPSHOT.lock().await;
+                        snap.sd_mounted = false;
+                        snap.sd_capacity_bytes = 0;
+                    }
                     SD_STATUS.signal(false);
                     let _ = APP_EVENTS.try_send(AppEvent::SdCapacity(0));
                 }
@@ -999,6 +1027,108 @@ pub async fn storage_task(dev: SdCardDevice) {
             StorageCommand::SaveConfig(cfg) => {
                 let _ = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || storage.save_config(&cfg)).await;
             }
+        }
+    }
+}
+
+async fn handle_webui_sd_req(
+    storage: &mut StorageManager,
+    spi_bus: &'static SharedSpiBus,
+    req: WebUiSdRequest,
+) {
+    match req {
+        WebUiSdRequest::ListDir { path } => {
+            let res = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+                storage.list_path(path.as_str(), 0, 32)
+            })
+            .await;
+            let ok = match res {
+                Ok(page) => {
+                    let mut slot = WEBUI_DIR_STAGING.lock().await;
+                    *slot = Some(page);
+                    true
+                }
+                Err(_) => false,
+            };
+            WEBUI_SD_RESP.signal(WebUiSdResponse::DirListed { ok });
+        }
+        WebUiSdRequest::FileLength { path, filename } => {
+            let len = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+                storage.file_length_at_path(path.as_str(), filename.as_str())
+            })
+            .await
+            .ok();
+            WEBUI_SD_RESP.signal(WebUiSdResponse::FileLength(len));
+        }
+        WebUiSdRequest::ReadChunk {
+            path,
+            filename,
+            offset,
+            max_len,
+        } => {
+            let mut local = [0u8; SD_CHUNK_BYTES];
+            let want = (max_len as usize).min(SD_CHUNK_BYTES);
+            let res = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+                storage.read_file_chunk_at_offset(
+                    path.as_str(),
+                    filename.as_str(),
+                    offset,
+                    &mut local[..want],
+                )
+            })
+            .await;
+            match res {
+                Ok((n, eof)) => {
+                    {
+                        let mut guard = WEBUI_SD_BUF.lock().await;
+                        guard[..n].copy_from_slice(&local[..n]);
+                    }
+                    WEBUI_SD_RESP.signal(WebUiSdResponse::ChunkRead {
+                        len: n as u16,
+                        eof,
+                        ok: true,
+                    });
+                }
+                Err(_) => {
+                    WEBUI_SD_RESP.signal(WebUiSdResponse::ChunkRead {
+                        len: 0,
+                        eof: true,
+                        ok: false,
+                    });
+                }
+            }
+        }
+        WebUiSdRequest::WriteChunk {
+            path,
+            filename,
+            len,
+            truncate,
+        } => {
+            let mut local = [0u8; SD_CHUNK_BYTES];
+            let n = (len as usize).min(SD_CHUNK_BYTES);
+            {
+                let guard = WEBUI_SD_BUF.lock().await;
+                local[..n].copy_from_slice(&guard[..n]);
+            }
+            let ok = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+                storage.write_file_chunk_at_path(
+                    path.as_str(),
+                    filename.as_str(),
+                    &local[..n],
+                    truncate,
+                )
+            })
+            .await
+            .is_ok();
+            WEBUI_SD_RESP.signal(WebUiSdResponse::Ok(ok));
+        }
+        WebUiSdRequest::DeleteEntry { path, filename } => {
+            let ok = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+                storage.delete_entry(path.as_str(), filename.as_str())
+            })
+            .await
+            .is_ok();
+            WEBUI_SD_RESP.signal(WebUiSdResponse::Ok(ok));
         }
     }
 }

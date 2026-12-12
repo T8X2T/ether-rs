@@ -285,6 +285,13 @@ async fn handle_input_event(
                                     current_device_config(dash),
                                 ));
                             }
+                            MenuAction::WifiWebUi => {
+                                let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
+                                let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
+                                let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
+                                let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::StartWebUi);
+                            }
                             MenuAction::BleScan => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                                 let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
@@ -592,6 +599,18 @@ async fn handle_app_event(
             dash.wifi_aps.upsert(ap);
             dash.wifi_aps.sort_by_rssi();
             if matches!(dash.active_view, ActiveView::WifiScan | ActiveView::WifiDetail) {
+                dash.dirty_body = true;
+            }
+        }
+        AppEvent::WebUiStatus {
+            running,
+            clients,
+            requests,
+        } => {
+            dash.webui_running = running;
+            dash.webui_clients = clients;
+            dash.webui_requests = requests;
+            if dash.active_view == ActiveView::WifiWebUi {
                 dash.dirty_body = true;
             }
         }
