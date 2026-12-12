@@ -1097,11 +1097,12 @@ impl DashboardState {
                 );
                 let _ = Text::new(&hdr, Point::new(10, 36), peak_style).draw(display);
 
+                let peak_bar_idx = crate::modules::rf::cc1101::analyzer_bar_for_freq(peak_mhz);
                 for (i, &rssi) in self.analyzer_rssi.iter().enumerate() {
                     let x = 14 + (i as i32 * 42);
                     let norm = (rssi.clamp(-120, -20) + 120) as i32;
                     let h = ((norm * 92) / 100).max(2);
-                    let color = if i == self.analyzer_peak_idx
+                    let color = if i == peak_bar_idx
                         && self.analyzer_peak_dbm
                             > crate::modules::rf::cc1101::PEAK_RSSI_THRESHOLD_DBM
                     {

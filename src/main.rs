@@ -67,9 +67,15 @@ async fn main(spawner: Spawner) {
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     esp_hal_embassy::init(timg0.timer0);
 
-    // 64 KiB in reclaimed .dram2_uninit (dram2_seg is ~72 KiB) + 24 KiB in primary dram_seg = 88 KiB total heap.
+    // 64 KiB in reclaimed .dram2_uninit (dram2_seg is ~72 KiB) + 24 KiB in primary dram_seg = 88 KiB internal DRAM heap
+    // (registered first so esp-wifi / DMA allocations stay in internal RAM), followed by external OPI PSRAM.
     esp_alloc::heap_allocator!(#[unsafe(link_section = ".dram2_uninit")] size: 64 * 1024);
     esp_alloc::heap_allocator!(size: 24 * 1024);
+    let (_, psram_bytes) = esp_hal::psram::psram_raw_parts(&peripherals.PSRAM);
+    if psram_bytes > 0 {
+        esp_alloc::psram_allocator!(peripherals.PSRAM, esp_hal::psram);
+    }
+    println!("[boot] PSRAM: {} KiB", psram_bytes / 1024);
 
     let timg1 = TimerGroup::new(peripherals.TIMG1);
     let rng = Rng::new(peripherals.RNG);

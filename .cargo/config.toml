@@ -5,6 +5,7 @@ rustflags = ["-C", "link-arg=-Tlinkall.x"]
 [env]
 ESP_HAL_CONFIG_PLACE_SPI_MASTER_DRIVER_IN_RAM = "true"
 ESP_HAL_CONFIG_PLACE_RMT_DRIVER_IN_RAM = "true"
+ESP_HAL_CONFIG_PSRAM_MODE = "octal"
 
 [build]
 target = "xtensa-esp32s3-none-elf"

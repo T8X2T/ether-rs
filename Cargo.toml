@@ -23,7 +23,7 @@ static_cell = "2.1.1"
 heapless = "0.8.0"
 
 [target.'cfg(target_arch = "xtensa")'.dependencies]
-esp-hal = { version = "1.0.0-rc.0", features = ["esp32s3", "unstable"] }
+esp-hal = { version = "1.0.0-rc.0", features = ["esp32s3", "unstable", "psram"] }
 esp-hal-embassy = { version = "0.9.1", features = ["esp32s3"] }
 esp-bootloader-esp-idf = { version = "0.2.0", features = ["esp32s3"] }
 esp-backtrace = { version = "0.17.0", features = ["esp32s3", "panic-handler", "println"] }
