@@ -1177,6 +1177,62 @@ impl StorageManager {
         Ok((n, eof))
     }
 
+    /// Returns the length in bytes of `(path, filename)` in a single bounded SD operation.
+    pub fn file_length_at_path(
+        &mut self,
+        path: &str,
+        filename: &str,
+    ) -> Result<u32, StorageError> {
+        let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
+        let mut dir = volume.open_root_dir()?;
+        for seg in path.split('/').filter(|s| !s.is_empty()) {
+            let next = dir.open_dir(seg)?;
+            dir = next;
+        }
+        let file = dir.open_file_in_dir(filename, Mode::ReadOnly)?;
+        Ok(file.length())
+    }
+
+    /// Checks whether `name` exists inside `path` in a single bounded SD operation.
+    pub fn entry_exists_at_path(&mut self, path: &str, name: &str) -> Result<bool, StorageError> {
+        let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
+        let mut dir = volume.open_root_dir()?;
+        for seg in path.split('/').filter(|s| !s.is_empty()) {
+            let next = dir.open_dir(seg)?;
+            dir = next;
+        }
+        Ok(dir.directory_entry_exists(name))
+    }
+
+    /// Writes a bounded chunk to `(path, filename)`, truncating on the first chunk (`truncate = true`)
+    /// or appending on subsequent chunks (`truncate = false`), so callers can release
+    /// `SPI_TRANSACTION_GATE` and yield cooperatively between chunks.
+    pub fn write_file_chunk_at_path(
+        &mut self,
+        path: &str,
+        filename: &str,
+        data: &[u8],
+        truncate: bool,
+    ) -> Result<(), StorageError> {
+        let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
+        let mut dir = volume.open_root_dir()?;
+        for seg in path.split('/').filter(|s| !s.is_empty()) {
+            let next = dir.open_dir(seg)?;
+            dir = next;
+        }
+        let mode = if truncate {
+            Mode::ReadWriteCreateOrTruncate
+        } else {
+            Mode::ReadWriteAppend
+        };
+        let file = dir.open_file_in_dir(filename, mode)?;
+        if !data.is_empty() {
+            file.write(data)?;
+        }
+        file.flush()?;
+        Ok(())
+    }
+
     pub fn load_custom_mifare_keys(
         &mut self,
         out: &mut Vec<[u8; 6], MAX_CUSTOM_MIFARE_KEYS>,
