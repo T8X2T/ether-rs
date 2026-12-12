@@ -1,6 +1,9 @@
 #![cfg_attr(not(test), no_std)]
 #![cfg_attr(not(test), no_main)]
 
+#[cfg(target_arch = "xtensa")]
+extern crate alloc;
+
 mod boards;
 #[cfg(target_arch = "xtensa")]
 #[path = "core/mod.rs"]
@@ -78,7 +81,8 @@ async fn main(spawner: Spawner) {
     println!("[boot] PSRAM: {} KiB", psram_bytes / 1024);
 
     let timg1 = TimerGroup::new(peripherals.TIMG1);
-    let rng = Rng::new(peripherals.RNG);
+    let mut rng = Rng::new(peripherals.RNG);
+    let wifi_net_seed = ((rng.random() as u64) << 32) | (rng.random() as u64);
     let wifi_ctrl: &'static EspWifiController<'static> =
         ESP_WIFI_CTRL.init(esp_wifi::init(timg1.timer0, rng).expect("esp-wifi init"));
 
@@ -162,7 +166,7 @@ async fn main(spawner: Spawner) {
         .spawn(nfc_task(board.pn532))
         .expect("spawn nfc_task");
     spawner
-        .spawn(wifi_task(wifi_ctrl, peripherals.WIFI))
+        .spawn(wifi_task(wifi_ctrl, peripherals.WIFI, wifi_net_seed))
         .expect("spawn wifi_task");
     spawner
         .spawn(ble_task(wifi_ctrl, peripherals.BT, rng))

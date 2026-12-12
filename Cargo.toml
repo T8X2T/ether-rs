@@ -35,6 +35,8 @@ embassy-embedded-hal = "0.3.0"
 embassy-usb = "0.4.0"
 embedded-io-async = "0.6.1"
 esp-wifi = { version = "0.15.0", features = ["esp32s3", "wifi", "ble", "coex", "sniffer", "esp-alloc", "builtin-scheduler"] }
+esp-wifi-sys = { version = "0.7.1", features = ["esp32s3"] }
+embassy-net = { version = "0.7.1", features = ["tcp", "udp", "dhcpv4", "medium-ethernet", "proto-ipv4"] }
 esp-alloc = "0.8.0"
 
 [profile.dev]

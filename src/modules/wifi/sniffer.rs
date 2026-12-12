@@ -1,12 +1,15 @@
-use super::scan::{WifiApRecord, parse_mgmt_frame};
+use super::{
+    raw_tx::{self, RawTxInterface},
+    scan::{WifiApRecord, parse_mgmt_frame},
+};
 use core::sync::atomic::{AtomicU8, Ordering};
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel};
+use embassy_time::{Duration, Timer};
 use esp_hal::peripherals::WIFI;
 use esp_wifi::{
     EspWifiController,
     wifi::{
-        ClientConfiguration, Configuration, PromiscuousPkt, ScanConfig, ScanTypeConfig, Sniffer,
-        WifiController, WifiError,
+        ClientConfiguration, Configuration, PromiscuousPkt, Sniffer, WifiController, WifiError,
     },
 };
 
@@ -44,18 +47,22 @@ impl<'d> WifiScanner<'d> {
         })
     }
 
+    /// Switches directly to `channel` (`1..=14`) via `esp_wifi_set_channel` and dwells passively.
     pub async fn dwell_channel(&mut self, channel: u8) {
         ACTIVE_WIFI_CH.store(channel, Ordering::Relaxed);
-        // Note: `esp-wifi 0.15` does not expose a public `set_channel` or
-        // `scan_with_config_async_max` API (nor a `max` field on `ScanConfig`),
-        // so passive channel dwelling relies on `scan_with_config_async`.
-        let cfg = ScanConfig {
-            channel: Some(channel),
-            show_hidden: true,
-            scan_type: ScanTypeConfig::Passive(core::time::Duration::from_millis(120)),
-            ..Default::default()
-        };
-        let _ = self.controller.scan_with_config_async(cfg).await;
+        let _ = raw_tx::set_channel(channel);
+        Timer::after(Duration::from_millis(120)).await;
+    }
+
+    /// Injects a raw IEEE 802.11 management frame while the sniffer is active.
+    #[allow(dead_code)]
+    pub fn send_raw(
+        &mut self,
+        iface: RawTxInterface,
+        frame: &[u8],
+        use_sys_seq: bool,
+    ) -> Result<(), WifiError> {
+        raw_tx::send_raw_80211_sniffer(&mut self.sniffer, iface, frame, use_sys_seq)
     }
 
     pub async fn stop(mut self) {

@@ -86,11 +86,24 @@ pub enum NfcCommand {
     PowerDown,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
 pub enum WifiCommand {
-    StartScan { hop_all: bool },
+    StartScan {
+        hop_all: bool,
+    },
     SetHopMode(bool),
     StopScan,
+    StartAp {
+        ssid: String<32>,
+        password: String<64>,
+        channel: u8,
+    },
+    StartSta {
+        ssid: String<32>,
+        password: String<64>,
+    },
+    Stop,
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -1,6 +1,9 @@
 [target.xtensa-esp32s3-none-elf]
 runner = "espflash flash --monitor"
-rustflags = ["-C", "link-arg=-Tlinkall.x"]
+rustflags = [
+    "-C", "link-arg=-Tlinkall.x",
+    "-C", "link-arg=--wrap=ieee80211_raw_frame_sanity_check",
+]
 
 [env]
 ESP_HAL_CONFIG_PLACE_SPI_MASTER_DRIVER_IN_RAM = "true"
