@@ -298,7 +298,7 @@ pub fn global_header() -> [u8; GLOBAL_HDR_LEN] {
     hdr[0..4].copy_from_slice(&PCAP_MAGIC.to_le_bytes());
     hdr[4..6].copy_from_slice(&PCAP_VERSION_MAJOR.to_le_bytes());
     hdr[6..8].copy_from_slice(&PCAP_VERSION_MINOR.to_le_bytes());
-    hdr[12..16].copy_from_slice(&PCAP_SNAPLEN.to_le_bytes());
+    hdr[16..20].copy_from_slice(&PCAP_SNAPLEN.to_le_bytes());
     hdr[20..24].copy_from_slice(&LINKTYPE_IEEE802_11.to_le_bytes());
     hdr
 }
@@ -547,7 +547,8 @@ mod tests {
         assert_eq!(u32::from_le_bytes(hdr[0..4].try_into().unwrap()), PCAP_MAGIC);
         assert_eq!(u16::from_le_bytes(hdr[4..6].try_into().unwrap()), PCAP_VERSION_MAJOR);
         assert_eq!(u16::from_le_bytes(hdr[6..8].try_into().unwrap()), PCAP_VERSION_MINOR);
-        assert_eq!(u32::from_le_bytes(hdr[12..16].try_into().unwrap()), PCAP_SNAPLEN);
+        assert_eq!(u32::from_le_bytes(hdr[12..16].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(hdr[16..20].try_into().unwrap()), PCAP_SNAPLEN);
         assert_eq!(u32::from_le_bytes(hdr[20..24].try_into().unwrap()), LINKTYPE_IEEE802_11);
     }
 }

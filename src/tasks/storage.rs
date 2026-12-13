@@ -499,7 +499,10 @@ async fn save_nfc_dump_chunked(
                 return Err(StorageError::EndOfFile);
             };
             while blk_idx < total_blocks {
-                format_nfc_block(blk_idx, &dump.blocks[blk_idx], &mut blk_line);
+                let Some(block) = dump.blocks.get(blk_idx) else {
+                    return Err(StorageError::EndOfFile);
+                };
+                format_nfc_block(blk_idx, block, &mut blk_line);
                 if batch.len() + blk_line.len() > batch.capacity() {
                     break;
                 }
@@ -508,7 +511,10 @@ async fn save_nfc_dump_chunked(
             }
             if blk_idx >= total_blocks {
                 while pg_idx < total_pages {
-                    format_nfc_page(pg_idx, &dump.pages[pg_idx], &mut pg_line);
+                    let Some(page) = dump.pages.get(pg_idx) else {
+                        return Err(StorageError::EndOfFile);
+                    };
+                    format_nfc_page(pg_idx, page, &mut pg_line);
                     if batch.len() + pg_line.len() > batch.capacity() {
                         break;
                     }

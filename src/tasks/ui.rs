@@ -519,6 +519,14 @@ async fn handle_input_event(
                     let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
                     dash.clear_wifi_op();
                 }
+                ActiveView::WifiWebUi => {
+                    let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
+                }
+                ActiveView::FilePreview => {
+                    if matches_ext(dash.file_preview.name.as_str(), "NFC") {
+                        let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
+                    }
+                }
                 ActiveView::BleLive { .. } => {
                     let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
                 }
