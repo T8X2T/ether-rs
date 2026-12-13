@@ -1400,14 +1400,14 @@ impl DashboardState {
                     "STARTING..."
                 };
                 let status_style = if self.webui_running { text_pri } else { text_sec };
-                let pass = crate::modules::wifi::webui::current_webui_password();
-                let mut l1: String<44> = String::new();
-                let mut l2: String<44> = String::new();
-                let mut l3: String<44> = String::new();
-                let mut l4: String<44> = String::new();
-                let _ = write!(l1, "Status : {}  (http://192.168.4.1)", status_str);
-                let _ = write!(l2, "SSID   : Ether-RS  (WPA2, Ch 6)");
-                let _ = write!(l3, "WPA2   : {}", pass.as_str());
+                let ap_cfg = crate::modules::wifi::webui::get_ap_config();
+                let mut l1: String<48> = String::new();
+                let mut l2: String<48> = String::new();
+                let mut l3: String<48> = String::new();
+                let mut l4: String<48> = String::new();
+                let _ = write!(l1, "Status : {}  (192.168.4.1)", status_str);
+                let _ = write!(l2, "SSID   : {} (Ch 6)", ap_cfg.ssid.as_str());
+                let _ = write!(l3, "Pass   : {}", ap_cfg.pass.as_str());
                 let _ = write!(
                     l4,
                     "Clients: {}   HTTP Req: {}",

@@ -212,10 +212,21 @@ impl<const N: usize> WifiApTable<N> {
         let _ = self.aps.push(incoming);
     }
 
+    /// Sorts APs with named networks (`!ssid.is_empty()`) first, followed by hidden/empty-SSID
+    /// networks; within each group, APs are ordered by strongest RSSI descending.
     pub fn sort_by_rssi(&mut self) {
+        fn ranks_before(a: &WifiApRecord, b: &WifiApRecord) -> bool {
+            let a_named = !a.ssid.is_empty();
+            let b_named = !b.ssid.is_empty();
+            match (a_named, b_named) {
+                (true, false) => true,
+                (false, true) => false,
+                _ => a.rssi > b.rssi,
+            }
+        }
         for i in 1..self.aps.len() {
             let mut j = i;
-            while j > 0 && self.aps[j].rssi > self.aps[j - 1].rssi {
+            while j > 0 && ranks_before(&self.aps[j], &self.aps[j - 1]) {
                 self.aps.swap(j, j - 1);
                 j -= 1;
             }
@@ -304,5 +315,27 @@ mod tests {
         assert_eq!(aps[1].rssi, -45);
         assert_eq!(aps[2].bssid, bssid3);
         assert_eq!(aps[2].rssi, -82);
+    }
+
+    #[test]
+    fn wifi_ap_table_sorts_named_above_hidden_by_rssi() {
+        let b_hidden_strong = [0xAA, 0x00, 0x00, 0x00, 0x00, 0x01];
+        let b_hidden_weak = [0xAA, 0x00, 0x00, 0x00, 0x00, 0x02];
+        let b_named_weak = [0xBB, 0x00, 0x00, 0x00, 0x00, 0x01];
+        let b_named_strong = [0xBB, 0x00, 0x00, 0x00, 0x00, 0x02];
+
+        let mut table: WifiApTable<8> = WifiApTable::new();
+        table.upsert(parse_mgmt_frame(&build_beacon_frame(b_hidden_strong, b"", 6, true), -28, 6).unwrap());
+        table.upsert(parse_mgmt_frame(&build_beacon_frame(b_named_weak, b"FarAP", 1, true), -84, 1).unwrap());
+        table.upsert(parse_mgmt_frame(&build_beacon_frame(b_hidden_weak, b"", 11, true), -75, 11).unwrap());
+        table.upsert(parse_mgmt_frame(&build_beacon_frame(b_named_strong, b"NearAP", 6, false), -42, 6).unwrap());
+        table.sort_by_rssi();
+
+        let aps = table.as_slice();
+        assert_eq!(aps.len(), 4);
+        assert_eq!(aps[0].bssid, b_named_strong);
+        assert_eq!(aps[1].bssid, b_named_weak);
+        assert_eq!(aps[2].bssid, b_hidden_strong);
+        assert_eq!(aps[3].bssid, b_hidden_weak);
     }
 }

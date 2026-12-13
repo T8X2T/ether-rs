@@ -10,7 +10,7 @@ use crate::{
         pcap,
         scan::{WIFI_ALL_CHANNELS, WIFI_PRIORITY_CHANNELS},
         sniffer::{WIFI_SNIFFER_QUEUE, WifiScanner},
-        webui::{WEBUI_CHANNEL, WEBUI_SSID, generate_webui_password, run_webui_server},
+        webui::{WEBUI_CHANNEL, load_ap_config_from_sd, run_webui_server},
     },
     sys::bus::{
         APP_EVENTS, AppEvent, LED_COMMANDS, LedCommand, WIFI_COMMANDS, WIFI_PCAP_ACTIVE_CHANNEL,
@@ -113,14 +113,14 @@ pub async fn wifi_task(
                 }
             }
             WifiCommand::StartWebUi => {
-                let webui_pass = generate_webui_password(net_seed);
+                let ap_cfg = load_ap_config_from_sd().await;
                 match WifiNetSession::start_ap(
                     wifi_ctrl,
                     wifi.reborrow(),
                     net_res,
                     net_seed,
-                    WEBUI_SSID,
-                    webui_pass.as_str(),
+                    ap_cfg.ssid.as_str(),
+                    ap_cfg.pass.as_str(),
                     WEBUI_CHANNEL,
                 )
                 .await
@@ -129,8 +129,8 @@ pub async fn wifi_task(
                         _active_mode = WifiMode::Ap;
                         println!(
                             "[wifi] WebUI SoftAP '{}' WPA2='{}' ch={} up (http://192.168.4.1)",
-                            WEBUI_SSID,
-                            webui_pass.as_str(),
+                            ap_cfg.ssid.as_str(),
+                            ap_cfg.pass.as_str(),
                             WEBUI_CHANNEL
                         );
                         let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {

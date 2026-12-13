@@ -11,7 +11,13 @@
 use super::{dhcp::ACTIVE_DHCP_LEASES, net::AP_IP};
 use crate::{
     hal::power::ChargeState,
-    storage::{flipper_fs::is_safe_sd_path, sd_browser::is_valid_fat_name},
+    storage::{
+        flipper_fs::{
+            AP_CFG_FILENAME, ApConfig, format_ap_config, is_safe_sd_path, is_valid_ap_pass,
+            is_valid_ap_ssid, parse_ap_config,
+        },
+        sd_browser::is_valid_fat_name,
+    },
     sys::{
         bus::{
             APP_EVENTS, AppEvent, TELEMETRY_SNAPSHOT, WebUiSdRequest, WebUiSdResponse,
@@ -21,16 +27,17 @@ use crate::{
     },
 };
 use core::{
+    cell::RefCell,
     fmt::Write as _,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::Ordering,
 };
 use embassy_futures::yield_now;
 use embassy_net::{Stack, tcp::TcpSocket};
+use embassy_sync::blocking_mutex::{Mutex as BlockingMutex, raw::CriticalSectionRawMutex};
 use embassy_time::{Duration, with_timeout};
 use esp_alloc::MemoryCapability;
 use heapless::String;
 
-pub const WEBUI_SSID: &str = "Ether-RS";
 pub const WEBUI_CHANNEL: u8 = 6;
 pub const WEBUI_PORT: u16 = 80;
 
@@ -38,56 +45,79 @@ const TCP_BUF_LEN: usize = 1024;
 const REQ_BUF_LEN: usize = 2048;
 const SD_XFER_CHUNK: usize = 512;
 
-static WEBUI_PASS_LO: AtomicU32 = AtomicU32::new(0);
-static WEBUI_PASS_HI: AtomicU32 = AtomicU32::new(0);
+static ACTIVE_AP_CONFIG: BlockingMutex<CriticalSectionRawMutex, RefCell<Option<ApConfig>>> =
+    BlockingMutex::new(RefCell::new(None));
 
-/// Generates an unambiguous 8-character alphanumeric WPA2 passphrase from `seed`
-/// and publishes it for the `ActiveView::WifiWebUi` LCD screen.
-pub fn generate_webui_password(seed: u64) -> String<16> {
-    const CHARSET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    let mut x = seed ^ 0x9E37_79B9_7F4A_7C15;
-    if x == 0 {
-        x = 0xD1B5_4A32_D192_ED03;
-    }
-    let mut bytes = [0u8; 8];
-    for b in &mut bytes {
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        let r = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
-        *b = CHARSET[((r >> 59) as usize) & 31];
-    }
-    WEBUI_PASS_LO.store(
-        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-        Ordering::Relaxed,
-    );
-    WEBUI_PASS_HI.store(
-        u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-        Ordering::Relaxed,
-    );
-    let mut out = String::<16>::new();
-    for b in bytes {
-        let _ = out.push(b as char);
-    }
-    out
+/// Returns the active SoftAP SSID and WPA2 password (clean printable ASCII, default `ETHER-AP` / `ether1234`).
+pub fn get_ap_config() -> ApConfig {
+    ACTIVE_AP_CONFIG.lock(|cell| cell.borrow().clone().unwrap_or_default())
 }
 
-/// Returns the active 8-character WebUI WPA2 passphrase (or `"--------"` before first start).
-pub fn current_webui_password() -> String<16> {
-    let lo = WEBUI_PASS_LO.load(Ordering::Relaxed);
-    let hi = WEBUI_PASS_HI.load(Ordering::Relaxed);
-    let mut out = String::<16>::new();
-    if lo == 0 && hi == 0 {
-        let _ = out.push_str("--------");
-    } else {
-        for b in lo.to_le_bytes().into_iter().chain(hi.to_le_bytes()) {
-            let _ = out.push((b as char).max('?'));
+/// Updates the in-memory SoftAP credentials displayed on `ActiveView::WifiWebUi`.
+pub fn set_ap_config(cfg: ApConfig) {
+    ACTIVE_AP_CONFIG.lock(|cell| {
+        *cell.borrow_mut() = Some(cfg);
+    });
+}
+
+/// Loads `/ether/AP_CFG.TXT` from SD via the serialized SD RPC bridge (falling back to defaults).
+pub async fn load_ap_config_from_sd() -> ApConfig {
+    let mut path: String<128> = String::new();
+    let _ = path.push_str("/ether");
+    let mut filename: String<64> = String::new();
+    let _ = filename.push_str(AP_CFG_FILENAME);
+    let mut buf = [0u8; 256];
+    let cfg = if let Some((n, _)) = webui_sd_rpc_read(
+        WebUiSdRequest::ReadChunk {
+            path,
+            filename,
+            offset: 0,
+            max_len: buf.len() as u16,
+        },
+        &mut buf,
+    )
+    .await
+    {
+        if let Ok(text) = core::str::from_utf8(&buf[..n]) {
+            parse_ap_config(text)
+        } else {
+            ApConfig::default()
         }
-    }
-    out
+    } else {
+        ApConfig::default()
+    };
+    set_ap_config(cfg.clone());
+    cfg
 }
 
-const INDEX_HTML: &str = r##"<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Ether-RS WebUI</title><style>body{background:#0d1117;color:#e6edf3;font:14px/1.4 monospace;margin:16px}h1{color:#2dd4bf;font-size:18px;margin:0 0 12px}.card{background:#161b22;border:1px solid #30363d;border-radius:6px;padding:12px;margin-bottom:12px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px}.k{color:#8b949e;font-size:12px}.v{color:#f0f6fc;font-weight:700}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:6px;border-bottom:1px solid #21262d}a,button{color:#2dd4bf;background:none;border:1px solid #30363d;border-radius:4px;padding:3px 8px;cursor:pointer;text-decoration:none;font:inherit}.del{color:#f85149;border-color:#f85149}.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px}</style></head><body><h1>ETHER-RS // WEBUI</h1><div class=card><div id=st class=grid>Loading...</div></div><div class=card><div class=row><b id=cwd>/</b><button onclick="goUp()">Up</button><button onclick="loadDir(cur)">Refresh</button><input id=up type=file><button onclick="upload()">Upload</button></div><table><thead><tr><th>Name</th><th>Size</th><th>Actions</th></tr></thead><tbody id=tb></tbody></table></div><script>let cur="/";function cell(tr,txt){const td=document.createElement("td");td.textContent=txt;tr.appendChild(td);return td;}async function st(){try{const r=await(await fetch("/api/status")).json();const root=document.getElementById("st");root.textContent="";const items=[["Battery",`${r.soc}% (${r.mv}mV ${r.ma}mA)`],["Charge",String(r.chg)],["Free DRAM",`${(r.dram/1024).toFixed(1)} KiB`],["Free PSRAM",`${(r.psram/1024).toFixed(0)} KiB`],["SD Card",r.sd?`${r.sd_mb} MB`:"Not Mounted"],["SoftAP",`${r.ip} (${r.ssid})`]];for(const[k,v]of items){const d=document.createElement("div"),dk=document.createElement("div"),dv=document.createElement("div");dk.className="k";dk.textContent=k;dv.className="v";dv.textContent=v;d.append(dk,dv);root.appendChild(d);}}catch(e){}}async function loadDir(p){cur=p||"/";document.getElementById("cwd").textContent=cur;const res=await fetch("/api/list?path="+encodeURIComponent(cur));if(!res.ok)return;const r=await res.json();const tb=document.getElementById("tb");tb.textContent="";for(const e of r.entries){if(e.name==="..")continue;const full=(cur==="/"?"":cur)+"/"+e.name;const tr=document.createElement("tr");const tdName=document.createElement("td");if(e.dir){const a=document.createElement("a");a.href="#";a.textContent=e.name+"/";a.addEventListener("click",ev=>{ev.preventDefault();loadDir(full);});tdName.appendChild(a);tr.appendChild(tdName);cell(tr,"DIR");cell(tr,"-");}else{tdName.textContent=e.name;tr.appendChild(tdName);cell(tr,`${e.size} B`);const tdAct=document.createElement("td");const dl=document.createElement("a");dl.href="/api/download?path="+encodeURIComponent(full);dl.textContent="DL";const sp=document.createTextNode(" ");const btn=document.createElement("button");btn.className="del";btn.textContent="Del";btn.addEventListener("click",()=>del(full));tdAct.append(dl,sp,btn);tr.appendChild(tdAct);}tb.appendChild(tr);}}function goUp(){if(cur==="/")return;const i=cur.lastIndexOf("/");loadDir(i<=0?"/":cur.slice(0,i));}async function del(p){if(!confirm("Delete "+p+"?"))return;await fetch("/api/file?path="+encodeURIComponent(p),{method:"DELETE"});loadDir(cur);}async function upload(){const f=document.getElementById("up").files[0];if(!f)return;const p=(cur==="/"?"":cur)+"/"+f.name.toUpperCase();await fetch("/api/upload?path="+encodeURIComponent(p),{method:"POST",body:f});loadDir(cur);}st();setInterval(st,4000);loadDir("/");</script></body></html>"##;
+/// Persists `cfg` to `/ether/AP_CFG.TXT` on SD and updates the active in-memory config.
+pub async fn save_ap_config_to_sd(cfg: &ApConfig) -> bool {
+    let mut text: String<128> = String::new();
+    format_ap_config(cfg, &mut text);
+    let mut path: String<128> = String::new();
+    let _ = path.push_str("/ether");
+    let mut filename: String<64> = String::new();
+    let _ = filename.push_str(AP_CFG_FILENAME);
+    let ok = matches!(
+        webui_sd_rpc_write(
+            text.as_bytes(),
+            WebUiSdRequest::WriteChunk {
+                path,
+                filename,
+                len: text.len() as u16,
+                truncate: true,
+            },
+        )
+        .await,
+        Some(WebUiSdResponse::Ok(true))
+    );
+    if ok {
+        set_ap_config(cfg.clone());
+    }
+    ok
+}
+
+const INDEX_HTML: &str = r##"<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Ether-RS WebUI</title><style>body{background:#0d1117;color:#e6edf3;font:14px/1.4 monospace;margin:16px}h1{color:#2dd4bf;font-size:18px;margin:0 0 12px}.card{background:#161b22;border:1px solid #30363d;border-radius:6px;padding:12px;margin-bottom:12px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px}.k{color:#8b949e;font-size:12px}.v{color:#f0f6fc;font-weight:700}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:6px;border-bottom:1px solid #21262d}a,button,input{color:#2dd4bf;background:#0d1117;border:1px solid #30363d;border-radius:4px;padding:3px 8px;font:inherit}a,button{cursor:pointer;text-decoration:none}input{color:#f0f6fc}.del{color:#f85149;border-color:#f85149}.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px}</style></head><body><h1>ETHER-RS // WEBUI</h1><div class=card><div id=st class=grid>Loading...</div></div><div class=card><div class=row><b>SoftAP Config</b><input id=ap_ssid maxlength=32 placeholder="SSID"><input id=ap_pass maxlength=63 placeholder="WPA2 Pass (>=8)"><button onclick="saveAp()">Save AP</button><span id=ap_msg class=k></span></div></div><div class=card><div class=row><b id=cwd>/</b><button onclick="goUp()">Up</button><button onclick="loadDir(cur)">Refresh</button><input id=up type=file><button onclick="upload()">Upload</button></div><table><thead><tr><th>Name</th><th>Size</th><th>Actions</th></tr></thead><tbody id=tb></tbody></table></div><script>let cur="/";function cell(tr,txt){const td=document.createElement("td");td.textContent=txt;tr.appendChild(td);return td;}async function st(){try{const r=await(await fetch("/api/status")).json();const root=document.getElementById("st");root.textContent="";const items=[["Battery",`${r.soc}% (${r.mv}mV ${r.ma}mA)`],["Charge",String(r.chg)],["Free DRAM",`${(r.dram/1024).toFixed(1)} KiB`],["Free PSRAM",`${(r.psram/1024).toFixed(0)} KiB`],["SD Card",r.sd?`${r.sd_mb} MB`:"Not Mounted"],["SoftAP",`${r.ip} (${r.ssid})`]];for(const[k,v]of items){const d=document.createElement("div"),dk=document.createElement("div"),dv=document.createElement("div");dk.className="k";dk.textContent=k;dv.className="v";dv.textContent=v;d.append(dk,dv);root.appendChild(d);}}catch(e){}}async function loadAp(){try{const r=await(await fetch("/api/ap_config")).json();document.getElementById("ap_ssid").value=r.ssid||"";document.getElementById("ap_pass").value=r.pass||"";}catch(e){}}async function saveAp(){const s=document.getElementById("ap_ssid").value,p=document.getElementById("ap_pass").value,m=document.getElementById("ap_msg");const body="ssid="+encodeURIComponent(s)+"&pass="+encodeURIComponent(p);const res=await fetch("/api/ap_config",{method:"POST",body});m.textContent=res.ok?"Saved (applies on next AP start)":"Invalid SSID/Pass (>=8 chars) or SD err";}async function loadDir(p){cur=p||"/";document.getElementById("cwd").textContent=cur;const res=await fetch("/api/list?path="+encodeURIComponent(cur));if(!res.ok)return;const r=await res.json();const tb=document.getElementById("tb");tb.textContent="";for(const e of r.entries){if(e.name==="..")continue;const full=(cur==="/"?"":cur)+"/"+e.name;const tr=document.createElement("tr");const tdName=document.createElement("td");if(e.dir){const a=document.createElement("a");a.href="#";a.textContent=e.name+"/";a.addEventListener("click",ev=>{ev.preventDefault();loadDir(full);});tdName.appendChild(a);tr.appendChild(tdName);cell(tr,"DIR");cell(tr,"-");}else{tdName.textContent=e.name;tr.appendChild(tdName);cell(tr,`${e.size} B`);const tdAct=document.createElement("td");const dl=document.createElement("a");dl.href="/api/download?path="+encodeURIComponent(full);dl.textContent="DL";const sp=document.createTextNode(" ");const btn=document.createElement("button");btn.className="del";btn.textContent="Del";btn.addEventListener("click",()=>del(full));tdAct.append(dl,sp,btn);tr.appendChild(tdAct);}tb.appendChild(tr);}}function goUp(){if(cur==="/")return;const i=cur.lastIndexOf("/");loadDir(i<=0?"/":cur.slice(0,i));}async function del(p){if(!confirm("Delete "+p+"?"))return;await fetch("/api/file?path="+encodeURIComponent(p),{method:"DELETE"});loadDir(cur);}async function upload(){const f=document.getElementById("up").files[0];if(!f)return;const p=(cur==="/"?"":cur)+"/"+f.name.toUpperCase();await fetch("/api/upload?path="+encodeURIComponent(p),{method:"POST",body:f});loadDir(cur);}st();loadAp();setInterval(st,4000);loadDir("/");</script></body></html>"##;
 
 async fn write_all(socket: &mut TcpSocket<'_>, mut data: &[u8]) -> Result<(), ()> {
     while !data.is_empty() {
@@ -263,11 +293,12 @@ async fn handle_status(socket: &mut TcpSocket<'_>) {
     };
     let oct = AP_IP.octets();
     let sd_mb = snap.sd_capacity_bytes / (1024 * 1024);
+    let ap_cfg = get_ap_config();
 
-    let mut json: String<256> = String::new();
+    let mut json: String<320> = String::new();
     let _ = write!(
         json,
-        "{{\"mv\":{},\"ma\":{},\"soc\":{},\"chg\":\"{}\",\"dram\":{},\"psram\":{},\"sd\":{},\"sd_mb\":{},\"ip\":\"{}.{}.{}.{}\",\"ssid\":\"{}\"}}",
+        "{{\"mv\":{},\"ma\":{},\"soc\":{},\"chg\":\"{}\",\"dram\":{},\"psram\":{},\"sd\":{},\"sd_mb\":{},\"ip\":\"{}.{}.{}.{}\",\"ssid\":\"",
         snap.voltage_mv,
         snap.current_ma,
         snap.soc_pct,
@@ -279,10 +310,78 @@ async fn handle_status(socket: &mut TcpSocket<'_>) {
         oct[0],
         oct[1],
         oct[2],
-        oct[3],
-        WEBUI_SSID
+        oct[3]
     );
+    push_json_escaped(&mut json, ap_cfg.ssid.as_str());
+    let _ = json.push_str("\"}");
     send_simple(socket, "200 OK", "application/json", json.as_bytes()).await;
+}
+
+async fn handle_get_ap_config(socket: &mut TcpSocket<'_>) {
+    let cfg = get_ap_config();
+    let mut json: String<192> = String::new();
+    let _ = json.push_str("{\"ssid\":\"");
+    push_json_escaped(&mut json, cfg.ssid.as_str());
+    let _ = json.push_str("\",\"pass\":\"");
+    push_json_escaped(&mut json, cfg.pass.as_str());
+    let _ = json.push_str("\"}");
+    send_simple(socket, "200 OK", "application/json", json.as_bytes()).await;
+}
+
+async fn handle_post_ap_config(
+    socket: &mut TcpSocket<'_>,
+    content_len: usize,
+    initial_body: &[u8],
+) {
+    let mut body = [0u8; 256];
+    let want = content_len.min(body.len());
+    let mut got = initial_body.len().min(want);
+    body[..got].copy_from_slice(&initial_body[..got]);
+    while got < want {
+        let Ok(Ok(n)) =
+            with_timeout(Duration::from_secs(3), socket.read(&mut body[got..want])).await
+        else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        got += n;
+    }
+    let Ok(body_str) = core::str::from_utf8(&body[..got]) else {
+        send_simple(socket, "400 Bad Request", "text/plain", b"bad utf8").await;
+        return;
+    };
+    let mut ssid: String<32> = String::new();
+    let mut pass: String<64> = String::new();
+    for pair in body_str.split(&['&', '\n', '\r'][..]) {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("ssid") {
+                if !url_decode_into(v.trim(), &mut ssid) {
+                    send_simple(socket, "400 Bad Request", "text/plain", b"bad ssid").await;
+                    return;
+                }
+            } else if k.trim().eq_ignore_ascii_case("pass")
+                && !url_decode_into(v.trim(), &mut pass)
+            {
+                send_simple(socket, "400 Bad Request", "text/plain", b"bad pass").await;
+                return;
+            }
+        }
+    }
+    if !is_valid_ap_ssid(ssid.as_str()) || !is_valid_ap_pass(pass.as_str()) {
+        send_simple(socket, "400 Bad Request", "text/plain", b"invalid ssid/pass").await;
+        return;
+    }
+    let cfg = ApConfig { ssid, pass };
+    if save_ap_config_to_sd(&cfg).await {
+        send_simple(socket, "200 OK", "application/json", b"{\"ok\":true}").await;
+    } else {
+        // Still update in-memory config even if SD is not mounted.
+        set_ap_config(cfg);
+        send_simple(socket, "500 Internal Server Error", "application/json", b"{\"ok\":false}")
+            .await;
+    }
 }
 
 async fn handle_list(socket: &mut TcpSocket<'_>, target: &str) {
@@ -597,6 +696,11 @@ pub async fn run_webui_server(stack: Stack<'_>) {
                     .await;
                 }
                 ("GET", "/api/status") => handle_status(&mut socket).await,
+                ("GET", "/api/ap_config") => handle_get_ap_config(&mut socket).await,
+                ("POST", "/api/ap_config") => {
+                    let clen = parse_content_length(hdr_str);
+                    handle_post_ap_config(&mut socket, clen, &req_buf[end..total]).await;
+                }
                 ("GET", "/api/list") => handle_list(&mut socket, target).await,
                 ("GET", "/api/download") => handle_download(&mut socket, target).await,
                 ("POST", "/api/upload") => {
