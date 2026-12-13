@@ -58,14 +58,10 @@ impl<'d> WifiScanner<'d> {
         })
     }
 
-    /// Switches directly to `channel` (`1..=14`) via `esp_wifi_set_channel`, drains
-    /// any threshold-full PCAP ring cooperatively, then dwells passively.
+    /// Switches directly to `channel` (`1..=14`) via `esp_wifi_set_channel` and dwells passively.
     pub async fn dwell_channel(&mut self, channel: u8) {
         ACTIVE_WIFI_CH.store(channel, Ordering::Relaxed);
         let _ = raw_tx::set_channel(channel);
-        if pcap::is_active() {
-            let _ = pcap::flush_pending(false).await;
-        }
         Timer::after(Duration::from_millis(120)).await;
     }
 

@@ -703,6 +703,14 @@ impl StorageManager {
         Self { vol_mgr }
     }
 
+    /// Resets `embedded-sdmmc`'s cached `CardType` so a removed and re-inserted SD card
+    /// runs full `CMD0`/`CMD8`/`ACMD41` re-initialization on the next access.
+    pub fn mark_uninit(&mut self) {
+        self.vol_mgr.device(|d| {
+            d.mark_card_uninit();
+        });
+    }
+
     pub fn query_capacity_bytes(&mut self) -> Result<u64, StorageError> {
         let cap = self
             .vol_mgr

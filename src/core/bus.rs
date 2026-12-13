@@ -20,7 +20,7 @@ use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use embassy_sync::{
     blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel, mutex::Mutex, signal::Signal,
 };
-use embassy_time::Duration;
+use embassy_time::{Duration, Instant, with_timeout};
 use esp_hal::{Async, rmt::ChannelCreator};
 use heapless::{String, Vec};
 
@@ -154,6 +154,17 @@ pub enum WebUiSdResponse {
     Ok(bool),
 }
 
+#[derive(Clone, Debug)]
+pub struct TaggedWebUiSdRequest {
+    pub req_id: u32,
+    pub req: WebUiSdRequest,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TaggedWebUiSdResponse {
+    pub req_id: u32,
+    pub resp: WebUiSdResponse,
+}
 #[derive(Clone, Copy, Debug)]
 pub struct DeviceTelemetrySnapshot {
     pub voltage_mv: u16,
@@ -331,8 +342,76 @@ pub static USB_COMMANDS: Channel<CriticalSectionRawMutex, UsbCommand, 8> = Chann
 pub static DUCKY_STREAM: Channel<CriticalSectionRawMutex, DuckyStreamMsg, 32> = Channel::new();
 pub static DUCKY_ABORT: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 pub static STORAGE_COMMANDS: Channel<CriticalSectionRawMutex, StorageCommand, 8> = Channel::new();
-pub static WEBUI_SD_REQ: Channel<CriticalSectionRawMutex, WebUiSdRequest, 1> = Channel::new();
-pub static WEBUI_SD_RESP: Signal<CriticalSectionRawMutex, WebUiSdResponse> = Signal::new();
+pub static WEBUI_SD_RPC_GATE: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
+pub static WEBUI_SD_REQ_SEQ: AtomicU32 = AtomicU32::new(1);
+pub static WEBUI_SD_REQ: Channel<CriticalSectionRawMutex, TaggedWebUiSdRequest, 1> =
+    Channel::new();
+pub static WEBUI_SD_RESP: Signal<CriticalSectionRawMutex, TaggedWebUiSdResponse> = Signal::new();
+
+async fn webui_sd_rpc_locked(req: WebUiSdRequest) -> Option<WebUiSdResponse> {
+    let req_id = WEBUI_SD_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+    while WEBUI_SD_REQ.try_receive().is_ok() {}
+    WEBUI_SD_RESP.reset();
+    with_timeout(
+        Duration::from_secs(5),
+        WEBUI_SD_REQ.send(TaggedWebUiSdRequest { req_id, req }),
+    )
+    .await
+    .ok()?;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        let msg = with_timeout(deadline - now, WEBUI_SD_RESP.wait())
+            .await
+            .ok()?;
+        if msg.req_id == req_id {
+            return Some(msg.resp);
+        }
+    }
+}
+
+/// Serialized, cancel-safe SD RPC over `WEBUI_SD_REQ` / `WEBUI_SD_RESP`.
+pub async fn webui_sd_rpc(req: WebUiSdRequest) -> Option<WebUiSdResponse> {
+    let _gate = WEBUI_SD_RPC_GATE.lock().await;
+    webui_sd_rpc_locked(req).await
+}
+
+/// Serialized SD write-chunk RPC that populates `WEBUI_SD_BUF` under `WEBUI_SD_RPC_GATE`
+/// so a timed-out or cancelled caller can never be clobbered by a subsequent write.
+pub async fn webui_sd_rpc_write(data: &[u8], req: WebUiSdRequest) -> Option<WebUiSdResponse> {
+    let _gate = WEBUI_SD_RPC_GATE.lock().await;
+    {
+        let mut guard = crate::sys::staging::WEBUI_SD_BUF.lock().await;
+        let n = data.len().min(guard.len());
+        guard[..n].copy_from_slice(&data[..n]);
+    }
+    webui_sd_rpc_locked(req).await
+}
+
+/// Serialized SD read-chunk RPC that copies `WEBUI_SD_BUF` into `out` before releasing
+/// `WEBUI_SD_RPC_GATE`.
+pub async fn webui_sd_rpc_read(req: WebUiSdRequest, out: &mut [u8]) -> Option<(usize, bool)> {
+    let _gate = WEBUI_SD_RPC_GATE.lock().await;
+    match webui_sd_rpc_locked(req).await {
+        Some(WebUiSdResponse::ChunkRead {
+            len,
+            eof,
+            ok: true,
+        }) => {
+            let n = (len as usize).min(out.len());
+            if n > 0 {
+                let guard = crate::sys::staging::WEBUI_SD_BUF.lock().await;
+                out[..n].copy_from_slice(&guard[..n]);
+            }
+            Some((n, eof))
+        }
+        _ => None,
+    }
+}
 pub static TELEMETRY_SNAPSHOT: Mutex<CriticalSectionRawMutex, DeviceTelemetrySnapshot> =
     Mutex::new(DeviceTelemetrySnapshot::new());
 pub static SD_STATUS: Signal<CriticalSectionRawMutex, bool> = Signal::new();

@@ -7,9 +7,9 @@
 //! frames carrying EAPOL (EtherType `0x888E`, 4-way handshake / PMKID).
 
 #[cfg(target_arch = "xtensa")]
-use crate::sys::{
-    bus::{STORAGE_COMMANDS, StorageCommand, WEBUI_SD_REQ, WEBUI_SD_RESP, WebUiSdRequest, WebUiSdResponse},
-    staging::WEBUI_SD_BUF,
+use crate::sys::bus::{
+    STORAGE_COMMANDS, StorageCommand, WebUiSdRequest, WebUiSdResponse, webui_sd_rpc,
+    webui_sd_rpc_write,
 };
 #[cfg(target_arch = "xtensa")]
 use core::cell::RefCell;
@@ -23,7 +23,7 @@ use embassy_sync::{
     mutex::Mutex,
 };
 #[cfg(target_arch = "xtensa")]
-use embassy_time::{Duration, Timer, with_timeout};
+use embassy_time::{Duration, Timer};
 use heapless::String;
 
 pub const RING_SLOTS: usize = 24;
@@ -63,7 +63,8 @@ pub struct PcapStats {
 struct Slot {
     ts_sec: u32,
     ts_usec: u32,
-    len: u16,
+    incl_len: u16,
+    orig_len: u16,
     kind: CaptureKind,
     data: [u8; SLOT_BYTES],
 }
@@ -72,7 +73,8 @@ struct Slot {
 const EMPTY_SLOT: Slot = Slot {
     ts_sec: 0,
     ts_usec: 0,
-    len: 0,
+    incl_len: 0,
+    orig_len: 0,
     kind: CaptureKind::Beacon,
     data: [0u8; SLOT_BYTES],
 };
@@ -183,8 +185,24 @@ pub fn classify_frame(frame: &[u8]) -> Option<CaptureKind> {
     }
 }
 
-/// RX-callback entry point: strips the trailing 4-byte FCS, classifies, and
-/// try-pushes into the ring. Never blocks; drops (counted) when full/oversize.
+/// Computes `(incl_len, orig_len)` for a frame by snap-truncating payloads larger than
+/// `SLOT_BYTES` instead of dropping long WPA3 / Wi-Fi 6 Beacons and Probe Responses.
+pub const fn snap_frame_len(data_len: usize) -> (u16, u16) {
+    let incl = if data_len > SLOT_BYTES {
+        SLOT_BYTES as u16
+    } else {
+        data_len as u16
+    };
+    let orig = if data_len > u16::MAX as usize {
+        u16::MAX
+    } else {
+        data_len as u16
+    };
+    (incl, orig)
+}
+
+/// RX-callback entry point: strips the trailing 4-byte FCS, classifies, snap-truncates
+/// to `SLOT_BYTES`, and try-pushes into the ring. Never blocks; drops only when full.
 #[cfg(target_arch = "xtensa")]
 pub fn on_rx_frame(frame: &[u8], ts_sec: u32, ts_usec: u32, channel: u8) -> Option<CaptureKind> {
     let kind = classify_frame(frame)?;
@@ -203,7 +221,8 @@ pub fn on_rx_frame(frame: &[u8], ts_sec: u32, ts_usec: u32, channel: u8) -> Opti
     if (1..=14).contains(&channel) {
         CHANNEL_COUNTS[(channel - 1) as usize].fetch_add(1, Ordering::Relaxed);
     }
-    if data.len() > SLOT_BYTES || !push_slot(data, ts_sec, ts_usec, kind) {
+    let (incl_len, orig_len) = snap_frame_len(data.len());
+    if !push_slot(&data[..incl_len as usize], orig_len, ts_sec, ts_usec, kind) {
         DROPPED_COUNT.fetch_add(1, Ordering::Relaxed);
         return Some(kind);
     }
@@ -212,7 +231,13 @@ pub fn on_rx_frame(frame: &[u8], ts_sec: u32, ts_usec: u32, channel: u8) -> Opti
 }
 
 #[cfg(target_arch = "xtensa")]
-fn push_slot(data: &[u8], ts_sec: u32, ts_usec: u32, kind: CaptureKind) -> bool {
+fn push_slot(
+    data: &[u8],
+    orig_len: u16,
+    ts_sec: u32,
+    ts_usec: u32,
+    kind: CaptureKind,
+) -> bool {
     RING.lock(|cell| {
         let mut ring = cell.borrow_mut();
         if ring.count >= RING_SLOTS {
@@ -222,7 +247,8 @@ fn push_slot(data: &[u8], ts_sec: u32, ts_usec: u32, kind: CaptureKind) -> bool 
         let slot = &mut ring.slots[head];
         slot.ts_sec = ts_sec;
         slot.ts_usec = ts_usec;
-        slot.len = data.len() as u16;
+        slot.incl_len = data.len() as u16;
+        slot.orig_len = orig_len;
         slot.kind = kind;
         slot.data[..data.len()].copy_from_slice(data);
         ring.head = (ring.head + 1) % RING_SLOTS;
@@ -315,41 +341,36 @@ pub fn capture_filename(seq: u16) -> String<16> {
     name
 }
 
-fn rec_header(ts_sec: u32, ts_usec: u32, len: u16) -> [u8; REC_HDR_LEN] {
+pub fn rec_header(ts_sec: u32, ts_usec: u32, incl_len: u16, orig_len: u16) -> [u8; REC_HDR_LEN] {
     let mut hdr = [0u8; REC_HDR_LEN];
     hdr[0..4].copy_from_slice(&ts_sec.to_le_bytes());
     hdr[4..8].copy_from_slice(&ts_usec.to_le_bytes());
-    hdr[8..12].copy_from_slice(&(len as u32).to_le_bytes());
-    hdr[12..16].copy_from_slice(&(len as u32).to_le_bytes());
+    hdr[8..12].copy_from_slice(&(incl_len as u32).to_le_bytes());
+    hdr[12..16].copy_from_slice(&(orig_len as u32).to_le_bytes());
     hdr
 }
 
 #[cfg(target_arch = "xtensa")]
 async fn sd_rpc(req: WebUiSdRequest) -> Option<WebUiSdResponse> {
-    WEBUI_SD_RESP.reset();
-    WEBUI_SD_REQ.send(req).await;
-    with_timeout(Duration::from_secs(5), WEBUI_SD_RESP.wait())
-        .await
-        .ok()
+    webui_sd_rpc(req).await
 }
 
 #[cfg(target_arch = "xtensa")]
 async fn write_chunk(data: &[u8], filename: &String<16>, truncate: bool) -> bool {
-    {
-        let mut guard = WEBUI_SD_BUF.lock().await;
-        guard[..data.len()].copy_from_slice(data);
-    }
     let mut path = String::<128>::new();
     let _ = path.push_str(PCAP_DIR);
     let mut name = String::<64>::new();
     let _ = name.push_str(filename.as_str());
     matches!(
-        sd_rpc(WebUiSdRequest::WriteChunk {
-            path,
-            filename: name,
-            len: data.len() as u16,
-            truncate,
-        })
+        webui_sd_rpc_write(
+            data,
+            WebUiSdRequest::WriteChunk {
+                path,
+                filename: name,
+                len: data.len() as u16,
+                truncate,
+            },
+        )
         .await,
         Some(WebUiSdResponse::Ok(true))
     )
@@ -450,6 +471,11 @@ pub async fn flush_pending(force: bool) -> Result<u32, ()> {
     }
     if !state.file_started {
         if !ensure_pcap_dir().await {
+            if force {
+                state.file_started = false;
+                state.header_written = false;
+                SESSION_OPEN.store(false, Ordering::Relaxed);
+            }
             return Err(());
         }
         state.seq = next_available_seq().await;
@@ -461,15 +487,24 @@ pub async fn flush_pending(force: bool) -> Result<u32, ()> {
     let mut chunk_len = 0usize;
     let mut pending_pkts = 0u32;
     let mut written = 0u32;
+    let max_pops = if force { usize::MAX } else { RING_SLOTS };
+    let mut popped = 0usize;
     if !state.header_written {
         chunk[..GLOBAL_HDR_LEN].copy_from_slice(&global_header());
         chunk_len = GLOBAL_HDR_LEN;
     }
-    loop {
+    while popped < max_pops {
         let Some(slot) = pop_slot() else { break };
-        let rec_len = REC_HDR_LEN + slot.len as usize;
+        popped += 1;
+        let incl_usize = slot.incl_len as usize;
+        let rec_len = REC_HDR_LEN + incl_usize;
         if chunk_len + rec_len > SD_CHUNK_BYTES {
             if !write_chunk(&chunk[..chunk_len], &filename, !state.header_written).await {
+                if force {
+                    state.file_started = false;
+                    state.header_written = false;
+                    SESSION_OPEN.store(false, Ordering::Relaxed);
+                }
                 return Err(());
             }
             state.header_written = true;
@@ -480,16 +515,25 @@ pub async fn flush_pending(force: bool) -> Result<u32, ()> {
             chunk_len = 0;
             yield_now().await;
         }
-        chunk[chunk_len..chunk_len + REC_HDR_LEN]
-            .copy_from_slice(&rec_header(slot.ts_sec, slot.ts_usec, slot.len));
+        chunk[chunk_len..chunk_len + REC_HDR_LEN].copy_from_slice(&rec_header(
+            slot.ts_sec,
+            slot.ts_usec,
+            slot.incl_len,
+            slot.orig_len,
+        ));
         chunk_len += REC_HDR_LEN;
-        chunk[chunk_len..chunk_len + slot.len as usize]
-            .copy_from_slice(&slot.data[..slot.len as usize]);
-        chunk_len += slot.len as usize;
+        chunk[chunk_len..chunk_len + incl_usize]
+            .copy_from_slice(&slot.data[..incl_usize]);
+        chunk_len += incl_usize;
         pending_pkts += 1;
     }
     if chunk_len > 0 {
         if !write_chunk(&chunk[..chunk_len], &filename, !state.header_written).await {
+            if force {
+                state.file_started = false;
+                state.header_written = false;
+                SESSION_OPEN.store(false, Ordering::Relaxed);
+            }
             return Err(());
         }
         state.header_written = true;
@@ -550,5 +594,29 @@ mod tests {
         assert_eq!(u32::from_le_bytes(hdr[12..16].try_into().unwrap()), 0);
         assert_eq!(u32::from_le_bytes(hdr[16..20].try_into().unwrap()), PCAP_SNAPLEN);
         assert_eq!(u32::from_le_bytes(hdr[20..24].try_into().unwrap()), LINKTYPE_IEEE802_11);
+    }
+
+    #[test]
+    fn snap_truncation_preserves_orig_len_for_oversized_beacons() {
+        // Short EAPOL frame <= SLOT_BYTES (320 B): incl_len == orig_len
+        let (incl_short, orig_short) = snap_frame_len(154);
+        assert_eq!(incl_short, 154);
+        assert_eq!(orig_short, 154);
+        let rh_short = rec_header(12, 345_678, incl_short, orig_short);
+        assert_eq!(u32::from_le_bytes(rh_short[8..12].try_into().unwrap()), 154);
+        assert_eq!(u32::from_le_bytes(rh_short[12..16].try_into().unwrap()), 154);
+
+        // Long Wi-Fi 6 / WPA3 Beacon > SLOT_BYTES (420 B): snap-truncated to 320 B, orig_len = 420 B
+        let (incl_long, orig_long) = snap_frame_len(420);
+        assert_eq!(incl_long, SLOT_BYTES as u16);
+        assert_eq!(orig_long, 420);
+        let rh_long = rec_header(99, 1_000, incl_long, orig_long);
+        assert_eq!(u32::from_le_bytes(rh_long[0..4].try_into().unwrap()), 99);
+        assert_eq!(u32::from_le_bytes(rh_long[4..8].try_into().unwrap()), 1_000);
+        assert_eq!(
+            u32::from_le_bytes(rh_long[8..12].try_into().unwrap()),
+            SLOT_BYTES as u32
+        );
+        assert_eq!(u32::from_le_bytes(rh_long[12..16].try_into().unwrap()), 420);
     }
 }

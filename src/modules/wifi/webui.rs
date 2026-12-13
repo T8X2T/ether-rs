@@ -13,10 +13,10 @@ use crate::{
     hal::power::ChargeState,
     sys::{
         bus::{
-            APP_EVENTS, AppEvent, TELEMETRY_SNAPSHOT, WEBUI_SD_REQ, WEBUI_SD_RESP, WebUiSdRequest,
-            WebUiSdResponse,
+            APP_EVENTS, AppEvent, TELEMETRY_SNAPSHOT, WebUiSdRequest, WebUiSdResponse,
+            webui_sd_rpc, webui_sd_rpc_read, webui_sd_rpc_write,
         },
-        staging::{WEBUI_DIR_STAGING, WEBUI_SD_BUF},
+        staging::WEBUI_DIR_STAGING,
     },
 };
 use core::{
@@ -54,11 +54,7 @@ async fn write_all(socket: &mut TcpSocket<'_>, mut data: &[u8]) -> Result<(), ()
 }
 
 async fn sd_rpc(req: WebUiSdRequest) -> Option<WebUiSdResponse> {
-    WEBUI_SD_RESP.reset();
-    WEBUI_SD_REQ.send(req).await;
-    with_timeout(Duration::from_secs(5), WEBUI_SD_RESP.wait())
-        .await
-        .ok()
+    webui_sd_rpc(req).await
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -282,23 +278,20 @@ async fn handle_download(socket: &mut TcpSocket<'_>, target: &str) {
     let mut offset: u32 = 0;
     let mut local = [0u8; SD_XFER_CHUNK];
     loop {
-        let Some(WebUiSdResponse::ChunkRead { len, eof, ok: true }) =
-            sd_rpc(WebUiSdRequest::ReadChunk {
+        let Some((n, eof)) = webui_sd_rpc_read(
+            WebUiSdRequest::ReadChunk {
                 path: parent.clone(),
                 filename: name.clone(),
                 offset,
                 max_len: SD_XFER_CHUNK as u16,
-            })
-            .await
+            },
+            &mut local,
+        )
+        .await
         else {
             break;
         };
-        let n = (len as usize).min(SD_XFER_CHUNK);
         if n > 0 {
-            {
-                let guard = WEBUI_SD_BUF.lock().await;
-                local[..n].copy_from_slice(&guard[..n]);
-            }
             if write_all(socket, &local[..n]).await.is_err() {
                 break;
             }
@@ -333,17 +326,16 @@ async fn handle_upload(
         let take = (initial_body.len() - init_pos)
             .min(remaining)
             .min(SD_XFER_CHUNK);
-        {
-            let mut guard = WEBUI_SD_BUF.lock().await;
-            guard[..take].copy_from_slice(&initial_body[init_pos..init_pos + take]);
-        }
         let ok = matches!(
-            sd_rpc(WebUiSdRequest::WriteChunk {
-                path: parent.clone(),
-                filename: name.clone(),
-                len: take as u16,
-                truncate: first,
-            })
+            webui_sd_rpc_write(
+                &initial_body[init_pos..init_pos + take],
+                WebUiSdRequest::WriteChunk {
+                    path: parent.clone(),
+                    filename: name.clone(),
+                    len: take as u16,
+                    truncate: first,
+                },
+            )
             .await,
             Some(WebUiSdResponse::Ok(true))
         );
@@ -369,17 +361,16 @@ async fn handle_upload(
         if n == 0 {
             break;
         }
-        {
-            let mut guard = WEBUI_SD_BUF.lock().await;
-            guard[..n].copy_from_slice(&rx_chunk[..n]);
-        }
         let ok = matches!(
-            sd_rpc(WebUiSdRequest::WriteChunk {
-                path: parent.clone(),
-                filename: name.clone(),
-                len: n as u16,
-                truncate: first,
-            })
+            webui_sd_rpc_write(
+                &rx_chunk[..n],
+                WebUiSdRequest::WriteChunk {
+                    path: parent.clone(),
+                    filename: name.clone(),
+                    len: n as u16,
+                    truncate: first,
+                },
+            )
             .await,
             Some(WebUiSdResponse::Ok(true))
         );

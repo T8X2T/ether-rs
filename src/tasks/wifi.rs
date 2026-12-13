@@ -375,6 +375,8 @@ pub async fn wifi_task(
                             let ch = channels[ch_idx % channels.len()];
                             ch_idx = ch_idx.wrapping_add(1);
                             WIFI_PCAP_ACTIVE_CHANNEL.store(ch, Ordering::Relaxed);
+                            // Flush threshold-full PCAP ring outside `select` so SD RPCs are never cancelled mid-flight.
+                            let _ = pcap::flush_pending(false).await;
 
                             match select(scanner.dwell_channel(ch), WIFI_COMMANDS.receive()).await {
                                 Either::First(()) => {
