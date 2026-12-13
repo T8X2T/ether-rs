@@ -46,7 +46,6 @@ pub async fn input_task(mut enc: EncoderInputs) {
                     Either3::First(()) => break false,
                     Either3::Second(()) => {}
                     Either3::Third(()) => {
-                        drop(enc);
                         INPUT_STOPPED.signal(());
                         return;
                     }
@@ -61,7 +60,6 @@ pub async fn input_task(mut enc: EncoderInputs) {
                     enc.back.wait_for_high().await;
                 }
                 Timer::after(Duration::from_millis(50)).await;
-                drop(enc);
                 // SAFETY: Terminal deep sleep from Priority2; LPWR is exclusively used for sleep.
                 enter_deep_sleep_rtc(unsafe { LPWR::steal() });
             } else {
@@ -91,7 +89,6 @@ pub async fn input_task(mut enc: EncoderInputs) {
             )
             .await;
             if matches!(ev, Either5::Fifth(())) {
-                drop(enc);
                 INPUT_STOPPED.signal(());
                 return;
             }
@@ -117,7 +114,6 @@ pub async fn input_task(mut enc: EncoderInputs) {
             )
             .await;
             if matches!(ev, Either6::Sixth(())) {
-                drop(enc);
                 INPUT_STOPPED.signal(());
                 return;
             }

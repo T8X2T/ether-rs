@@ -184,10 +184,19 @@ impl St7789 {
 
     pub fn begin_strip(&mut self, y_start: u16, bg: Rgb565) {
         self.strip_y = y_start;
-        let raw = RawU16::from(bg).into_inner().to_be_bytes();
-        for px in self.strip_buf.chunks_exact_mut(2) {
-            px[0] = raw[0];
-            px[1] = raw[1];
+        let raw_u16 = RawU16::from(bg).into_inner();
+        if raw_u16 == 0 {
+            self.strip_buf.fill(0);
+        } else {
+            let raw = raw_u16.to_be_bytes();
+            if raw[0] == raw[1] {
+                self.strip_buf.fill(raw[0]);
+            } else {
+                for px in self.strip_buf.chunks_exact_mut(2) {
+                    px[0] = raw[0];
+                    px[1] = raw[1];
+                }
+            }
         }
     }
 

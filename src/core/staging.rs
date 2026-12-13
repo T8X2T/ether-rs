@@ -11,28 +11,79 @@ use crate::{
     },
     ui::dashboard::DashboardState,
 };
-use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, mutex::Mutex};
+use core::ops::{Deref, DerefMut};
+use embassy_sync::{
+    blocking_mutex::raw::CriticalSectionRawMutex,
+    mutex::{Mutex, MutexGuard},
+};
 use esp_hal_embassy::InterruptExecutor;
 use esp_wifi::EspWifiController;
 use heapless::Vec;
 use static_cell::StaticCell;
+
+/// Zero-Flash `.bss` staging slot backed by `StaticCell<Option<T>>` so large `Option<T>`
+/// buffers are placed in uninitialized `.bss` rather than Flash-initialized `.data`.
+pub struct StagingSlot<T: 'static> {
+    ptr: Mutex<CriticalSectionRawMutex, Option<&'static mut Option<T>>>,
+    cell: StaticCell<Option<T>>,
+}
+
+pub struct StagingGuard<'a, T: 'static> {
+    guard: MutexGuard<'a, CriticalSectionRawMutex, Option<&'static mut Option<T>>>,
+}
+
+impl<T: 'static> Deref for StagingGuard<'_, T> {
+    type Target = Option<T>;
+
+    fn deref(&self) -> &Self::Target {
+        match self.guard.as_deref() {
+            Some(r) => r,
+            None => unreachable!(),
+        }
+    }
+}
+
+impl<T: 'static> DerefMut for StagingGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self.guard.as_deref_mut() {
+            Some(r) => r,
+            None => unreachable!(),
+        }
+    }
+}
+
+impl<T: 'static> StagingSlot<T> {
+    pub const fn new() -> Self {
+        Self {
+            ptr: Mutex::new(None),
+            cell: StaticCell::new(),
+        }
+    }
+
+    pub async fn lock(&'static self) -> StagingGuard<'static, T> {
+        let mut guard = self.ptr.lock().await;
+        if guard.is_none() {
+            *guard = Some(self.cell.init(None));
+        }
+        StagingGuard { guard }
+    }
+}
 
 pub static HP_EXECUTOR: StaticCell<InterruptExecutor<0>> = StaticCell::new();
 pub static ESP_WIFI_CTRL: StaticCell<EspWifiController<'static>> = StaticCell::new();
 pub static DISPLAY_STRIP_BUF: StaticCell<[u8; STRIP_BUF_BYTES]> = StaticCell::new();
 pub static DASHBOARD_STATE: StaticCell<DashboardState> = StaticCell::new();
 
-pub static DIR_PAGE_STAGING: Mutex<CriticalSectionRawMutex, Option<DirPage>> = Mutex::new(None);
-pub static FILE_PREVIEW_STAGING: Mutex<CriticalSectionRawMutex, Option<FilePreview>> =
-    Mutex::new(None);
+pub static DIR_PAGE_STAGING: StagingSlot<DirPage> = StagingSlot::new();
+pub static FILE_PREVIEW_STAGING: StagingSlot<FilePreview> = StagingSlot::new();
 pub static RF_TX_STAGING: Mutex<CriticalSectionRawMutex, Vec<i32, MAX_PULSE_TIMINGS>> =
     Mutex::new(Vec::new());
 pub static SUB_SAVE_STAGING: Mutex<CriticalSectionRawMutex, Vec<i32, MAX_PULSE_TIMINGS>> =
     Mutex::new(Vec::new());
 pub static IR_RAW_STAGING: Mutex<CriticalSectionRawMutex, Vec<i32, MAX_IR_TIMINGS>> =
     Mutex::new(Vec::new());
-pub static NFC_SAVE_STAGING: Mutex<CriticalSectionRawMutex, Option<NfcDump>> = Mutex::new(None);
+pub static NFC_SAVE_STAGING: StagingSlot<NfcDump> = StagingSlot::new();
 pub static NFC_CUSTOM_KEYS: Mutex<CriticalSectionRawMutex, Vec<[u8; 6], MAX_CUSTOM_MIFARE_KEYS>> =
     Mutex::new(Vec::new());
 pub static WEBUI_SD_BUF: Mutex<CriticalSectionRawMutex, [u8; 512]> = Mutex::new([0u8; 512]);
-pub static WEBUI_DIR_STAGING: Mutex<CriticalSectionRawMutex, Option<DirPage>> = Mutex::new(None);
+pub static WEBUI_DIR_STAGING: StagingSlot<DirPage> = StagingSlot::new();

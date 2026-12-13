@@ -44,7 +44,7 @@ impl EtherFolder {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirEntry {
-    pub name: String<64>,
+    pub name: String<16>,
     pub is_dir: bool,
     pub size_bytes: u32,
 }

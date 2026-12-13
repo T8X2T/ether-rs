@@ -37,6 +37,7 @@ fn wifi_sniffer_cb(pkt: PromiscuousPkt<'_>) {
 pub struct WifiScanner<'d> {
     controller: WifiController<'d>,
     sniffer: Sniffer,
+    promiscuous: bool,
 }
 
 impl<'d> WifiScanner<'d> {
@@ -55,6 +56,24 @@ impl<'d> WifiScanner<'d> {
         Ok(Self {
             controller,
             sniffer,
+            promiscuous: true,
+        })
+    }
+
+    /// Starts STA `WifiController` for raw 802.11 frame injection without enabling
+    /// promiscuous RX callbacks (avoids RX parsing overhead during Deauth / Beacon Spam).
+    pub async fn start_tx_only(
+        init: &'d EspWifiController<'d>,
+        wifi: WIFI<'d>,
+    ) -> Result<Self, WifiError> {
+        let (mut controller, interfaces) = esp_wifi::wifi::new(init, wifi)?;
+        controller.set_configuration(&Configuration::Client(ClientConfiguration::default()))?;
+        controller.start_async().await?;
+
+        Ok(Self {
+            controller,
+            sniffer: interfaces.sniffer,
+            promiscuous: false,
         })
     }
 
@@ -77,10 +96,12 @@ impl<'d> WifiScanner<'d> {
     }
 
     pub async fn stop(mut self) {
-        if pcap::is_active() {
-            let _ = pcap::flush_pending(true).await;
+        if self.promiscuous {
+            if pcap::is_active() {
+                let _ = pcap::flush_pending(true).await;
+            }
+            let _ = self.sniffer.set_promiscuous_mode(false);
         }
-        let _ = self.sniffer.set_promiscuous_mode(false);
         let _ = self.controller.stop_async().await;
     }
 }

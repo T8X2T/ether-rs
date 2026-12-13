@@ -268,7 +268,7 @@ pub async fn wifi_task(
             } => {
                 reset_wifi_attack_counters();
                 while WIFI_SNIFFER_QUEUE.try_receive().is_ok() {}
-                match WifiScanner::start(wifi_ctrl, wifi.reborrow()).await {
+                match WifiScanner::start_tx_only(wifi_ctrl, wifi.reborrow()).await {
                     Ok(scanner) => {
                         _active_mode = WifiMode::Sniffer;
                         let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
@@ -320,7 +320,7 @@ pub async fn wifi_task(
             WifiCommand::StartBeaconSpam { mode } => {
                 reset_wifi_attack_counters();
                 while WIFI_SNIFFER_QUEUE.try_receive().is_ok() {}
-                match WifiScanner::start(wifi_ctrl, wifi.reborrow()).await {
+                match WifiScanner::start_tx_only(wifi_ctrl, wifi.reborrow()).await {
                     Ok(scanner) => {
                         _active_mode = WifiMode::Sniffer;
                         let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {

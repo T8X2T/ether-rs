@@ -166,10 +166,10 @@ async fn handle_input_event(
                                     page: 0,
                                 });
                             }
-                        } else {
+                        } else if let Ok(filename) = String::<64>::try_from(entry.name.as_str()) {
                             let _ = STORAGE_COMMANDS.try_send(StorageCommand::InspectPath {
                                 path: dash.dir_path.clone(),
-                                filename: entry.name,
+                                filename,
                             });
                         }
                     }

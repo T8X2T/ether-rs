@@ -205,7 +205,7 @@ pub async fn nfc_task(dev: Pn532Device) {
                     continue;
                 }
 
-                match select(NFC_COMMANDS.receive(), pn532.wait_irq_low_or_tick(15)).await {
+                match select(NFC_COMMANDS.receive(), pn532.wait_irq_low_or_tick(250)).await {
                     Either::First(cmd) => match cmd {
                         NfcCommand::StartPoll { dump: d } => {
                             armed = fw_info.is_some()
@@ -333,7 +333,7 @@ pub async fn nfc_task(dev: Pn532Device) {
                             }
                         } else {
                             idle_ticks = idle_ticks.saturating_add(1);
-                            if idle_ticks >= 60 {
+                            if idle_ticks >= 4 {
                                 idle_ticks = 0;
                                 armed = pn532.start_passive_target_detection().await.is_ok();
                             }
