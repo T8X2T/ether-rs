@@ -1,7 +1,9 @@
+pub mod attacks;
 #[cfg(target_arch = "xtensa")]
 pub mod dhcp;
 #[cfg(target_arch = "xtensa")]
 pub mod net;
+pub mod pcap;
 #[cfg(target_arch = "xtensa")]
 pub mod raw_tx;
 pub mod scan;

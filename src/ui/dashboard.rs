@@ -45,6 +45,7 @@ pub enum ActiveView {
     NfcLive,
     WifiScan,
     WifiDetail,
+    WifiAttack,
     WifiWebUi,
     BleLive { advert_mode: bool },
     BleDetail,
@@ -57,6 +58,14 @@ pub enum ActiveView {
     SdInfo,
     BatteryPmic,
     DeviceInfo,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WifiOpMode {
+    None,
+    Deauth,
+    BeaconSpam,
+    PcapCapture,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,6 +135,13 @@ pub struct DashboardState {
     pub wifi_selected: usize,
     pub wifi_detail_bssid: [u8; 6],
     pub wifi_hop_all: bool,
+    pub wifi_op: WifiOpMode,
+    pub wifi_attack_bssid: [u8; 6],
+    pub wifi_attack_channel: u8,
+    pub wifi_tx_count: u32,
+    pub wifi_pcap_eapol: u32,
+    pub wifi_pcap_beacons: u32,
+    pub wifi_pcap_channel: u8,
     pub webui_running: bool,
     pub webui_clients: u8,
     pub webui_requests: u32,
@@ -204,6 +220,13 @@ impl DashboardState {
             wifi_selected: 0,
             wifi_detail_bssid: [0; 6],
             wifi_hop_all: false,
+            wifi_op: WifiOpMode::None,
+            wifi_attack_bssid: [0; 6],
+            wifi_attack_channel: 0,
+            wifi_tx_count: 0,
+            wifi_pcap_eapol: 0,
+            wifi_pcap_beacons: 0,
+            wifi_pcap_channel: 0,
             webui_running: false,
             webui_clients: 0,
             webui_requests: 0,
@@ -513,6 +536,22 @@ impl DashboardState {
                 self.dirty_body = true;
                 Some(entry.action)
             }
+            MenuAction::WifiBeaconSpam => {
+                self.open_wifi_attack(WifiOpMode::BeaconSpam, [0; 6], 0);
+                Some(entry.action)
+            }
+            MenuAction::WifiPcapCapture => {
+                self.open_wifi_attack(WifiOpMode::PcapCapture, [0; 6], 0);
+                Some(entry.action)
+            }
+            MenuAction::WifiDeauthSelected => {
+                if let Some((bssid, channel)) = self.selected_wifi_ap() {
+                    self.open_wifi_attack(WifiOpMode::Deauth, bssid, channel);
+                    Some(entry.action)
+                } else {
+                    None
+                }
+            }
             MenuAction::BleScan => {
                 self.active_view = ActiveView::BleLive { advert_mode: false };
                 self.active_title = "BLE Scan";
@@ -704,6 +743,49 @@ impl DashboardState {
         true
     }
 
+    /// `(bssid, channel)` of the currently selected/detail AP, if any.
+    pub fn selected_wifi_ap(&self) -> Option<([u8; 6], u8)> {
+        let ap = if self.active_view == ActiveView::WifiDetail {
+            self.wifi_aps
+                .as_slice()
+                .iter()
+                .find(|a| a.bssid == self.wifi_detail_bssid)
+                .or_else(|| self.wifi_aps.as_slice().get(self.wifi_selected))
+        } else {
+            self.wifi_aps.as_slice().get(self.wifi_selected)
+        }?;
+        Some((ap.bssid, ap.channel))
+    }
+
+    pub fn open_wifi_attack(&mut self, op: WifiOpMode, bssid: [u8; 6], channel: u8) {
+        self.wifi_op = op;
+        self.wifi_attack_bssid = bssid;
+        self.wifi_attack_channel = channel;
+        self.wifi_tx_count = 0;
+        self.wifi_pcap_eapol = 0;
+        self.wifi_pcap_beacons = 0;
+        self.wifi_pcap_channel = 0;
+        self.active_view = ActiveView::WifiAttack;
+        self.active_title = match op {
+            WifiOpMode::Deauth => "Wi-Fi Deauth",
+            WifiOpMode::BeaconSpam => "Beacon Spam",
+            WifiOpMode::PcapCapture => "PCAP Capture",
+            WifiOpMode::None => "Wi-Fi",
+        };
+        self.dirty_status = true;
+        self.dirty_body = true;
+    }
+
+    /// Clears the active-op mode and all live counters immediately (on Stop).
+    pub fn clear_wifi_op(&mut self) {
+        self.wifi_op = WifiOpMode::None;
+        self.wifi_tx_count = 0;
+        self.wifi_pcap_eapol = 0;
+        self.wifi_pcap_beacons = 0;
+        self.wifi_pcap_channel = 0;
+        self.dirty_body = true;
+    }
+
     pub fn open_ble_detail(&mut self) -> bool {
         let Some(dev) = self.ble_devices.as_slice().get(self.ble_selected) else {
             return false;
@@ -825,6 +907,9 @@ impl DashboardState {
     }
 
     pub fn back(&mut self) -> bool {
+        if self.active_view == ActiveView::WifiAttack {
+            self.clear_wifi_op();
+        }
         if self.active_view == ActiveView::WifiDetail {
             self.active_view = ActiveView::WifiScan;
             self.active_title = "Wi-Fi Scan";
@@ -1318,6 +1403,53 @@ impl DashboardState {
                 let _ = Text::new("BACK: Stop SoftAP & WebUI", Point::new(14, 152), text_sec)
                     .draw(display);
             }
+            ActiveView::WifiAttack => {
+                let mut l1: String<48> = String::new();
+                let mut l2: String<48> = String::new();
+                let mut l3: String<48> = String::new();
+                match self.wifi_op {
+                    WifiOpMode::Deauth => {
+                        let _ = write!(
+                            l1,
+                            "Tgt: {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+                            self.wifi_attack_bssid[0],
+                            self.wifi_attack_bssid[1],
+                            self.wifi_attack_bssid[2],
+                            self.wifi_attack_bssid[3],
+                            self.wifi_attack_bssid[4],
+                            self.wifi_attack_bssid[5]
+                        );
+                        let _ = write!(
+                            l2,
+                            "Ch: {}   TX Deauth: {}",
+                            self.wifi_attack_channel, self.wifi_tx_count
+                        );
+                        let _ = write!(l3, "Mode: Targeted (broadcast AP)");
+                    }
+                    WifiOpMode::BeaconSpam => {
+                        let _ = write!(l1, "Mode: Funny Spam");
+                        let _ = write!(l2, "TX Beacons: {}", self.wifi_tx_count);
+                        let _ = write!(l3, "Channels: 1 / 6 / 11");
+                    }
+                    WifiOpMode::PcapCapture => {
+                        let _ = write!(
+                            l1,
+                            "EAPOL: {}   Beacon: {}",
+                            self.wifi_pcap_eapol, self.wifi_pcap_beacons
+                        );
+                        let _ = write!(l2, "Ch: {}", self.wifi_pcap_channel);
+                        let _ = write!(l3, "Saving /ether/pcaps/CAP_*.PCA");
+                    }
+                    WifiOpMode::None => {
+                        let _ = write!(l1, "Idle");
+                    }
+                }
+                let _ = Text::new(&l1, Point::new(12, 44), text_pri).draw(display);
+                let _ = Text::new(&l2, Point::new(12, 68), text_sec).draw(display);
+                let _ = Text::new(&l3, Point::new(12, 92), text_chg).draw(display);
+                let _ = Text::new("[SEL/BACK: Stop & Clear]", Point::new(12, 150), text_sec)
+                    .draw(display);
+            }
             ActiveView::WifiDetail => {
                 let ap_opt = self
                     .wifi_aps
@@ -1365,7 +1497,7 @@ impl DashboardState {
                     let _ = Text::new("AP no longer in table", Point::new(12, 68), text_warn)
                         .draw(display);
                 }
-                let _ = Text::new("[BACK: Return to Scan]", Point::new(12, 150), text_sec)
+                let _ = Text::new("[SEL LONG: Deauth  BACK: Scan]", Point::new(12, 150), text_sec)
                     .draw(display);
             }
             ActiveView::BleLive { advert_mode } => {

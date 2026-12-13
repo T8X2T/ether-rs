@@ -1,10 +1,11 @@
 use super::{
+    pcap,
     raw_tx::{self, RawTxInterface},
     scan::{WifiApRecord, parse_mgmt_frame},
 };
 use core::sync::atomic::{AtomicU8, Ordering};
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel};
-use embassy_time::{Duration, Timer};
+use embassy_time::{Duration, Instant, Timer};
 use esp_hal::peripherals::WIFI;
 use esp_wifi::{
     EspWifiController,
@@ -20,6 +21,16 @@ fn wifi_sniffer_cb(pkt: PromiscuousPkt<'_>) {
     let ch = ACTIVE_WIFI_CH.load(Ordering::Relaxed);
     if let Some(ap) = parse_mgmt_frame(pkt.data, pkt.rx_cntl.rssi as i8, ch) {
         let _ = WIFI_SNIFFER_QUEUE.try_send(ap);
+    }
+    // Zero-heap, non-blocking: classify + try-push into the PCAP ring only when active.
+    if pcap::is_active() {
+        let ts_us = Instant::now().as_micros();
+        let _ = pcap::on_rx_frame(
+            pkt.data,
+            (ts_us / 1_000_000) as u32,
+            (ts_us % 1_000_000) as u32,
+            ch,
+        );
     }
 }
 
@@ -47,10 +58,14 @@ impl<'d> WifiScanner<'d> {
         })
     }
 
-    /// Switches directly to `channel` (`1..=14`) via `esp_wifi_set_channel` and dwells passively.
+    /// Switches directly to `channel` (`1..=14`) via `esp_wifi_set_channel`, drains
+    /// any threshold-full PCAP ring cooperatively, then dwells passively.
     pub async fn dwell_channel(&mut self, channel: u8) {
         ACTIVE_WIFI_CH.store(channel, Ordering::Relaxed);
         let _ = raw_tx::set_channel(channel);
+        if pcap::is_active() {
+            let _ = pcap::flush_pending(false).await;
+        }
         Timer::after(Duration::from_millis(120)).await;
     }
 
@@ -66,6 +81,9 @@ impl<'d> WifiScanner<'d> {
     }
 
     pub async fn stop(mut self) {
+        if pcap::is_active() {
+            let _ = pcap::flush_pending(true).await;
+        }
         let _ = self.sniffer.set_promiscuous_mode(false);
         let _ = self.controller.stop_async().await;
     }

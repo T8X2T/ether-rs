@@ -8,7 +8,9 @@ use crate::{
             LedCommand, NFC_COMMANDS, NFC_SLEEP_DONE, NfcCommand, POWER_COMMANDS, PowerCommand,
             RF_COMMANDS, RF_SLEEP_DONE, RF_TELEMETRY, RfCommand, RfTelemetry, SD_STATUS,
             SLEEP_READY, STORAGE_COMMANDS, StorageCommand, UI_CONFIG_READY, UI_FIRST_FRAME,
-            USB_COMMANDS, UsbCommand, WIFI_COMMANDS, WifiCommand,
+            USB_COMMANDS, UsbCommand, WIFI_COMMANDS, WIFI_PCAP_ACTIVE_CHANNEL,
+            WIFI_PCAP_BEACON_COUNT, WIFI_PCAP_EAPOL_COUNT, WIFI_TX_BEACON_COUNT,
+            WIFI_TX_DEAUTH_COUNT, WifiCommand,
         },
         staging::{DIR_PAGE_STAGING, FILE_PREVIEW_STAGING},
     },
@@ -20,12 +22,14 @@ use crate::{
         power::ChargeState,
     },
     modules::ir::protocols::TVBGONE_CODES,
+    modules::wifi::attacks::BeaconSpamMode,
     storage::{flipper_fs::DeviceConfig, sd_browser::matches_ext},
     ui::{
-        dashboard::{ActiveView, DashboardState, FileActionItem, TextInputMode},
+        dashboard::{ActiveView, DashboardState, FileActionItem, TextInputMode, WifiOpMode},
         menu::MenuAction,
     },
 };
+use core::sync::atomic::Ordering;
 use embassy_futures::select::{Either6, select6};
 use embassy_time::{Duration, Instant, Timer};
 use heapless::String;
@@ -75,6 +79,11 @@ async fn handle_input_event(
                 }
                 ActiveView::WifiScan => {
                     let _ = dash.open_wifi_detail();
+                }
+                ActiveView::WifiAttack => {
+                    let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
+                    dash.clear_wifi_op();
+                    dash.back();
                 }
                 ActiveView::BleLive { advert_mode: false } => {
                     let _ = dash.open_ble_detail();
@@ -292,6 +301,37 @@ async fn handle_input_event(
                                 let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
                                 let _ = WIFI_COMMANDS.try_send(WifiCommand::StartWebUi);
                             }
+                            MenuAction::WifiBeaconSpam => {
+                                let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
+                                let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
+                                let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
+                                let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::StartBeaconSpam {
+                                    mode: BeaconSpamMode::Funny,
+                                });
+                            }
+                            MenuAction::WifiPcapCapture => {
+                                let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
+                                let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
+                                let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
+                                let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::StartPcapCapture {
+                                    hop_all: dash.wifi_hop_all,
+                                });
+                            }
+                            MenuAction::WifiDeauthSelected => {
+                                if let Some((bssid, channel)) = dash.selected_wifi_ap() {
+                                    let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
+                                    let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
+                                    let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
+                                    let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
+                                    let _ = WIFI_COMMANDS.try_send(WifiCommand::StartDeauth {
+                                        ap: bssid,
+                                        client: None,
+                                        channel,
+                                    });
+                                }
+                            }
                             MenuAction::BleScan => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                                 let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
@@ -401,6 +441,20 @@ async fn handle_input_event(
                 ActiveView::NfcLive => {
                     let _ = STORAGE_COMMANDS.try_send(StorageCommand::SaveNfcCapture);
                 }
+                ActiveView::WifiDetail | ActiveView::WifiScan => {
+                    if let Some((bssid, channel)) = dash.selected_wifi_ap() {
+                        let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
+                        let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
+                        let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
+                        let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
+                        let _ = WIFI_COMMANDS.try_send(WifiCommand::StartDeauth {
+                            ap: bssid,
+                            client: None,
+                            channel,
+                        });
+                        dash.open_wifi_attack(WifiOpMode::Deauth, bssid, channel);
+                    }
+                }
                 ActiveView::FilePreview => {
                     if matches_ext(dash.file_preview.name.as_str(), "NFC") {
                         dash.last_input_label = "NFC EMU";
@@ -460,6 +514,10 @@ async fn handle_input_event(
                 }
                 ActiveView::WifiScan => {
                     let _ = WIFI_COMMANDS.try_send(WifiCommand::StopScan);
+                }
+                ActiveView::WifiAttack => {
+                    let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
+                    dash.clear_wifi_op();
                 }
                 ActiveView::BleLive { .. } => {
                     let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
@@ -791,6 +849,41 @@ pub async fn ui_task(
         } else if idle >= Duration::from_secs(30) && idle_stage < 1 {
             display.set_backlight_dim();
             idle_stage = 1;
+        }
+
+        if dash.active_view == ActiveView::WifiAttack {
+            let (tx, eapol, beacons, ch) = match dash.wifi_op {
+                WifiOpMode::Deauth => (
+                    WIFI_TX_DEAUTH_COUNT.load(Ordering::Relaxed),
+                    0,
+                    0,
+                    dash.wifi_attack_channel,
+                ),
+                WifiOpMode::BeaconSpam => (
+                    WIFI_TX_BEACON_COUNT.load(Ordering::Relaxed),
+                    0,
+                    0,
+                    0,
+                ),
+                WifiOpMode::PcapCapture => (
+                    0,
+                    WIFI_PCAP_EAPOL_COUNT.load(Ordering::Relaxed),
+                    WIFI_PCAP_BEACON_COUNT.load(Ordering::Relaxed),
+                    WIFI_PCAP_ACTIVE_CHANNEL.load(Ordering::Relaxed),
+                ),
+                WifiOpMode::None => (0, 0, 0, 0),
+            };
+            if tx != dash.wifi_tx_count
+                || eapol != dash.wifi_pcap_eapol
+                || beacons != dash.wifi_pcap_beacons
+                || ch != dash.wifi_pcap_channel
+            {
+                dash.wifi_tx_count = tx;
+                dash.wifi_pcap_eapol = eapol;
+                dash.wifi_pcap_beacons = beacons;
+                dash.wifi_pcap_channel = ch;
+                dash.dirty_body = true;
+            }
         }
 
         if idle_stage < 2 {

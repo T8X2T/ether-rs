@@ -12,10 +12,11 @@ use crate::{
         nfc::protocols::NfcDeviceType,
         rf::{cc1101::ModulationProfile, protocols::DecodedSubGhz},
         usb::ducky::DuckyEvent,
-        wifi::scan::WifiApRecord,
+        wifi::{attacks::BeaconSpamMode, scan::WifiApRecord},
     },
     storage::flipper_fs::DeviceConfig,
 };
+use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use embassy_sync::{
     blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel, mutex::Mutex, signal::Signal,
 };
@@ -103,6 +104,17 @@ pub enum WifiCommand {
     StartSta {
         ssid: String<32>,
         password: String<64>,
+    },
+    StartDeauth {
+        ap: [u8; 6],
+        client: Option<[u8; 6]>,
+        channel: u8,
+    },
+    StartBeaconSpam {
+        mode: BeaconSpamMode,
+    },
+    StartPcapCapture {
+        hop_all: bool,
     },
     Stop,
 }
@@ -325,6 +337,22 @@ pub static TELEMETRY_SNAPSHOT: Mutex<CriticalSectionRawMutex, DeviceTelemetrySna
     Mutex::new(DeviceTelemetrySnapshot::new());
 pub static SD_STATUS: Signal<CriticalSectionRawMutex, bool> = Signal::new();
 pub static APP_EVENTS: Channel<CriticalSectionRawMutex, AppEvent, 32> = Channel::new();
+
+/// Live Wi-Fi attack/PCAP counters (reset on `WifiCommand::Stop` via `wifi_task`).
+pub static WIFI_TX_DEAUTH_COUNT: AtomicU32 = AtomicU32::new(0);
+pub static WIFI_TX_BEACON_COUNT: AtomicU32 = AtomicU32::new(0);
+pub static WIFI_PCAP_EAPOL_COUNT: AtomicU32 = AtomicU32::new(0);
+pub static WIFI_PCAP_BEACON_COUNT: AtomicU32 = AtomicU32::new(0);
+/// Channel currently being captured by PCAP mode (`0` = idle).
+pub static WIFI_PCAP_ACTIVE_CHANNEL: AtomicU8 = AtomicU8::new(0);
+
+pub fn reset_wifi_attack_counters() {
+    WIFI_TX_DEAUTH_COUNT.store(0, Ordering::Relaxed);
+    WIFI_TX_BEACON_COUNT.store(0, Ordering::Relaxed);
+    WIFI_PCAP_EAPOL_COUNT.store(0, Ordering::Relaxed);
+    WIFI_PCAP_BEACON_COUNT.store(0, Ordering::Relaxed);
+    WIFI_PCAP_ACTIVE_CHANNEL.store(0, Ordering::Relaxed);
+}
 
 pub static RMT_TX_BORROW_GATE: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
 pub static RMT_BORROW_STATE: Mutex<CriticalSectionRawMutex, RmtBorrowState> =

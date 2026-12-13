@@ -2,7 +2,7 @@
 runner = "espflash flash --monitor"
 rustflags = [
     "-C", "link-arg=-Tlinkall.x",
-    "-C", "link-arg=--wrap=ieee80211_raw_frame_sanity_check",
+    "-C", "link-arg=-Wl,--wrap=ieee80211_raw_frame_sanity_check",
 ]
 
 [env]

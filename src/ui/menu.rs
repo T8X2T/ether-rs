@@ -46,6 +46,10 @@ pub enum MenuAction {
     WifiScanAps,
     WifiToggleHopMode,
     WifiWebUi,
+    WifiBeaconSpam,
+    WifiPcapCapture,
+    #[allow(dead_code)]
+    WifiDeauthSelected,
     BleScan,
     BleAdvertIBeacon,
     BleAdvertSwiftPair,
@@ -138,7 +142,9 @@ pub fn build_menu(id: MenuId) -> OptionList<12> {
         MenuId::Wifi => {
             list.push("Scan APs", MenuAction::WifiScanAps)
                 .push("Hop Mode: All / 1-6-11", MenuAction::WifiToggleHopMode)
-                .push("WebUI (SoftAP)", MenuAction::WifiWebUi);
+                .push("WebUI (SoftAP)", MenuAction::WifiWebUi)
+                .push("Beacon Spam", MenuAction::WifiBeaconSpam)
+                .push("PCAP Capture", MenuAction::WifiPcapCapture);
         }
         MenuId::Ble => {
             list.push("BLE Scan", MenuAction::BleScan)
@@ -277,9 +283,11 @@ mod tests {
         assert_eq!(nfc.as_slice()[2].action, MenuAction::NfcSaved);
 
         let wifi = build_menu(MenuId::Wifi);
-        assert_eq!(wifi.as_slice().len(), 2);
+        assert_eq!(wifi.as_slice().len(), 5);
         assert_eq!(wifi.as_slice()[0].action, MenuAction::WifiScanAps);
         assert_eq!(wifi.as_slice()[1].action, MenuAction::WifiToggleHopMode);
+        assert_eq!(wifi.as_slice()[3].action, MenuAction::WifiBeaconSpam);
+        assert_eq!(wifi.as_slice()[4].action, MenuAction::WifiPcapCapture);
 
         let ble = build_menu(MenuId::Ble);
         assert_eq!(ble.as_slice().len(), 6);
