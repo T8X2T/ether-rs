@@ -310,6 +310,7 @@ pub enum AppEvent {
     },
     BleDevice(BleScanRecord),
     BleAdvertTick,
+    BleOpError(&'static str),
     UsbProgress {
         lines: u16,
         reports: u32,

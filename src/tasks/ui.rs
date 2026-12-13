@@ -710,6 +710,17 @@ async fn handle_app_event(
                 dash.dirty_body = true;
             }
         }
+        AppEvent::BleOpError(lbl) => {
+            dash.last_input_label = lbl;
+            dash.show_toast(lbl);
+            *toast_deadline = Some(Instant::now() + Duration::from_millis(1500));
+            if matches!(
+                dash.active_view,
+                ActiveView::BleLive { .. } | ActiveView::BleDetail
+            ) {
+                dash.back();
+            }
+        }
         AppEvent::UsbProgress {
             lines,
             reports,

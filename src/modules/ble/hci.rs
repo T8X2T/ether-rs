@@ -5,6 +5,7 @@ use super::advert::{
     HCI_CMD_SET_EVENT_MASK, HCI_EVT_CMD_COMPLETE, HCI_PKT_EVENT, build_hci_command,
     parse_hci_adv_event,
 };
+use embassy_futures::yield_now;
 use embassy_time::{Duration, Instant};
 use embedded_io_async::{Read as _, Write as _};
 use esp_hal::peripherals::BT;
@@ -89,10 +90,10 @@ impl<'d> BleRadio<'d> {
             .await
     }
 
-    /// Reads one HCI event packet from `BleConnector` (with timeout) and extracts LE Advertising Reports.
+    /// Reads one HCI event packet from `BleConnector` (with bounded timeout) and extracts LE Advertising Reports.
     pub async fn poll_adv_reports<const N: usize>(&mut self, out: &mut Vec<BleScanRecord, N>) {
         if let Ok(Ok(n)) =
-            embassy_time::with_timeout(Duration::from_millis(500), self.read_hci_packet()).await
+            embassy_time::with_timeout(Duration::from_millis(120), self.read_hci_packet()).await
             && n > 0
         {
             let _ = parse_hci_adv_event(&self.rx_buf[..n], out);
@@ -107,8 +108,8 @@ impl<'d> BleRadio<'d> {
             .map_err(|_| ())?;
 
         let [lo, hi] = opcode.to_le_bytes();
-        let deadline = Instant::now() + Duration::from_millis(200);
-        loop {
+        let deadline = Instant::now() + Duration::from_millis(250);
+        for _ in 0..64 {
             let now = Instant::now();
             if now >= deadline {
                 return Err(());
@@ -124,10 +125,12 @@ impl<'d> BleRadio<'d> {
                     {
                         return if self.rx_buf[6] == 0 { Ok(()) } else { Err(()) };
                     }
+                    yield_now().await;
                 }
                 Ok(Err(())) | Err(_) => return Err(()),
             }
         }
+        Err(())
     }
 
     /// Cancel-safe H4 packet reader: tracks partial byte progress (`rx_have` / `acl_drain_rem`)
