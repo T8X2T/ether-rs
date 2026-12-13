@@ -689,6 +689,23 @@ pub fn parse_seq_filename(name: &str, prefix: &str, ext: &str) -> Option<u16> {
     digits.parse::<u16>().ok()
 }
 
+/// Validates that every segment of an SD directory path is a safe FAT 8.3 name
+/// (rejecting `.`, `..`, control characters, quotes, backslashes, and oversized segments).
+pub fn is_safe_sd_path(path: &str) -> bool {
+    if path.is_empty() || !path.starts_with('/') {
+        return false;
+    }
+    if path
+        .bytes()
+        .any(|b| b < 0x20 || b == 0x7F || b == b'\\' || b == b'"')
+    {
+        return false;
+    }
+    path.split('/')
+        .filter(|s| !s.is_empty())
+        .all(super::sd_browser::is_valid_fat_name)
+}
+
 #[cfg(target_arch = "xtensa")]
 pub struct StorageManager {
     vol_mgr: VolumeManager<SdCard<AsyncSpiBridge, Delay>, DummyTimeSource, 8, 4, 1>,
@@ -1168,6 +1185,9 @@ impl StorageManager {
         offset: u32,
         buf: &mut [u8],
     ) -> Result<(usize, bool), StorageError> {
+        if !is_safe_sd_path(path) || !super::sd_browser::is_valid_fat_name(filename) {
+            return Err(SdmmcError::EndOfFile);
+        }
         let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
         let mut dir = volume.open_root_dir()?;
         for seg in path.split('/').filter(|s| !s.is_empty()) {
@@ -1191,6 +1211,9 @@ impl StorageManager {
         path: &str,
         filename: &str,
     ) -> Result<u32, StorageError> {
+        if !is_safe_sd_path(path) || !super::sd_browser::is_valid_fat_name(filename) {
+            return Err(SdmmcError::EndOfFile);
+        }
         let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
         let mut dir = volume.open_root_dir()?;
         for seg in path.split('/').filter(|s| !s.is_empty()) {
@@ -1203,6 +1226,9 @@ impl StorageManager {
 
     /// Checks whether `name` exists inside `path` in a single bounded SD operation.
     pub fn entry_exists_at_path(&mut self, path: &str, name: &str) -> Result<bool, StorageError> {
+        if !is_safe_sd_path(path) || !super::sd_browser::is_valid_fat_name(name) {
+            return Err(SdmmcError::EndOfFile);
+        }
         let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
         let mut dir = volume.open_root_dir()?;
         for seg in path.split('/').filter(|s| !s.is_empty()) {
@@ -1222,6 +1248,9 @@ impl StorageManager {
         data: &[u8],
         truncate: bool,
     ) -> Result<(), StorageError> {
+        if !is_safe_sd_path(path) || !super::sd_browser::is_valid_fat_name(filename) {
+            return Err(SdmmcError::EndOfFile);
+        }
         let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
         let mut dir = volume.open_root_dir()?;
         for seg in path.split('/').filter(|s| !s.is_empty()) {
@@ -1383,7 +1412,7 @@ impl StorageManager {
     }
 
     pub fn delete_entry(&mut self, path: &str, name: &str) -> Result<(), StorageError> {
-        if name.is_empty() || name == "." || name == ".." {
+        if !is_safe_sd_path(path) || !super::sd_browser::is_valid_fat_name(name) {
             return Err(SdmmcError::EndOfFile);
         }
         let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
@@ -1397,7 +1426,7 @@ impl StorageManager {
     }
 
     pub fn make_dir(&mut self, path: &str, dirname: &str) -> Result<(), StorageError> {
-        if !super::sd_browser::is_valid_dir_name(dirname) {
+        if !is_safe_sd_path(path) || !super::sd_browser::is_valid_dir_name(dirname) {
             return Err(SdmmcError::EndOfFile);
         }
         let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
@@ -1492,6 +1521,9 @@ impl StorageManager {
         page: usize,
         page_size: usize,
     ) -> Result<DirPage, StorageError> {
+        if !is_safe_sd_path(path) {
+            return Err(SdmmcError::EndOfFile);
+        }
         let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
         let mut dir = volume.open_root_dir()?;
         for seg in path.split('/').filter(|s| !s.is_empty()) {
@@ -1972,5 +2004,22 @@ A0A1A2A3A4A5
         }
         assert_eq!(parsed216.pages.len(), 231);
         assert_eq!(parsed216.pages[230], [230, 0xAA, 0x55, 0]);
+    }
+
+    #[test]
+    fn sd_path_sanitization_rejects_traversal_and_control_chars() {
+        assert!(is_safe_sd_path("/"));
+        assert!(is_safe_sd_path("/ether"));
+        assert!(is_safe_sd_path("/ether/subghz"));
+        assert!(is_safe_sd_path("/ether/pcaps/"));
+
+        assert!(!is_safe_sd_path(""));
+        assert!(!is_safe_sd_path("ether/subghz"));
+        assert!(!is_safe_sd_path("/ether/../subghz"));
+        assert!(!is_safe_sd_path("/ether/."));
+        assert!(!is_safe_sd_path("/.."));
+        assert!(!is_safe_sd_path("/ether/bad\"quote"));
+        assert!(!is_safe_sd_path("/ether/bad\\slash"));
+        assert!(!is_safe_sd_path("/ether/bad\r\nhdr"));
     }
 }

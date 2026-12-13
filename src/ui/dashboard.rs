@@ -806,8 +806,6 @@ impl DashboardState {
             && self.file_action_target.as_str() != "..";
         if has_target && !self.file_action_is_dir {
             let _ = items.push(FileActionItem::Rename);
-        }
-        if has_target {
             let _ = items.push(FileActionItem::Delete);
         }
         if self.dir_page.total_pages() > 1 {
@@ -1384,22 +1382,23 @@ impl DashboardState {
                     "STARTING..."
                 };
                 let status_style = if self.webui_running { text_pri } else { text_sec };
-                let mut l1: String<40> = String::new();
-                let mut l2: String<40> = String::new();
-                let mut l3: String<40> = String::new();
-                let mut l4: String<40> = String::new();
-                let _ = write!(l1, "Status : {}", status_str);
-                let _ = write!(l2, "SSID   : Ether-RS (Open, Ch 6)");
-                let _ = write!(l3, "URL    : http://192.168.4.1");
+                let pass = crate::modules::wifi::webui::current_webui_password();
+                let mut l1: String<44> = String::new();
+                let mut l2: String<44> = String::new();
+                let mut l3: String<44> = String::new();
+                let mut l4: String<44> = String::new();
+                let _ = write!(l1, "Status : {}  (http://192.168.4.1)", status_str);
+                let _ = write!(l2, "SSID   : Ether-RS  (WPA2, Ch 6)");
+                let _ = write!(l3, "WPA2   : {}", pass.as_str());
                 let _ = write!(
                     l4,
                     "Clients: {}   HTTP Req: {}",
                     self.webui_clients, self.webui_requests
                 );
-                let _ = Text::new(&l1, Point::new(14, 48), status_style).draw(display);
-                let _ = Text::new(&l2, Point::new(14, 72), text_sec).draw(display);
-                let _ = Text::new(&l3, Point::new(14, 96), text_pri).draw(display);
-                let _ = Text::new(&l4, Point::new(14, 120), text_sec).draw(display);
+                let _ = Text::new(&l1, Point::new(14, 46), status_style).draw(display);
+                let _ = Text::new(&l2, Point::new(14, 70), text_sec).draw(display);
+                let _ = Text::new(&l3, Point::new(14, 94), text_chg).draw(display);
+                let _ = Text::new(&l4, Point::new(14, 118), text_sec).draw(display);
                 let _ = Text::new("BACK: Stop SoftAP & WebUI", Point::new(14, 152), text_sec)
                     .draw(display);
             }
@@ -2294,6 +2293,11 @@ mod tests {
         assert_eq!(dash.active_view, ActiveView::FileActions);
         let acts = dash.available_file_actions();
         assert_eq!(acts.as_slice(), &[FileActionItem::Mkdir, FileActionItem::Rename, FileActionItem::Delete]);
+
+        // Directory actions hide Rename and Delete
+        dash.open_file_actions("subghz", true);
+        assert_eq!(dash.available_file_actions().as_slice(), &[FileActionItem::Mkdir]);
+        dash.open_file_actions("CAP001.SUB", false);
 
         dash.open_confirm_delete();
         assert!(!dash.confirm_delete_yes);

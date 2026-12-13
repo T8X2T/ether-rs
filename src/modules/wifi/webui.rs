@@ -11,6 +11,7 @@
 use super::{dhcp::ACTIVE_DHCP_LEASES, net::AP_IP};
 use crate::{
     hal::power::ChargeState,
+    storage::{flipper_fs::is_safe_sd_path, sd_browser::is_valid_fat_name},
     sys::{
         bus::{
             APP_EVENTS, AppEvent, TELEMETRY_SNAPSHOT, WebUiSdRequest, WebUiSdResponse,
@@ -21,7 +22,7 @@ use crate::{
 };
 use core::{
     fmt::Write as _,
-    sync::atomic::Ordering,
+    sync::atomic::{AtomicU32, Ordering},
 };
 use embassy_futures::yield_now;
 use embassy_net::{Stack, tcp::TcpSocket};
@@ -34,10 +35,59 @@ pub const WEBUI_CHANNEL: u8 = 6;
 pub const WEBUI_PORT: u16 = 80;
 
 const TCP_BUF_LEN: usize = 1024;
-const REQ_BUF_LEN: usize = 1024;
+const REQ_BUF_LEN: usize = 2048;
 const SD_XFER_CHUNK: usize = 512;
 
-const INDEX_HTML: &str = r#"<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Ether-RS WebUI</title><style>body{background:#0d1117;color:#e6edf3;font:14px/1.4 monospace;margin:16px}h1{color:#2dd4bf;font-size:18px;margin:0 0 12px}.card{background:#161b22;border:1px solid #30363d;border-radius:6px;padding:12px;margin-bottom:12px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px}.k{color:#8b949e;font-size:12px}.v{color:#f0f6fc;font-weight:700}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:6px;border-bottom:1px solid #21262d}a,button{color:#2dd4bf;background:none;border:1px solid #30363d;border-radius:4px;padding:3px 8px;cursor:pointer;text-decoration:none;font:inherit}.del{color:#f85149;border-color:#f85149}.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px}</style></head><body><h1>ETHER-RS // WEBUI</h1><div class=card><div id=st class=grid>Loading...</div></div><div class=card><div class=row><b id=cwd>/</b><button onclick="goUp()">Up</button><button onclick="loadDir(cur)">Refresh</button><input id=up type=file><button onclick="upload()">Upload</button></div><table><thead><tr><th>Name</th><th>Size</th><th>Actions</th></tr></thead><tbody id=tb></tbody></table></div><script>let cur="/";async function st(){try{const r=await(await fetch("/api/status")).json();document.getElementById("st").innerHTML=`<div><div class=k>Battery</div><div class=v>${r.soc}% (${r.mv}mV ${r.ma}mA)</div></div><div><div class=k>Charge</div><div class=v>${r.chg}</div></div><div><div class=k>Free DRAM</div><div class=v>${(r.dram/1024).toFixed(1)} KiB</div></div><div><div class=k>Free PSRAM</div><div class=v>${(r.psram/1024).toFixed(0)} KiB</div></div><div><div class=k>SD Card</div><div class=v>${r.sd?(r.sd_mb+" MB"):"Not Mounted"}</div></div><div><div class=k>SoftAP</div><div class=v>${r.ip} (${r.ssid})</div></div>`;}catch(e){}}async function loadDir(p){cur=p||"/";document.getElementById("cwd").textContent=cur;const r=await(await fetch("/api/list?path="+encodeURIComponent(cur))).json();const tb=document.getElementById("tb");tb.innerHTML="";for(const e of r.entries){if(e.name==="..")continue;const full=(cur==="/"?"":cur)+"/"+e.name;const tr=document.createElement("tr");tr.innerHTML=e.dir?`<td><a href=# onclick="loadDir('${full}');return false">${e.name}/</a></td><td>DIR</td><td><button class=del onclick="del('${full}')">Del</button></td>`:`<td>${e.name}</td><td>${e.size} B</td><td><a href="/api/download?path=${encodeURIComponent(full)}">DL</a> <button class=del onclick="del('${full}')">Del</button></td>`;tb.appendChild(tr);}}function goUp(){if(cur==="/")return;const i=cur.lastIndexOf("/");loadDir(i<=0?"/":cur.slice(0,i));}async function del(p){if(!confirm("Delete "+p+"?"))return;await fetch("/api/file?path="+encodeURIComponent(p),{method:"DELETE"});loadDir(cur);}async function upload(){const f=document.getElementById("up").files[0];if(!f)return;const p=(cur==="/"?"":cur)+"/"+f.name.toUpperCase();await fetch("/api/upload?path="+encodeURIComponent(p),{method:"POST",body:f});loadDir(cur);}st();setInterval(st,4000);loadDir("/");</script></body></html>"#;
+static WEBUI_PASS_LO: AtomicU32 = AtomicU32::new(0);
+static WEBUI_PASS_HI: AtomicU32 = AtomicU32::new(0);
+
+/// Generates an unambiguous 8-character alphanumeric WPA2 passphrase from `seed`
+/// and publishes it for the `ActiveView::WifiWebUi` LCD screen.
+pub fn generate_webui_password(seed: u64) -> String<16> {
+    const CHARSET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let mut x = seed ^ 0x9E37_79B9_7F4A_7C15;
+    if x == 0 {
+        x = 0xD1B5_4A32_D192_ED03;
+    }
+    let mut bytes = [0u8; 8];
+    for b in &mut bytes {
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        let r = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        *b = CHARSET[((r >> 59) as usize) & 31];
+    }
+    WEBUI_PASS_LO.store(
+        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        Ordering::Relaxed,
+    );
+    WEBUI_PASS_HI.store(
+        u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+        Ordering::Relaxed,
+    );
+    let mut out = String::<16>::new();
+    for b in bytes {
+        let _ = out.push(b as char);
+    }
+    out
+}
+
+/// Returns the active 8-character WebUI WPA2 passphrase (or `"--------"` before first start).
+pub fn current_webui_password() -> String<16> {
+    let lo = WEBUI_PASS_LO.load(Ordering::Relaxed);
+    let hi = WEBUI_PASS_HI.load(Ordering::Relaxed);
+    let mut out = String::<16>::new();
+    if lo == 0 && hi == 0 {
+        let _ = out.push_str("--------");
+    } else {
+        for b in lo.to_le_bytes().into_iter().chain(hi.to_le_bytes()) {
+            let _ = out.push((b as char).max('?'));
+        }
+    }
+    out
+}
+
+const INDEX_HTML: &str = r##"<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Ether-RS WebUI</title><style>body{background:#0d1117;color:#e6edf3;font:14px/1.4 monospace;margin:16px}h1{color:#2dd4bf;font-size:18px;margin:0 0 12px}.card{background:#161b22;border:1px solid #30363d;border-radius:6px;padding:12px;margin-bottom:12px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px}.k{color:#8b949e;font-size:12px}.v{color:#f0f6fc;font-weight:700}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:6px;border-bottom:1px solid #21262d}a,button{color:#2dd4bf;background:none;border:1px solid #30363d;border-radius:4px;padding:3px 8px;cursor:pointer;text-decoration:none;font:inherit}.del{color:#f85149;border-color:#f85149}.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px}</style></head><body><h1>ETHER-RS // WEBUI</h1><div class=card><div id=st class=grid>Loading...</div></div><div class=card><div class=row><b id=cwd>/</b><button onclick="goUp()">Up</button><button onclick="loadDir(cur)">Refresh</button><input id=up type=file><button onclick="upload()">Upload</button></div><table><thead><tr><th>Name</th><th>Size</th><th>Actions</th></tr></thead><tbody id=tb></tbody></table></div><script>let cur="/";function cell(tr,txt){const td=document.createElement("td");td.textContent=txt;tr.appendChild(td);return td;}async function st(){try{const r=await(await fetch("/api/status")).json();const root=document.getElementById("st");root.textContent="";const items=[["Battery",`${r.soc}% (${r.mv}mV ${r.ma}mA)`],["Charge",String(r.chg)],["Free DRAM",`${(r.dram/1024).toFixed(1)} KiB`],["Free PSRAM",`${(r.psram/1024).toFixed(0)} KiB`],["SD Card",r.sd?`${r.sd_mb} MB`:"Not Mounted"],["SoftAP",`${r.ip} (${r.ssid})`]];for(const[k,v]of items){const d=document.createElement("div"),dk=document.createElement("div"),dv=document.createElement("div");dk.className="k";dk.textContent=k;dv.className="v";dv.textContent=v;d.append(dk,dv);root.appendChild(d);}}catch(e){}}async function loadDir(p){cur=p||"/";document.getElementById("cwd").textContent=cur;const res=await fetch("/api/list?path="+encodeURIComponent(cur));if(!res.ok)return;const r=await res.json();const tb=document.getElementById("tb");tb.textContent="";for(const e of r.entries){if(e.name==="..")continue;const full=(cur==="/"?"":cur)+"/"+e.name;const tr=document.createElement("tr");const tdName=document.createElement("td");if(e.dir){const a=document.createElement("a");a.href="#";a.textContent=e.name+"/";a.addEventListener("click",ev=>{ev.preventDefault();loadDir(full);});tdName.appendChild(a);tr.appendChild(tdName);cell(tr,"DIR");cell(tr,"-");}else{tdName.textContent=e.name;tr.appendChild(tdName);cell(tr,`${e.size} B`);const tdAct=document.createElement("td");const dl=document.createElement("a");dl.href="/api/download?path="+encodeURIComponent(full);dl.textContent="DL";const sp=document.createTextNode(" ");const btn=document.createElement("button");btn.className="del";btn.textContent="Del";btn.addEventListener("click",()=>del(full));tdAct.append(dl,sp,btn);tr.appendChild(tdAct);}tb.appendChild(tr);}}function goUp(){if(cur==="/")return;const i=cur.lastIndexOf("/");loadDir(i<=0?"/":cur.slice(0,i));}async function del(p){if(!confirm("Delete "+p+"?"))return;await fetch("/api/file?path="+encodeURIComponent(p),{method:"DELETE"});loadDir(cur);}async function upload(){const f=document.getElementById("up").files[0];if(!f)return;const p=(cur==="/"?"":cur)+"/"+f.name.toUpperCase();await fetch("/api/upload?path="+encodeURIComponent(p),{method:"POST",body:f});loadDir(cur);}st();setInterval(st,4000);loadDir("/");</script></body></html>"##;
 
 async fn write_all(socket: &mut TcpSocket<'_>, mut data: &[u8]) -> Result<(), ()> {
     while !data.is_empty() {
@@ -66,44 +116,54 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn url_decode_into<const N: usize>(input: &str, out: &mut String<N>) {
+fn url_decode_into<const N: usize>(input: &str, out: &mut String<N>) -> bool {
     out.clear();
     let bytes = input.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
             b'+' => {
-                let _ = out.push(' ');
+                if out.push(' ').is_err() {
+                    return false;
+                }
                 i += 1;
             }
             b'%' if i + 2 < bytes.len() => {
                 if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
                     let ch = (hi << 4) | lo;
-                    if ch.is_ascii() && ch != 0 {
-                        let _ = out.push(ch as char);
+                    if !(0x20..0x7F).contains(&ch) {
+                        return false;
+                    }
+                    if out.push(ch as char).is_err() {
+                        return false;
                     }
                     i += 3;
                 } else {
-                    i += 1;
+                    return false;
                 }
             }
-            b if b.is_ascii() => {
-                let _ = out.push(b as char);
+            b if (0x20..0x7F).contains(&b) => {
+                if out.push(b as char).is_err() {
+                    return false;
+                }
                 i += 1;
             }
-            _ => i += 1,
+            _ => return false,
         }
     }
+    true
 }
 
-fn extract_query_path(target: &str) -> String<128> {
+fn extract_safe_dir_path(target: &str) -> Option<String<128>> {
     let mut decoded: String<128> = String::new();
     if let Some((_, qs)) = target.split_once('?') {
         for pair in qs.split('&') {
             if let Some((k, v)) = pair.split_once('=')
                 && k == "path"
             {
-                url_decode_into(v, &mut decoded);
+                if !url_decode_into(v, &mut decoded) {
+                    return None;
+                }
                 break;
             }
         }
@@ -111,25 +171,58 @@ fn extract_query_path(target: &str) -> String<128> {
     if decoded.is_empty() {
         let _ = decoded.push('/');
     }
-    decoded
+    is_safe_sd_path(decoded.as_str()).then_some(decoded)
 }
 
-fn split_parent_and_name(full: &str) -> (String<128>, String<64>) {
-    let trimmed = full.trim_end_matches('/');
-    let mut parent: String<128> = String::new();
-    let mut name: String<64> = String::new();
-    if let Some((p, n)) = trimmed.rsplit_once('/') {
-        if p.is_empty() {
-            let _ = parent.push('/');
-        } else {
-            let _ = parent.push_str(p);
+fn extract_safe_parent_and_name(target: &str) -> Option<(String<128>, String<64>)> {
+    let mut full: String<128> = String::new();
+    let (_, qs) = target.split_once('?')?;
+    let mut found = false;
+    for pair in qs.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == "path"
+        {
+            if !url_decode_into(v, &mut full) {
+                return None;
+            }
+            found = true;
+            break;
         }
-        let _ = name.push_str(n);
-    } else {
-        let _ = parent.push('/');
-        let _ = name.push_str(trimmed);
     }
-    (parent, name)
+    if !found || full.is_empty() || !full.starts_with('/') {
+        return None;
+    }
+    let trimmed = full.as_str().trim_end_matches('/');
+    let (p, n) = trimmed.rsplit_once('/')?;
+    let mut parent: String<128> = String::new();
+    if p.is_empty() {
+        let _ = parent.push('/');
+    } else if parent.push_str(p).is_err() {
+        return None;
+    }
+    if !is_safe_sd_path(parent.as_str()) || !is_valid_fat_name(n) {
+        return None;
+    }
+    let mut name: String<64> = String::new();
+    name.push_str(n).ok()?;
+    Some((parent, name))
+}
+
+fn push_json_escaped<const N: usize>(out: &mut String<N>, s: &str) {
+    for ch in s.chars() {
+        match ch {
+            '"' => {
+                let _ = out.push_str("\\\"");
+            }
+            '\\' => {
+                let _ = out.push_str("\\\\");
+            }
+            c if (c as u32) >= 0x20 && (c as u32) < 0x7F => {
+                let _ = out.push(c);
+            }
+            _ => {}
+        }
+    }
 }
 
 fn parse_content_length(headers: &str) -> usize {
@@ -193,7 +286,10 @@ async fn handle_status(socket: &mut TcpSocket<'_>) {
 }
 
 async fn handle_list(socket: &mut TcpSocket<'_>, target: &str) {
-    let path = extract_query_path(target);
+    let Some(path) = extract_safe_dir_path(target) else {
+        send_simple(socket, "400 Bad Request", "application/json", b"{\"error\":\"bad_path\"}").await;
+        return;
+    };
     let resp = sd_rpc(WebUiSdRequest::ListDir { path: path.clone() }).await;
     if !matches!(resp, Some(WebUiSdResponse::DirListed { ok: true })) {
         send_simple(socket, "500 Internal Server Error", "application/json", b"{\"error\":\"sd\"}").await;
@@ -206,7 +302,9 @@ async fn handle_list(socket: &mut TcpSocket<'_>, target: &str) {
     }
 
     let mut chunk: String<256> = String::new();
-    let _ = write!(chunk, "{{\"path\":\"{}\",\"entries\":[", path.as_str());
+    let _ = chunk.push_str("{\"path\":\"");
+    push_json_escaped(&mut chunk, path.as_str());
+    let _ = chunk.push_str("\",\"entries\":[");
     if send_http_chunk(socket, chunk.as_bytes()).await.is_err() {
         return;
     }
@@ -218,10 +316,11 @@ async fn handle_list(socket: &mut TcpSocket<'_>, target: &str) {
             if idx > 0 {
                 let _ = chunk.push(',');
             }
+            let _ = chunk.push_str("{\"name\":\"");
+            push_json_escaped(&mut chunk, e.name.as_str());
             let _ = write!(
                 chunk,
-                "{{\"name\":\"{}\",\"dir\":{},\"size\":{}}}",
-                e.name.as_str(),
+                "\",\"dir\":{},\"size\":{}}}",
                 if e.is_dir { "true" } else { "false" },
                 e.size_bytes
             );
@@ -247,12 +346,10 @@ async fn send_http_chunk(socket: &mut TcpSocket<'_>, data: &[u8]) -> Result<(), 
 }
 
 async fn handle_download(socket: &mut TcpSocket<'_>, target: &str) {
-    let full = extract_query_path(target);
-    let (parent, name) = split_parent_and_name(full.as_str());
-    if name.is_empty() {
+    let Some((parent, name)) = extract_safe_parent_and_name(target) else {
         send_simple(socket, "400 Bad Request", "text/plain", b"bad path").await;
         return;
-    }
+    };
 
     let Some(WebUiSdResponse::FileLength(Some(total_len))) = sd_rpc(WebUiSdRequest::FileLength {
         path: parent.clone(),
@@ -310,12 +407,10 @@ async fn handle_upload(
     content_len: usize,
     initial_body: &[u8],
 ) {
-    let full = extract_query_path(target);
-    let (parent, name) = split_parent_and_name(full.as_str());
-    if name.is_empty() {
+    let Some((parent, name)) = extract_safe_parent_and_name(target) else {
         send_simple(socket, "400 Bad Request", "text/plain", b"bad path").await;
         return;
-    }
+    };
 
     let mut remaining = content_len;
     let mut first = true;
@@ -359,7 +454,8 @@ async fn handle_upload(
             return;
         };
         if n == 0 {
-            break;
+            send_simple(socket, "400 Bad Request", "text/plain", b"truncated upload").await;
+            return;
         }
         let ok = matches!(
             webui_sd_rpc_write(
@@ -385,25 +481,33 @@ async fn handle_upload(
 
     // Handle 0-byte file creation cleanly.
     if first {
-        let _ = sd_rpc(WebUiSdRequest::WriteChunk {
-            path: parent,
-            filename: name,
-            len: 0,
-            truncate: true,
-        })
-        .await;
+        let ok = matches!(
+            webui_sd_rpc_write(
+                &[],
+                WebUiSdRequest::WriteChunk {
+                    path: parent,
+                    filename: name,
+                    len: 0,
+                    truncate: true,
+                },
+            )
+            .await,
+            Some(WebUiSdResponse::Ok(true))
+        );
+        if !ok {
+            send_simple(socket, "500 Internal Server Error", "text/plain", b"write err").await;
+            return;
+        }
     }
 
     send_simple(socket, "200 OK", "application/json", b"{\"ok\":true}").await;
 }
 
 async fn handle_delete(socket: &mut TcpSocket<'_>, target: &str) {
-    let full = extract_query_path(target);
-    let (parent, name) = split_parent_and_name(full.as_str());
-    if name.is_empty() {
+    let Some((parent, name)) = extract_safe_parent_and_name(target) else {
         send_simple(socket, "400 Bad Request", "text/plain", b"bad path").await;
         return;
-    }
+    };
     let ok = matches!(
         sd_rpc(WebUiSdRequest::DeleteEntry {
             path: parent,
@@ -458,7 +562,15 @@ pub async fn run_webui_server(stack: Stack<'_>) {
             }
         }
 
-        if let Some(end) = hdr_end
+        if hdr_end.is_none() && total >= REQ_BUF_LEN {
+            send_simple(
+                &mut socket,
+                "431 Request Header Fields Too Large",
+                "text/plain",
+                b"headers too large",
+            )
+            .await;
+        } else if let Some(end) = hdr_end
             && let Ok(hdr_str) = core::str::from_utf8(&req_buf[..end])
         {
             let first_line = hdr_str.lines().next().unwrap_or("");
@@ -498,8 +610,14 @@ pub async fn run_webui_server(stack: Stack<'_>) {
             }
         }
 
-        let _ = socket.flush().await;
-        socket.close();
+        if with_timeout(Duration::from_secs(5), socket.flush())
+            .await
+            .is_err()
+        {
+            socket.abort();
+        } else {
+            socket.close();
+        }
         yield_now().await;
     }
 }
