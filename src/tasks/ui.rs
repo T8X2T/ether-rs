@@ -653,6 +653,7 @@ async fn handle_app_event(
             dash.nfc_irq_low = irq_low;
             if dash.active_view == ActiveView::NfcLive {
                 dash.dirty_body = true;
+                dash.dirty_status = true;
             }
         }
         AppEvent::NfcTag {
@@ -671,6 +672,7 @@ async fn handle_app_event(
             dash.nfc_pages = pages;
             if dash.active_view == ActiveView::NfcLive {
                 dash.dirty_body = true;
+                dash.dirty_status = true;
             }
         }
         AppEvent::WifiAp(ap) => {
