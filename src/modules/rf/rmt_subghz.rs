@@ -134,12 +134,10 @@ impl RmtSubGhz {
             .with_idle_threshold(RX_IDLE_THRESHOLD_US)
             .with_memsize(2);
 
-        self.rx = Some(
-            rx_creator
-                .configure_rx(self.gdo0_pin.reborrow(), rx_cfg)
-                .expect("RMT RX config")
-                .degrade(),
-        );
+        self.rx = rx_creator
+            .configure_rx(self.gdo0_pin.reborrow(), rx_cfg)
+            .ok()
+            .map(|ch| ch.degrade());
     }
 
     pub async fn capture_pulses(&mut self, out: &mut Vec<i32, MAX_PULSE_TIMINGS>) -> usize {

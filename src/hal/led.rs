@@ -309,12 +309,13 @@ impl Ws2812Ring {
             .with_idle_output_level(Level::Low)
             .with_memsize(4);
 
-        self.tx = Some(
-            tx_creator
-                .configure_tx(self.pin.reborrow(), tx_cfg)
-                .expect("WS2812B RMT TX config")
-                .degrade(),
-        );
+        match tx_creator.configure_tx(self.pin.reborrow(), tx_cfg) {
+            Ok(ch) => self.tx = Some(ch.degrade()),
+            Err(_) => {
+                self.tx = None;
+                println!("[led] rmt reattach err");
+            }
+        }
     }
 
     #[allow(dead_code)]

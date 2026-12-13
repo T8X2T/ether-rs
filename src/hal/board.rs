@@ -100,14 +100,34 @@ pub async fn recover_i2c_bus(sda_pin: &mut GPIO8<'static>, scl_pin: &mut GPIO18<
 }
 
 /// Runtime I2C0 stuck-bus recovery matching Bruce's `checkAndRecoverSysI2CBus()`.
-/// Locks `i2c_bus`, clocks 9 SCL pulses + STOP on GPIO8/GPIO18, and re-initializes I2C0.
+/// Locks `i2c_bus`, drops the old driver first, clocks 9 SCL pulses + STOP on GPIO8/GPIO18,
+/// and re-initializes I2C0 in-place via a cancel-safe drop guard.
 pub async fn recover_i2c0_runtime(i2c_bus: &'static SharedI2cBus) {
+    struct ReinitGuard(*mut I2c<'static, Async>);
+    impl Drop for ReinitGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` was dropped in-place before recovery while holding `I2C_BUS`;
+            // `write` initializes the slot without invoking `Drop` on the uninitialized target,
+            // guaranteeing `*guard` is valid even if the recovery future were cancelled.
+            let sda = unsafe { GPIO8::steal() };
+            let scl = unsafe { GPIO18::steal() };
+            if let Ok(reinit) = I2c::new(unsafe { I2C0::steal() }, default_i2c_config()) {
+                unsafe {
+                    self.0.write(reinit.with_sda(sda).with_scl(scl).into_async());
+                }
+            }
+        }
+    }
+
     let mut guard = i2c_bus.lock().await;
-    // SAFETY: Caller holds exclusive lock on `I2C_BUS`, so no I2C0 transaction is active.
+    let slot: *mut I2c<'static, Async> = &mut *guard;
+    // SAFETY: Exclusive `I2C_BUS` lock is held; drop old `I2c` BEFORE bit-banging GPIO8/GPIO18
+    // and re-creating `I2C0` so `I2c::drop` cannot clobber the freshly configured peripheral.
+    unsafe {
+        slot.drop_in_place();
+    }
+    let _reinit = ReinitGuard(slot);
     let mut sda = unsafe { GPIO8::steal() };
     let mut scl = unsafe { GPIO18::steal() };
     recover_i2c_bus(&mut sda, &mut scl).await;
-    if let Ok(reinit) = I2c::new(unsafe { I2C0::steal() }, default_i2c_config()) {
-        *guard = reinit.with_sda(sda).with_scl(scl).into_async();
-    }
 }

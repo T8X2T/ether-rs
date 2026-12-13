@@ -10,13 +10,29 @@ use esp_hal::{
         RxChannelCreator, TxChannelAsync, TxChannelConfig, TxChannelCreator,
     },
 };
-#[cfg(target_arch = "xtensa")]
 use heapless::Vec;
 
-#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
 pub const MAX_IR_TIMINGS: usize = 256;
+const IR_GLITCH_THRESHOLD_US: u16 = 100;
 #[cfg(target_arch = "xtensa")]
 const RMT_IR_CODES: usize = 96;
+
+/// Encodes one RMT pulse from an active-LOW IR demodulator (`GPIO1`: LOW = carrier mark `+`,
+/// HIGH = space `-`), rejecting `< 100 us` glitches and merging consecutive same-polarity pulses.
+pub fn push_active_low_pulse(out: &mut Vec<i32, MAX_IR_TIMINGS>, level_low: bool, len_us: u16) {
+    if len_us < IR_GLITCH_THRESHOLD_US {
+        return;
+    }
+    let dur = len_us as i32;
+    let signed = if level_low { dur } else { -dur };
+    if let Some(last) = out.last_mut()
+        && ((*last > 0 && signed > 0) || (*last < 0 && signed < 0))
+    {
+        *last = last.saturating_add(signed);
+        return;
+    }
+    let _ = out.push(signed);
+}
 
 #[cfg(target_arch = "xtensa")]
 pub struct IrTransceiver {
@@ -131,19 +147,65 @@ impl IrTransceiver {
     }
 
     fn push_pulse(out: &mut Vec<i32, MAX_IR_TIMINGS>, level: Level, len_us: u16) {
-        if len_us < 100 {
-            return;
-        }
-        let signed = match level {
-            Level::High => len_us as i32,
-            Level::Low => -(len_us as i32),
-        };
-        let _ = out.push(signed);
+        push_active_low_pulse(out, matches!(level, Level::Low), len_us);
     }
 
     fn decode_signed(dur: i32) -> (Level, u16) {
         let lvl = if dur >= 0 { Level::High } else { Level::Low };
         let mag = dur.unsigned_abs().min(0x7FFF) as u16;
         (lvl, mag)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modules::ir::protocols::{IrFrame, IrProtocol, decode_ir, encode_ir};
+
+    #[test]
+    fn active_low_pulse_polarity_glitch_filter_and_merging() {
+        let mut out: Vec<i32, MAX_IR_TIMINGS> = Vec::new();
+        // Glitch (<100 us) ignored
+        push_active_low_pulse(&mut out, true, 45);
+        assert!(out.is_empty());
+
+        // Active-LOW carrier mark (LOW -> +) split across two RMT half-words merges cleanly
+        push_active_low_pulse(&mut out, true, 4500);
+        push_active_low_pulse(&mut out, true, 4500);
+        // Idle space (HIGH -> -)
+        push_active_low_pulse(&mut out, false, 4500);
+        // Sub-100 us noise during space ignored, subsequent space merges
+        push_active_low_pulse(&mut out, true, 60);
+        push_active_low_pulse(&mut out, false, 500);
+        push_active_low_pulse(&mut out, true, 560);
+
+        assert_eq!(out.as_slice(), &[9000, -5000, 560]);
+    }
+
+    #[test]
+    fn active_low_capture_decodes_rc5_and_rc6() {
+        for frame in [
+            IrFrame {
+                protocol: IrProtocol::Rc5,
+                address: 0x05,
+                command: 0x2A,
+                repeat: false,
+            },
+            IrFrame {
+                protocol: IrProtocol::Rc6,
+                address: 0x80,
+                command: 0x0C,
+                repeat: false,
+            },
+        ] {
+            let tx_timings = encode_ir(&frame);
+            let mut rx_captured: Vec<i32, MAX_IR_TIMINGS> = Vec::new();
+            for &dur in &tx_timings {
+                // Simulate active-LOW receiver: TX carrier mark (+dur) pulls GPIO1 LOW
+                let gpio_low = dur > 0;
+                push_active_low_pulse(&mut rx_captured, gpio_low, dur.unsigned_abs() as u16);
+            }
+            assert_eq!(decode_ir(&rx_captured), Some(frame));
+        }
     }
 }
