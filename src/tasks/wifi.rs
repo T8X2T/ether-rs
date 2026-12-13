@@ -108,6 +108,7 @@ pub async fn wifi_task(
                     }
                     Err(e) => {
                         println!("[wifi] sniffer start error: {:?}", e);
+                        let _ = APP_EVENTS.try_send(AppEvent::WifiOpError("WIFI SCAN ERR"));
                     }
                 }
             }
@@ -292,6 +293,8 @@ pub async fn wifi_task(
                                 }
                                 Either::First(Err(e)) => {
                                     println!("[wifi] deauth tx error: {:?}", e);
+                                    let _ = APP_EVENTS
+                                        .try_send(AppEvent::WifiOpError("DEAUTH TX ERR"));
                                     break 'deauth;
                                 }
                                 Either::Second(next) => {
@@ -310,6 +313,7 @@ pub async fn wifi_task(
                     }
                     Err(e) => {
                         println!("[wifi] deauth start error: {:?}", e);
+                        let _ = APP_EVENTS.try_send(AppEvent::WifiOpError("DEAUTH INIT ERR"));
                     }
                 }
             }
@@ -334,6 +338,8 @@ pub async fn wifi_task(
                                 }
                                 Either::First(Err(e)) => {
                                     println!("[wifi] beacon spam tx error: {:?}", e);
+                                    let _ = APP_EVENTS
+                                        .try_send(AppEvent::WifiOpError("BEACON TX ERR"));
                                     break 'spam;
                                 }
                                 Either::Second(next) => {
@@ -352,6 +358,7 @@ pub async fn wifi_task(
                     }
                     Err(e) => {
                         println!("[wifi] beacon spam start error: {:?}", e);
+                        let _ = APP_EVENTS.try_send(AppEvent::WifiOpError("BEACON INIT ERR"));
                     }
                 }
             }
@@ -440,6 +447,7 @@ pub async fn wifi_task(
                     Err(e) => {
                         pcap::set_active(false);
                         println!("[wifi] pcap capture start error: {:?}", e);
+                        let _ = APP_EVENTS.try_send(AppEvent::WifiOpError("PCAP INIT ERR"));
                     }
                 }
             }

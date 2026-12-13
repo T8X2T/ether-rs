@@ -188,6 +188,15 @@ async fn main(spawner: Spawner) {
     SLEEP_READY.wait().await;
     keep_power.power_off();
     power_cut_immediate();
+    {
+        let mut bk = esp_hal::gpio::Input::new(
+            unsafe { esp_hal::peripherals::GPIO6::steal() },
+            esp_hal::gpio::InputConfig::default().with_pull(esp_hal::gpio::Pull::Up),
+        );
+        if bk.is_low() {
+            bk.wait_for_high().await;
+        }
+    }
     Timer::after(Duration::from_millis(50)).await;
     enter_deep_sleep_rtc(peripherals.LPWR);
 }

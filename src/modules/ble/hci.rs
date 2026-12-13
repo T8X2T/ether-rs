@@ -14,6 +14,8 @@ use heapless::Vec;
 pub struct BleRadio<'d> {
     conn: BleConnector<'d>,
     rx_buf: [u8; 258],
+    rx_have: usize,
+    acl_drain_rem: usize,
 }
 
 impl<'d> BleRadio<'d> {
@@ -21,6 +23,8 @@ impl<'d> BleRadio<'d> {
         Self {
             conn: BleConnector::new(init, bt),
             rx_buf: [0; 258],
+            rx_have: 0,
+            acl_drain_rem: 0,
         }
     }
 
@@ -126,49 +130,94 @@ impl<'d> BleRadio<'d> {
         }
     }
 
+    /// Cancel-safe H4 packet reader: tracks partial byte progress (`rx_have` / `acl_drain_rem`)
+    /// inside `self` so dropping `poll_adv_reports` via `select` never desynchronizes H4 framing.
     async fn read_hci_packet(&mut self) -> Result<usize, ()> {
-        // Read H4 packet type first so coalesced packets stay framed.
-        self.conn
-            .read_exact(&mut self.rx_buf[..1])
-            .await
-            .map_err(|_| ())?;
+        while self.acl_drain_rem > 0 {
+            let mut drain = [0u8; 32];
+            let want = self.acl_drain_rem.min(drain.len());
+            let n = self.conn.read(&mut drain[..want]).await.map_err(|_| ())?;
+            if n == 0 {
+                return Err(());
+            }
+            self.acl_drain_rem -= n;
+            if self.acl_drain_rem == 0 {
+                self.rx_have = 0;
+                return Ok(5);
+            }
+        }
+
+        while self.rx_have == 0 {
+            let n = self.conn.read(&mut self.rx_buf[..1]).await.map_err(|_| ())?;
+            if n == 0 {
+                return Err(());
+            }
+            self.rx_have = n;
+        }
 
         match self.rx_buf[0] {
             HCI_PKT_EVENT => {
                 // Event header: [0x04, event_code, param_len]
-                self.conn
-                    .read_exact(&mut self.rx_buf[1..3])
-                    .await
-                    .map_err(|_| ())?;
-                let param_len = self.rx_buf[2] as usize;
-                let total = 3 + param_len;
-                if param_len > 0 {
-                    self.conn
-                        .read_exact(&mut self.rx_buf[3..total])
+                while self.rx_have < 3 {
+                    let n = self
+                        .conn
+                        .read(&mut self.rx_buf[self.rx_have..3])
                         .await
                         .map_err(|_| ())?;
+                    if n == 0 {
+                        return Err(());
+                    }
+                    self.rx_have += n;
                 }
+                let total = 3 + self.rx_buf[2] as usize;
+                while self.rx_have < total {
+                    let n = self
+                        .conn
+                        .read(&mut self.rx_buf[self.rx_have..total])
+                        .await
+                        .map_err(|_| ())?;
+                    if n == 0 {
+                        return Err(());
+                    }
+                    self.rx_have += n;
+                }
+                self.rx_have = 0;
                 Ok(total)
             }
             0x02 => {
                 // ACL data packet: [0x02, handle_lo, handle_hi, len_lo, len_hi, payload...]
-                self.conn
-                    .read_exact(&mut self.rx_buf[1..5])
-                    .await
-                    .map_err(|_| ())?;
-                let mut rem = u16::from_le_bytes([self.rx_buf[3], self.rx_buf[4]]) as usize;
-                let mut drain = [0u8; 32];
-                while rem > 0 {
-                    let chunk = rem.min(drain.len());
-                    self.conn
-                        .read_exact(&mut drain[..chunk])
+                while self.rx_have < 5 {
+                    let n = self
+                        .conn
+                        .read(&mut self.rx_buf[self.rx_have..5])
                         .await
                         .map_err(|_| ())?;
-                    rem -= chunk;
+                    if n == 0 {
+                        return Err(());
+                    }
+                    self.rx_have += n;
+                }
+                let rem = u16::from_le_bytes([self.rx_buf[3], self.rx_buf[4]]) as usize;
+                self.rx_have = 0;
+                if rem == 0 {
+                    return Ok(5);
+                }
+                self.acl_drain_rem = rem;
+                let mut drain = [0u8; 32];
+                while self.acl_drain_rem > 0 {
+                    let want = self.acl_drain_rem.min(drain.len());
+                    let n = self.conn.read(&mut drain[..want]).await.map_err(|_| ())?;
+                    if n == 0 {
+                        return Err(());
+                    }
+                    self.acl_drain_rem -= n;
                 }
                 Ok(5)
             }
-            _ => Ok(1),
+            _ => {
+                self.rx_have = 0;
+                Ok(1)
+            }
         }
     }
 }

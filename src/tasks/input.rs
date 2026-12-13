@@ -10,7 +10,7 @@ use crate::{
         input::{InputEvent, QuadratureDecoder, RapidPressTracker},
     },
 };
-use embassy_futures::select::{Either, Either5, Either6, select, select5, select6};
+use embassy_futures::select::{Either3, Either5, Either6, select3, select5, select6};
 use embassy_time::{Duration, Instant, Timer};
 use esp_hal::{peripherals::LPWR, system::software_reset};
 
@@ -41,9 +41,15 @@ pub async fn input_task(mut enc: EncoderInputs) {
                 }
                 let remaining = Duration::from_secs(3) - elapsed;
                 let tick = remaining.min(Duration::from_millis(100));
-                match select(enc.back.wait_for_high(), Timer::after(tick)).await {
-                    Either::First(()) => break false,
-                    Either::Second(()) => {}
+                match select3(enc.back.wait_for_high(), Timer::after(tick), INPUT_STOP.wait()).await
+                {
+                    Either3::First(()) => break false,
+                    Either3::Second(()) => {}
+                    Either3::Third(()) => {
+                        drop(enc);
+                        INPUT_STOPPED.signal(());
+                        return;
+                    }
                 }
             };
 

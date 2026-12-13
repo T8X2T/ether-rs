@@ -131,8 +131,10 @@ pub async fn ir_task(mut ir: IrTransceiver) {
                 }));
             }
             IrCommand::StopRx => {
-                mode = IrMode::Idle;
-                let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
+                if mode != IrMode::Idle {
+                    mode = IrMode::Idle;
+                    let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
+                }
             }
             IrCommand::StartTvBGone => {
                 mode = IrMode::Idle;

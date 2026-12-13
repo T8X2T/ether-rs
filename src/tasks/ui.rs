@@ -30,7 +30,7 @@ use crate::{
     },
 };
 use core::sync::atomic::Ordering;
-use embassy_futures::select::{Either6, select6};
+use embassy_futures::select::{Either, Either6, select, select6};
 use embassy_time::{Duration, Instant, Timer};
 use heapless::String;
 
@@ -231,14 +231,14 @@ async fn handle_input_event(
                             MenuAction::SubGhzRead => {
                                 let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
                                 let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
-                                let _ = WIFI_COMMANDS.try_send(WifiCommand::StopScan);
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
                                 let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
                                 let _ = RF_COMMANDS.try_send(RfCommand::StartRx);
                             }
                             MenuAction::SubGhzFreqAnalyzer => {
                                 let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
                                 let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
-                                let _ = WIFI_COMMANDS.try_send(WifiCommand::StopScan);
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
                                 let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
                                 let _ = RF_COMMANDS.try_send(RfCommand::StartAnalyzer);
                             }
@@ -251,14 +251,14 @@ async fn handle_input_event(
                             MenuAction::IrRead => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                                 let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
-                                let _ = WIFI_COMMANDS.try_send(WifiCommand::StopScan);
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
                                 let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
                                 let _ = IR_COMMANDS.try_send(IrCommand::StartRx);
                             }
                             MenuAction::IrTvBGone => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                                 let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
-                                let _ = WIFI_COMMANDS.try_send(WifiCommand::StopScan);
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
                                 let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
                                 dash.tvbgone_total = TVBGONE_CODES.len() as u8;
                                 let _ = IR_COMMANDS.try_send(IrCommand::StartTvBGone);
@@ -266,7 +266,7 @@ async fn handle_input_event(
                             MenuAction::NfcReadTag => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                                 let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
-                                let _ = WIFI_COMMANDS.try_send(WifiCommand::StopScan);
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
                                 let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
                                 let _ = NFC_COMMANDS
                                     .try_send(NfcCommand::StartPoll { dump: false });
@@ -274,7 +274,7 @@ async fn handle_input_event(
                             MenuAction::NfcMifareDump => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                                 let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
-                                let _ = WIFI_COMMANDS.try_send(WifiCommand::StopScan);
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
                                 let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
                                 let _ = NFC_COMMANDS.try_send(NfcCommand::StartPoll { dump: true });
                             }
@@ -336,42 +336,42 @@ async fn handle_input_event(
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                                 let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
                                 let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
-                                let _ = WIFI_COMMANDS.try_send(WifiCommand::StopScan);
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
                                 let _ = BLE_COMMANDS.try_send(BleCommand::StartScan);
                             }
                             MenuAction::BleAdvertIBeacon => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                                 let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
                                 let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
-                                let _ = WIFI_COMMANDS.try_send(WifiCommand::StopScan);
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
                                 let _ = BLE_COMMANDS.try_send(BleCommand::StartAdvertIBeacon);
                             }
                             MenuAction::BleAdvertSwiftPair => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                                 let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
                                 let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
-                                let _ = WIFI_COMMANDS.try_send(WifiCommand::StopScan);
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
                                 let _ = BLE_COMMANDS.try_send(BleCommand::StartAdvertSwiftPair);
                             }
                             MenuAction::BleAdvertApple => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                                 let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
                                 let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
-                                let _ = WIFI_COMMANDS.try_send(WifiCommand::StopScan);
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
                                 let _ = BLE_COMMANDS.try_send(BleCommand::StartAdvertApple);
                             }
                             MenuAction::BleAdvertFastPair => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                                 let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
                                 let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
-                                let _ = WIFI_COMMANDS.try_send(WifiCommand::StopScan);
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
                                 let _ = BLE_COMMANDS.try_send(BleCommand::StartAdvertFastPair);
                             }
                             MenuAction::BleAdvertSamsung => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                                 let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
                                 let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
-                                let _ = WIFI_COMMANDS.try_send(WifiCommand::StopScan);
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
                                 let _ = BLE_COMMANDS.try_send(BleCommand::StartAdvertSamsung);
                             }
                             MenuAction::UsbQuickTest => {
@@ -513,7 +513,7 @@ async fn handle_input_event(
                     let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
                 }
                 ActiveView::WifiScan => {
-                    let _ = WIFI_COMMANDS.try_send(WifiCommand::StopScan);
+                    let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
                 }
                 ActiveView::WifiAttack => {
                     let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
@@ -553,7 +553,7 @@ async fn handle_input_event(
             let _ = RF_COMMANDS.try_send(RfCommand::Sleep);
             let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
             let _ = NFC_COMMANDS.try_send(NfcCommand::PowerDown);
-            let _ = WIFI_COMMANDS.try_send(WifiCommand::StopScan);
+            let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
             let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
             let _ = USB_COMMANDS.try_send(UsbCommand::Abort);
             let _ = embassy_time::with_timeout(Duration::from_millis(250), INPUT_STOPPED.wait())
@@ -579,6 +579,7 @@ async fn handle_app_event(
     dash: &mut DashboardState,
     display: &mut St7789,
     idle_stage: u8,
+    toast_deadline: &mut Option<Instant>,
 ) {
     match app_ev {
         AppEvent::DirReady => {
@@ -615,6 +616,17 @@ async fn handle_app_event(
         }
         AppEvent::SavedFile(lbl) => {
             dash.last_input_label = lbl;
+            dash.show_toast(lbl);
+            *toast_deadline = Some(Instant::now() + Duration::from_millis(1500));
+        }
+        AppEvent::WifiOpError(lbl) => {
+            dash.last_input_label = lbl;
+            dash.show_toast(lbl);
+            *toast_deadline = Some(Instant::now() + Duration::from_millis(1500));
+            if matches!(dash.active_view, ActiveView::WifiAttack | ActiveView::WifiScan) {
+                dash.clear_wifi_op();
+                dash.back();
+            }
         }
         AppEvent::TvBGoneProgress {
             sent,
@@ -740,19 +752,24 @@ pub async fn ui_task(
     let mut last_activity = Instant::now();
     // 0 = active, 1 = dimmed (>=30s), 2 = off (>=60s)
     let mut idle_stage: u8 = 0;
+    let mut toast_deadline: Option<Instant> = None;
 
     loop {
-        match select6(
+        let tick_dur = if dash.active_view == ActiveView::WifiAttack || toast_deadline.is_some() {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_secs(2)
+        };
+        let events_fut = select6(
             INPUT_EVENTS.receive(),
             RF_TELEMETRY.receive(),
             BATTERY_TELEMETRY.receive(),
             SD_STATUS.wait(),
             IR_TELEMETRY.receive(),
             APP_EVENTS.receive(),
-        )
-        .await
-        {
-            Either6::First(ev) => {
+        );
+        match select(events_fut, Timer::after(tick_dur)).await {
+            Either::First(Either6::First(ev)) => {
                 let is_user_input = matches!(
                     ev,
                     InputEvent::EncoderStep(_)
@@ -784,7 +801,7 @@ pub async fn ui_task(
                     handle_input_event(queued, dash, &mut display).await;
                 }
             }
-            Either6::Second(telem) => match telem {
+            Either::First(Either6::Second(telem)) => match telem {
                 RfTelemetry::Sniffed {
                     rssi_dbm,
                     pulse_count,
@@ -809,7 +826,7 @@ pub async fn ui_task(
                     }
                 }
             },
-            Either6::Third(bat) => {
+            Either::First(Either6::Third(bat)) => {
                 dash.battery_soc = bat.soc_pct;
                 dash.battery_mv = bat.voltage_mv;
                 dash.battery_ma = bat.current_ma;
@@ -822,7 +839,7 @@ pub async fn ui_task(
                     dash.dirty_body = true;
                 }
             }
-            Either6::Fourth(mounted) => {
+            Either::First(Either6::Fourth(mounted)) => {
                 dash.sd_mounted = mounted;
                 dash.dirty_status = true;
                 if matches!(
@@ -832,19 +849,28 @@ pub async fn ui_task(
                     dash.dirty_body = true;
                 }
             }
-            Either6::Fifth(ir_ev) => {
+            Either::First(Either6::Fifth(ir_ev)) => {
                 dash.last_ir = ir_ev.frame;
                 dash.ir_raw_pulses = ir_ev.raw_pulses;
                 if dash.active_view == ActiveView::IrLive {
                     dash.dirty_body = true;
                 }
             }
-            Either6::Sixth(app_ev) => {
-                handle_app_event(app_ev, dash, &mut display, idle_stage).await;
+            Either::First(Either6::Sixth(app_ev)) => {
+                handle_app_event(app_ev, dash, &mut display, idle_stage, &mut toast_deadline).await;
                 while let Ok(queued) = APP_EVENTS.try_receive() {
-                    handle_app_event(queued, dash, &mut display, idle_stage).await;
+                    handle_app_event(queued, dash, &mut display, idle_stage, &mut toast_deadline)
+                        .await;
                 }
             }
+            Either::Second(()) => {}
+        }
+
+        if let Some(dl) = toast_deadline
+            && Instant::now() >= dl
+        {
+            toast_deadline = None;
+            dash.clear_toast();
         }
 
         // Idle screen dimmer (30 s) and screen-off (60 s), polled on every 2 s telemetry tick.

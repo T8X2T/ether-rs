@@ -184,6 +184,7 @@ pub struct DashboardState {
     pub led_brightness: LedBrightness,
     pub encoder_ticks: i32,
     pub last_input_label: &'static str,
+    pub toast_msg: Option<&'static str>,
     pub sleep_countdown: Option<u8>,
     pub dirty_status: bool,
     pub dirty_body: bool,
@@ -283,9 +284,21 @@ impl DashboardState {
             led_brightness: LedBrightness::Pct25,
             encoder_ticks: 0,
             last_input_label: "READY",
+            toast_msg: None,
             sleep_countdown: None,
             dirty_status: true,
             dirty_body: true,
+        }
+    }
+
+    pub fn show_toast(&mut self, msg: &'static str) {
+        self.toast_msg = Some(msg);
+        self.dirty_status = true;
+    }
+
+    pub fn clear_toast(&mut self) {
+        if self.toast_msg.take().is_some() {
+            self.dirty_status = true;
         }
     }
 
@@ -1005,6 +1018,11 @@ impl DashboardState {
             let mut msg: String<32> = String::new();
             let _ = write!(msg, "DEEP SLEEP IN {}/3", sec_left);
             let _ = Text::new(&msg, Point::new(96, 14), text_sel).draw(display);
+        } else if let Some(toast) = self.toast_msg {
+            let _ = Rectangle::new(Point::new(0, 0), Size::new(SCREEN_WIDTH as u32, 22))
+                .into_styled(PrimitiveStyle::with_fill(pri))
+                .draw(display);
+            let _ = Text::new(toast, Point::new(8, 14), text_sel).draw(display);
         } else {
             let _ = Text::new(self.active_title, Point::new(6, 14), text_pri).draw(display);
 
@@ -2320,5 +2338,15 @@ mod tests {
         assert_eq!(dash.text_input_buf.as_str(), "CAP001.SUB");
         assert_eq!(dash.text_input_submit(), Some(TextInputMode::Rename));
         assert_eq!(dash.active_view, ActiveView::FileBrowser(EtherFolder::SubGhz));
+
+        // Status-bar toast lifecycle
+        dash.dirty_status = false;
+        dash.show_toast("SAVED .SUB");
+        assert_eq!(dash.toast_msg, Some("SAVED .SUB"));
+        assert!(dash.dirty_status);
+        dash.dirty_status = false;
+        dash.clear_toast();
+        assert_eq!(dash.toast_msg, None);
+        assert!(dash.dirty_status);
     }
 }

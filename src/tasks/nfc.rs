@@ -135,7 +135,6 @@ pub async fn nfc_task(dev: Pn532Device) {
                 }
                 NfcCommand::StopPoll => {
                     armed = false;
-                    let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
                 }
                 NfcCommand::PowerDown => {
                     armed = false;

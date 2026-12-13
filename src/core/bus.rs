@@ -302,6 +302,7 @@ pub enum AppEvent {
         pages: u16,
     },
     WifiAp(WifiApRecord),
+    WifiOpError(&'static str),
     WebUiStatus {
         running: bool,
         clients: u8,
@@ -330,7 +331,7 @@ pub static INPUT_EVENTS: Channel<CriticalSectionRawMutex, InputEvent, 16> = Chan
 pub static BATTERY_TELEMETRY: Channel<CriticalSectionRawMutex, BatteryTelemetry, 4> =
     Channel::new();
 pub static POWER_COMMANDS: Channel<CriticalSectionRawMutex, PowerCommand, 4> = Channel::new();
-pub static LED_COMMANDS: Channel<CriticalSectionRawMutex, LedCommand, 4> = Channel::new();
+pub static LED_COMMANDS: Channel<CriticalSectionRawMutex, LedCommand, 8> = Channel::new();
 pub static RF_COMMANDS: Channel<CriticalSectionRawMutex, RfCommand, 8> = Channel::new();
 pub static RF_TELEMETRY: Channel<CriticalSectionRawMutex, RfTelemetry, 8> = Channel::new();
 pub static IR_COMMANDS: Channel<CriticalSectionRawMutex, IrCommand, 8> = Channel::new();
@@ -451,15 +452,32 @@ pub static UI_CONFIG_READY: Signal<CriticalSectionRawMutex, DeviceConfig> = Sign
 
 /// Borrows RMT `CH0` from `rgb_led_task` with a 200 ms timeout and race-free cancellation.
 pub async fn acquire_led_ch0() -> Option<ChannelCreator<Async, 0>> {
+    let deadline = Instant::now() + Duration::from_millis(200);
     {
         let mut st = RMT_BORROW_STATE.lock().await;
         *st = RmtBorrowState::Requested;
     }
     LED_RMT_RELEASED.reset();
     LED_RMT_RETURN.reset();
-    LED_COMMANDS.send(LedCommand::ReleaseForTx).await;
+    if with_timeout(
+        Duration::from_millis(200),
+        LED_COMMANDS.send(LedCommand::ReleaseForTx),
+    )
+    .await
+    .is_err()
+    {
+        let mut st = RMT_BORROW_STATE.lock().await;
+        *st = RmtBorrowState::Idle;
+        return None;
+    }
 
-    match embassy_time::with_timeout(Duration::from_millis(200), LED_RMT_RELEASED.wait()).await {
+    let now = Instant::now();
+    let rem = if deadline > now {
+        deadline - now
+    } else {
+        Duration::from_millis(1)
+    };
+    match with_timeout(rem, LED_RMT_RELEASED.wait()).await {
         Ok(SendCh0(ch0)) => Some(ch0),
         Err(_) => {
             let granted = {
