@@ -12,20 +12,27 @@ use crate::{
             WIFI_PCAP_BEACON_COUNT, WIFI_PCAP_EAPOL_COUNT, WIFI_TX_BEACON_COUNT,
             WIFI_TX_DEAUTH_COUNT, WifiCommand,
         },
-        staging::{DIR_PAGE_STAGING, FILE_PREVIEW_STAGING},
+        staging::{
+            DEVICE_CONFIG_STAGING, DIR_PAGE_STAGING, FILE_PREVIEW_STAGING, FILE_VIEWER_STAGING,
+        },
     },
     hal::{
         board::DisplayDevice,
-        display::{STRIP_BUF_BYTES, St7789},
+        display::{STRIP_BUF_BYTES, ScreenRotation, St7789},
         input::InputEvent,
         led::LedBrightness,
         power::ChargeState,
     },
     modules::ir::protocols::TVBGONE_CODES,
     modules::wifi::attacks::BeaconSpamMode,
-    storage::{flipper_fs::DeviceConfig, sd_browser::matches_ext},
+    storage::{
+        flipper_fs::{BootApp, DeviceConfig, VIEWER_WINDOW_BYTES},
+        sd_browser::matches_ext,
+    },
     ui::{
-        dashboard::{ActiveView, DashboardState, FileActionItem, TextInputMode, WifiOpMode},
+        dashboard::{
+            ActiveView, ClipboardEntry, DashboardState, FileActionItem, TextInputMode, WifiOpMode,
+        },
         menu::MenuAction,
     },
 };
@@ -34,14 +41,72 @@ use embassy_futures::select::{Either, Either6, select, select6};
 use embassy_time::{Duration, Instant, Timer};
 use heapless::String;
 
-fn current_device_config(dash: &DashboardState) -> DeviceConfig {
-    DeviceConfig {
-        display_brightness: dash.display_brightness,
-        led_color: dash.led_color,
-        led_brightness: dash.led_brightness,
-        rf_freq_mhz_x100: (dash.freq_mhz * 100.0 + 0.5) as u32,
-        wifi_hop_all: dash.wifi_hop_all,
+async fn sync_and_save_config(dash: &DashboardState) {
+    {
+        let mut slot = DEVICE_CONFIG_STAGING.lock().await;
+        let cfg = slot.get_or_insert_with(DeviceConfig::default);
+        cfg.display_brightness = dash.display_brightness;
+        cfg.led_color = dash.led_color;
+        cfg.led_brightness = dash.led_brightness;
+        cfg.rf_freq_mhz_x100 = (dash.freq_mhz * 100.0 + 0.5) as u32;
+        cfg.wifi_hop_all = dash.wifi_hop_all;
+        cfg.theme = dash.theme;
+        cfg.rotation = dash.rotation;
+        cfg.screen_timeout_s = dash.screen_timeout_s;
+        cfg.boot_app = dash.boot_app;
+        cfg.keymap = dash.keymap;
+        cfg.volume = dash.volume;
     }
+    let _ = STORAGE_COMMANDS.try_send(StorageCommand::SaveConfig);
+}
+
+fn apply_config_to_dashboard(dash: &mut DashboardState, cfg: &DeviceConfig) {
+    dash.display_brightness = cfg.display_brightness;
+    dash.led_color = cfg.led_color;
+    dash.led_brightness = cfg.led_brightness;
+    dash.freq_mhz = cfg.rf_freq_mhz_x100 as f64 / 100.0;
+    dash.wifi_hop_all = cfg.wifi_hop_all;
+    dash.theme = cfg.theme;
+    dash.rotation = cfg.rotation;
+    dash.screen_timeout_s = cfg.screen_timeout_s;
+    dash.boot_app = cfg.boot_app;
+    dash.keymap = cfg.keymap;
+    dash.volume = cfg.volume;
+}
+
+fn launch_boot_app(dash: &mut DashboardState, app: BootApp) {
+    match app {
+        BootApp::Menu => {}
+        BootApp::WifiScan => {
+            dash.active_view = ActiveView::WifiScan;
+            dash.active_title = "Wi-Fi Scan";
+            let _ = WIFI_COMMANDS.try_send(WifiCommand::StartScan {
+                hop_all: dash.wifi_hop_all,
+            });
+        }
+        BootApp::SubGhz => {
+            dash.active_view = ActiveView::SubGhzLive;
+            dash.active_title = "Sub-GHz RX";
+            let _ = RF_COMMANDS.try_send(RfCommand::StartRx);
+        }
+        BootApp::Nfc => {
+            dash.active_view = ActiveView::NfcLive;
+            dash.active_title = "NFC Reader";
+            let _ = NFC_COMMANDS.try_send(NfcCommand::StartPoll { dump: false });
+        }
+        BootApp::Ble => {
+            dash.active_view = ActiveView::BleLive { advert_mode: false };
+            dash.active_title = "BLE Scan";
+            let _ = BLE_COMMANDS.try_send(BleCommand::StartScan);
+        }
+        BootApp::Ir => {
+            dash.active_view = ActiveView::IrLive;
+            dash.active_title = "IR Receiver";
+            let _ = IR_COMMANDS.try_send(IrCommand::StartRx);
+        }
+    }
+    dash.dirty_status = true;
+    dash.dirty_body = true;
 }
 
 async fn handle_input_event(
@@ -50,12 +115,55 @@ async fn handle_input_event(
     display: &mut St7789,
 ) {
     match event {
-        InputEvent::EncoderStep(step) => {
+        InputEvent::EncoderStep(raw_step) => {
+            let step = if dash.rotation == ScreenRotation::Deg180 {
+                raw_step.saturating_neg()
+            } else {
+                raw_step
+            };
             if dash.active_view == ActiveView::FilePreview
                 && matches_ext(dash.file_preview.name.as_str(), "NFC")
                 && step != 0
             {
                 dash.open_nfc_inspector(true);
+            } else if dash.active_view == ActiveView::FileViewer {
+                if step < 0 && dash.viewer_scroll == 0 && dash.viewer_window_offset > 0 {
+                    let new_off = dash.viewer_window_offset.saturating_sub(1024);
+                    dash.viewer_window_offset = new_off;
+                    dash.viewer_scroll = if dash.viewer_hex_mode { 128 } else { 16 };
+                    let fname = if dash.file_action_target.is_empty() {
+                        dash.file_preview.name.clone()
+                    } else {
+                        dash.file_action_target.clone()
+                    };
+                    let _ = STORAGE_COMMANDS.try_send(StorageCommand::LoadViewerWindow {
+                        path: dash.dir_path.clone(),
+                        filename: fname,
+                        offset: new_off,
+                    });
+                } else {
+                    dash.move_selection(step);
+                    let max_win_rows = (VIEWER_WINDOW_BYTES / 8).saturating_sub(6);
+                    if step > 0
+                        && dash.viewer_scroll >= max_win_rows
+                        && dash.viewer_window_offset.saturating_add(VIEWER_WINDOW_BYTES as u32)
+                            < dash.viewer_total_size
+                    {
+                        let new_off = dash.viewer_window_offset.saturating_add(1024);
+                        dash.viewer_window_offset = new_off;
+                        dash.viewer_scroll = dash.viewer_scroll.saturating_sub(128);
+                        let fname = if dash.file_action_target.is_empty() {
+                            dash.file_preview.name.clone()
+                        } else {
+                            dash.file_action_target.clone()
+                        };
+                        let _ = STORAGE_COMMANDS.try_send(StorageCommand::LoadViewerWindow {
+                            path: dash.dir_path.clone(),
+                            filename: fname,
+                            offset: new_off,
+                        });
+                    }
+                }
             } else {
                 dash.move_selection(step);
             }
@@ -130,10 +238,69 @@ async fn handle_input_event(
                 ActiveView::BleLive { advert_mode: false } => {
                     let _ = dash.open_ble_detail();
                 }
+                ActiveView::FileViewer => {
+                    dash.toggle_viewer_mode();
+                }
                 ActiveView::FileActions => {
                     let actions = dash.available_file_actions();
                     if let Some(&act) = actions.get(dash.file_action_selected) {
                         match act {
+                            FileActionItem::ViewTextHex => {
+                                let fname = dash.file_action_target.clone();
+                                dash.open_file_viewer(0);
+                                let _ = STORAGE_COMMANDS.try_send(
+                                    StorageCommand::LoadViewerWindow {
+                                        path: dash.dir_path.clone(),
+                                        filename: fname,
+                                        offset: 0,
+                                    },
+                                );
+                            }
+                            FileActionItem::Copy | FileActionItem::Move => {
+                                let is_move = act == FileActionItem::Move;
+                                dash.clipboard = Some(ClipboardEntry {
+                                    src_path: dash.dir_path.clone(),
+                                    src_name: dash.file_action_target.clone(),
+                                    is_dir: dash.file_action_is_dir,
+                                    is_move,
+                                });
+                                dash.back();
+                                let _ = APP_EVENTS.try_send(AppEvent::SavedFile(if is_move {
+                                    "CUT TO CLIPBOARD"
+                                } else {
+                                    "COPIED TO CLIPBOARD"
+                                }));
+                            }
+                            FileActionItem::Paste => {
+                                if let Some(clip) = dash.clipboard.clone() {
+                                    let folder = dash.dir_page.folder;
+                                    dash.active_view = ActiveView::FileBrowser(folder);
+                                    dash.active_title = "SD Explorer";
+                                    dash.dir_loading = true;
+                                    dash.dirty_status = true;
+                                    dash.dirty_body = true;
+                                    let dst_name = String::<16>::new();
+                                    let cmd = if clip.is_move {
+                                        dash.clipboard = None;
+                                        StorageCommand::MoveEntry {
+                                            src_path: clip.src_path,
+                                            src_name: clip.src_name,
+                                            dst_path: dash.dir_path.clone(),
+                                            dst_name,
+                                            page: dash.dir_page.page,
+                                        }
+                                    } else {
+                                        StorageCommand::CopyEntry {
+                                            src_path: clip.src_path,
+                                            src_name: clip.src_name,
+                                            dst_path: dash.dir_path.clone(),
+                                            dst_name,
+                                            page: dash.dir_page.page,
+                                        }
+                                    };
+                                    let _ = STORAGE_COMMANDS.try_send(cmd);
+                                }
+                            }
                             FileActionItem::Mkdir => {
                                 dash.open_text_input(TextInputMode::Mkdir, "");
                             }
@@ -253,7 +420,9 @@ async fn handle_input_event(
                             filename: dash.file_preview.name.clone(),
                             emulate: false,
                         });
-                    } else if matches_ext(dash.file_preview.name.as_str(), "TXT") {
+                    } else if matches_ext(dash.file_preview.name.as_str(), "TXT")
+                        && dash.dir_path.as_str().contains("scripts")
+                    {
                         dash.last_input_label = "RUN HID";
                         let fname = dash.file_preview.name.clone();
                         let fpath = dash.dir_path.clone();
@@ -262,6 +431,9 @@ async fn handle_input_event(
                             path: fpath,
                             filename: fname,
                         });
+                    } else {
+                        dash.file_action_target = dash.file_preview.name.clone();
+                        dash.open_file_viewer(dash.file_preview.size_bytes);
                     }
                 }
                 ActiveView::SdInfo => {
@@ -308,9 +480,7 @@ async fn handle_input_event(
                             }
                             MenuAction::SubGhzCycleFreq => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::SetFreq(dash.freq_mhz));
-                                let _ = STORAGE_COMMANDS.try_send(StorageCommand::SaveConfig(
-                                    current_device_config(dash),
-                                ));
+                                sync_and_save_config(dash).await;
                             }
                             MenuAction::IrRead => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
@@ -368,9 +538,7 @@ async fn handle_input_event(
                             MenuAction::WifiToggleHopMode => {
                                 let _ = WIFI_COMMANDS
                                     .try_send(WifiCommand::SetHopMode(dash.wifi_hop_all));
-                                let _ = STORAGE_COMMANDS.try_send(StorageCommand::SaveConfig(
-                                    current_device_config(dash),
-                                ));
+                                sync_and_save_config(dash).await;
                             }
                             MenuAction::WifiWebUi => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
@@ -457,9 +625,49 @@ async fn handle_input_event(
                             }
                             MenuAction::ConfigDisplayBrightness => {
                                 display.set_brightness(dash.display_brightness);
-                                let _ = STORAGE_COMMANDS.try_send(StorageCommand::SaveConfig(
-                                    current_device_config(dash),
+                                sync_and_save_config(dash).await;
+                                let _ = APP_EVENTS.try_send(AppEvent::SavedFile(
+                                    dash.display_brightness.label(),
                                 ));
+                            }
+                            MenuAction::ConfigTheme => {
+                                sync_and_save_config(dash).await;
+                                let _ = APP_EVENTS.try_send(AppEvent::SavedFile(dash.theme.label()));
+                            }
+                            MenuAction::ConfigRotation => {
+                                display.set_rotation(dash.rotation).await;
+                                dash.dirty_status = true;
+                                dash.dirty_body = true;
+                                sync_and_save_config(dash).await;
+                                let _ =
+                                    APP_EVENTS.try_send(AppEvent::SavedFile(dash.rotation.label()));
+                            }
+                            MenuAction::ConfigScreenTimeout => {
+                                sync_and_save_config(dash).await;
+                                let _ = APP_EVENTS.try_send(AppEvent::SavedFile(
+                                    dash.screen_timeout_s.label(),
+                                ));
+                            }
+                            MenuAction::ConfigBootApp => {
+                                sync_and_save_config(dash).await;
+                                let _ =
+                                    APP_EVENTS.try_send(AppEvent::SavedFile(dash.boot_app.label()));
+                            }
+                            MenuAction::ConfigKeymap => {
+                                sync_and_save_config(dash).await;
+                                let _ =
+                                    APP_EVENTS.try_send(AppEvent::SavedFile(dash.keymap.label()));
+                            }
+                            MenuAction::ConfigVolume => {
+                                sync_and_save_config(dash).await;
+                                let msg = match dash.volume {
+                                    0 => "VOL: 0%",
+                                    1..=25 => "VOL: 20%",
+                                    26..=55 => "VOL: 50%",
+                                    56..=85 => "VOL: 80%",
+                                    _ => "VOL: 100%",
+                                };
+                                let _ = APP_EVENTS.try_send(AppEvent::SavedFile(msg));
                             }
                             MenuAction::ConfigOtgBoost => {
                                 let _ =
@@ -470,9 +678,7 @@ async fn handle_input_event(
                                     color: dash.led_color,
                                     brightness: dash.led_brightness,
                                 });
-                                let _ = STORAGE_COMMANDS.try_send(StorageCommand::SaveConfig(
-                                    current_device_config(dash),
-                                ));
+                                sync_and_save_config(dash).await;
                             }
                             MenuAction::FilesRoot
                             | MenuAction::FilesSubghz
@@ -559,7 +765,11 @@ async fn handle_input_event(
                 }
                 ActiveView::FileBrowser(_) => {
                     if let Some(entry) = dash.selected_dir_entry().cloned() {
-                        dash.open_file_actions(entry.name.as_str(), entry.is_dir);
+                        dash.open_file_actions_with_display(
+                            entry.name.as_str(),
+                            entry.display_name(),
+                            entry.is_dir,
+                        );
                     } else {
                         dash.open_file_actions("", true);
                     }
@@ -690,25 +900,39 @@ async fn handle_app_event(
                 dash.set_file_preview(preview);
             }
         }
+        AppEvent::ViewerReady => {
+            let meta = {
+                let guard = FILE_VIEWER_STAGING.lock().await;
+                guard.as_ref().map(|w| (w.window_offset, w.total_size))
+            };
+            if let Some((off, total)) = meta {
+                dash.viewer_window_offset = off;
+                dash.viewer_total_size = total;
+                if dash.active_view == ActiveView::FileViewer {
+                    dash.dirty_body = true;
+                }
+            }
+        }
         AppEvent::SdCapacity(bytes) => {
             dash.set_sd_capacity(bytes);
         }
-        AppEvent::ConfigLoaded(cfg) => {
-            dash.display_brightness = cfg.display_brightness;
-            dash.led_color = cfg.led_color;
-            dash.led_brightness = cfg.led_brightness;
-            dash.freq_mhz = cfg.rf_freq_mhz_x100 as f64 / 100.0;
-            dash.wifi_hop_all = cfg.wifi_hop_all;
-            dash.dirty_body = true;
-            if idle_stage == 0 {
-                display.set_brightness(dash.display_brightness);
+        AppEvent::ConfigLoaded => {
+            let cfg_opt = { DEVICE_CONFIG_STAGING.lock().await.clone() };
+            if let Some(cfg) = cfg_opt {
+                apply_config_to_dashboard(dash, &cfg);
+                display.set_rotation(dash.rotation).await;
+                dash.dirty_status = true;
+                dash.dirty_body = true;
+                if idle_stage == 0 {
+                    display.set_brightness(dash.display_brightness);
+                }
+                let _ = LED_COMMANDS.try_send(LedCommand::SetUser {
+                    color: dash.led_color,
+                    brightness: dash.led_brightness,
+                });
+                let _ = RF_COMMANDS.try_send(RfCommand::SetFreq(dash.freq_mhz));
+                let _ = WIFI_COMMANDS.try_send(WifiCommand::SetHopMode(dash.wifi_hop_all));
             }
-            let _ = LED_COMMANDS.try_send(LedCommand::SetUser {
-                color: dash.led_color,
-                brightness: dash.led_brightness,
-            });
-            let _ = RF_COMMANDS.try_send(RfCommand::SetFreq(dash.freq_mhz));
-            let _ = WIFI_COMMANDS.try_send(WifiCommand::SetHopMode(dash.wifi_hop_all));
         }
         AppEvent::SavedFile(lbl) => {
             dash.last_input_label = lbl;
@@ -841,17 +1065,19 @@ pub async fn ui_task(
     let mut display = St7789::new(display_dev, strip_buf);
     display.init().await;
 
-    // Apply persisted config before illuminating the backlight (avoids default brightness flash).
-    if let Ok(cfg) =
-        embassy_time::with_timeout(Duration::from_millis(1200), UI_CONFIG_READY.wait()).await
+    // Apply persisted config before illuminating the backlight (avoids default brightness/theme flash).
+    if embassy_time::with_timeout(Duration::from_millis(1200), UI_CONFIG_READY.wait())
+        .await
+        .is_ok()
     {
-        dash.display_brightness = cfg.display_brightness;
-        dash.led_color = cfg.led_color;
-        dash.led_brightness = cfg.led_brightness;
-        dash.freq_mhz = cfg.rf_freq_mhz_x100 as f64 / 100.0;
-        dash.wifi_hop_all = cfg.wifi_hop_all;
-        let _ = RF_COMMANDS.try_send(RfCommand::SetFreq(dash.freq_mhz));
-        let _ = WIFI_COMMANDS.try_send(WifiCommand::SetHopMode(dash.wifi_hop_all));
+        let cfg_opt = { DEVICE_CONFIG_STAGING.lock().await.clone() };
+        if let Some(cfg) = cfg_opt {
+            apply_config_to_dashboard(dash, &cfg);
+            display.set_rotation(dash.rotation).await;
+            let _ = RF_COMMANDS.try_send(RfCommand::SetFreq(dash.freq_mhz));
+            let _ = WIFI_COMMANDS.try_send(WifiCommand::SetHopMode(dash.wifi_hop_all));
+            launch_boot_app(dash, dash.boot_app);
+        }
     }
 
     dash.render_dirty(&mut display).await;
@@ -864,8 +1090,14 @@ pub async fn ui_task(
     let mut toast_deadline: Option<Instant> = None;
 
     loop {
+        let has_long_lfn = matches!(dash.active_view, ActiveView::FileBrowser(_))
+            && dash
+                .selected_dir_entry()
+                .is_some_and(|e| e.display_name().len() > 32);
         let tick_dur = if dash.active_view == ActiveView::WifiAttack || toast_deadline.is_some() {
             Duration::from_millis(250)
+        } else if has_long_lfn {
+            Duration::from_millis(450)
         } else {
             Duration::from_secs(2)
         };
@@ -979,7 +1211,12 @@ pub async fn ui_task(
                         .await;
                 }
             }
-            Either::Second(()) => {}
+            Either::Second(()) => {
+                if has_long_lfn {
+                    dash.lfn_marquee_tick = dash.lfn_marquee_tick.wrapping_add(1);
+                    dash.dirty_body = true;
+                }
+            }
         }
 
         if let Some(dl) = toast_deadline
@@ -989,16 +1226,25 @@ pub async fn ui_task(
             dash.clear_toast();
         }
 
-        // Idle screen dimmer (30 s) and screen-off (60 s), polled on every 2 s telemetry tick.
-        let idle = last_activity.elapsed();
-        if idle >= Duration::from_secs(60) {
-            if idle_stage < 2 {
-                display.set_backlight_off();
-                idle_stage = 2;
+        // Dynamic idle screen dimmer (`timeout / 2`) and screen-off (`timeout`), disabled when `0` (`Never`).
+        let timeout_secs = dash.screen_timeout_s.secs() as u64;
+        if timeout_secs == 0 {
+            if idle_stage > 0 {
+                display.set_brightness(dash.display_brightness);
+                idle_stage = 0;
             }
-        } else if idle >= Duration::from_secs(30) && idle_stage < 1 {
-            display.set_backlight_dim();
-            idle_stage = 1;
+        } else {
+            let idle = last_activity.elapsed();
+            let dim_secs = (timeout_secs / 2).max(5);
+            if idle >= Duration::from_secs(timeout_secs) {
+                if idle_stage < 2 {
+                    display.set_backlight_off();
+                    idle_stage = 2;
+                }
+            } else if idle >= Duration::from_secs(dim_secs) && idle_stage < 1 {
+                display.set_backlight_dim();
+                idle_stage = 1;
+            }
         }
 
         if dash.active_view == ActiveView::WifiAttack {

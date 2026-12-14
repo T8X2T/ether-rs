@@ -3,6 +3,7 @@ use core::fmt::Write;
 use heapless::{String, Vec};
 
 pub const MAX_PAGE_ENTRIES: usize = 32;
+pub const MAX_LFN_LEN: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EtherFolder {
@@ -44,21 +45,204 @@ impl EtherFolder {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirEntry {
+    /// Canonical FAT 8.3 short name (or `".."`) used for low-level SD directory/file handles.
     pub name: String<16>,
+    /// Optional VFAT Long File Name (up to 64 ASCII/UTF-8 bytes) for display & extension matching.
+    pub lfn: String<MAX_LFN_LEN>,
     pub is_dir: bool,
     pub size_bytes: u32,
 }
 
 impl DirEntry {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(name: &str, is_dir: bool, size_bytes: u32) -> Option<Self> {
-        let mut s = String::new();
-        s.push_str(name).ok()?;
+        Self::new_with_lfn(name, None, is_dir, size_bytes)
+    }
+
+    pub fn new_with_lfn(
+        short_name: &str,
+        lfn_opt: Option<&str>,
+        is_dir: bool,
+        size_bytes: u32,
+    ) -> Option<Self> {
+        let mut s: String<16> = String::new();
+        if short_name.len() <= 16 {
+            s.push_str(short_name).ok()?;
+        } else {
+            derive_short_83_name(short_name, is_dir, &mut s)?;
+        }
+        let mut lfn: String<MAX_LFN_LEN> = String::new();
+        let candidate = lfn_opt.unwrap_or(if short_name.len() > 16 { short_name } else { "" });
+        if !candidate.is_empty() && !candidate.eq_ignore_ascii_case(s.as_str()) {
+            truncate_lfn_into(candidate, MAX_LFN_LEN, &mut lfn);
+        }
         Some(Self {
             name: s,
+            lfn,
             is_dir,
             size_bytes,
         })
     }
+
+    /// Preferred display name (VFAT LFN if present, otherwise 8.3 short name).
+    pub fn display_name(&self) -> &str {
+        if self.lfn.is_empty() {
+            self.name.as_str()
+        } else {
+            self.lfn.as_str()
+        }
+    }
+}
+
+/// Copies up to `max_bytes` UTF-8 character boundaries of `src` into `out`, replacing non-printable controls.
+pub fn truncate_lfn_into<const N: usize>(src: &str, max_bytes: usize, out: &mut String<N>) {
+    out.clear();
+    let cap = max_bytes.min(N);
+    for ch in src.chars() {
+        let safe = if ch.is_control() { '?' } else { ch };
+        if out.len() + safe.len_utf8() > cap {
+            break;
+        }
+        let _ = out.push(safe);
+    }
+}
+
+/// Formats a (potentially 64-char) filename for an LCD row of `max_chars` columns.
+/// - When `selected == false` (or `marquee_step == 0` with `trunc`), truncates with `..` suffix (`My_Long_File..`).
+/// - When `selected == true` and `name.chars().count() > max_chars`, applies horizontal marquee scrolling.
+pub fn format_lfn_display<const N: usize>(
+    name: &str,
+    max_chars: usize,
+    selected: bool,
+    marquee_step: usize,
+    out: &mut String<N>,
+) {
+    out.clear();
+    let cap = max_chars.min(N);
+    if cap == 0 {
+        return;
+    }
+    let char_count = name.chars().count();
+    if char_count <= cap {
+        for ch in name.chars() {
+            let _ = out.push(ch);
+        }
+        return;
+    }
+    if selected {
+        let max_shift = char_count - cap;
+        // Pause 1 beat at start, scroll to end, wrap cleanly
+        let cycle = max_shift + 3;
+        let pos = marquee_step % cycle;
+        let skip = if pos == 0 {
+            0
+        } else {
+            (pos - 1).min(max_shift)
+        };
+        for ch in name.chars().skip(skip).take(cap) {
+            let _ = out.push(ch);
+        }
+    } else if cap <= 2 {
+        for ch in name.chars().take(cap) {
+            let _ = out.push(ch);
+        }
+    } else {
+        for ch in name.chars().take(cap - 2) {
+            let _ = out.push(ch);
+        }
+        let _ = out.push_str("..");
+    }
+}
+
+/// Validates a VFAT Long File Name (`1..=64` printable chars, no FAT forbidden characters `\/:*?"<>|`).
+pub fn is_valid_lfn_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_LFN_LEN
+        || trimmed == "."
+        || trimmed == ".."
+    {
+        return false;
+    }
+    trimmed.bytes().all(|b| {
+        (0x20..=0x7E).contains(&b)
+            && !matches!(b, b'\\' | b'/' | b':' | b'*' | b'?' | b'"' | b'<' | b'>' | b'|')
+    })
+}
+
+/// Derives a deterministic, valid FAT 8.3 short name from an arbitrary VFAT LFN.
+pub fn derive_short_83_name(name: &str, is_dir: bool, out: &mut String<16>) -> Option<()> {
+    out.clear();
+    let trimmed = name.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if (!is_dir && is_valid_fat_name(trimmed)) || (is_dir && is_valid_dir_name(trimmed)) {
+        for b in trimmed.bytes() {
+            let _ = out.push((b as char).to_ascii_uppercase());
+        }
+        return Some(());
+    }
+    let (base_raw, ext_raw) = if is_dir {
+        (trimmed, "")
+    } else {
+        match trimmed.rsplit_once('.') {
+            Some((b, e)) if !b.is_empty() => (b, e),
+            _ => (trimmed, ""),
+        }
+    };
+    let mut base_len = 0usize;
+    let mut truncated = false;
+    for b in base_raw.bytes() {
+        if b == b' ' || b == b'.' {
+            truncated = true;
+            continue;
+        }
+        let ch = if is_valid_fat_char(b) {
+            (b as char).to_ascii_uppercase()
+        } else {
+            truncated = true;
+            '_'
+        };
+        if base_len < 8 {
+            let _ = out.push(ch);
+            base_len += 1;
+        } else {
+            truncated = true;
+        }
+    }
+    if base_len == 0 {
+        let _ = out.push_str("FILE");
+        base_len = 4;
+    }
+    if truncated || base_raw.len() > 8 {
+        while out.len() > 6 {
+            let _ = out.pop();
+        }
+        let _ = out.push_str("~1");
+    }
+    let _ = base_len;
+    if !is_dir && !ext_raw.is_empty() {
+        let mut ext_buf: String<4> = String::new();
+        for b in ext_raw.bytes() {
+            if b == b' ' || b == b'.' {
+                continue;
+            }
+            let ch = if is_valid_fat_char(b) {
+                (b as char).to_ascii_uppercase()
+            } else {
+                '_'
+            };
+            if ext_buf.len() < 3 {
+                let _ = ext_buf.push(ch);
+            }
+        }
+        if !ext_buf.is_empty() {
+            let _ = out.push('.');
+            let _ = out.push_str(ext_buf.as_str());
+        }
+    }
+    Some(())
 }
 
 pub fn is_valid_fat_char(b: u8) -> bool {
@@ -173,8 +357,8 @@ pub fn compare_entries(a: &DirEntry, b: &DirEntry) -> Ordering {
     if a.is_dir != b.is_dir {
         return b.is_dir.cmp(&a.is_dir);
     }
-    let mut ai = a.name.as_bytes().iter().map(|c| c.to_ascii_uppercase());
-    let mut bi = b.name.as_bytes().iter().map(|c| c.to_ascii_uppercase());
+    let mut ai = a.display_name().as_bytes().iter().map(|c| c.to_ascii_uppercase());
+    let mut bi = b.display_name().as_bytes().iter().map(|c| c.to_ascii_uppercase());
     loop {
         match (ai.next(), bi.next()) {
             (Some(ca), Some(cb)) => match ca.cmp(&cb) {
@@ -257,13 +441,27 @@ impl SdBrowser {
     }
 
     pub fn push_filtered(&mut self, name: &str, is_dir: bool, size_bytes: u32, allowed_ext: &str) {
-        if name == "." || (name == ".." && self.entries.iter().any(|e| e.name.as_str() == "..")) {
+        self.push_filtered_lfn(name, None, is_dir, size_bytes, allowed_ext);
+    }
+
+    pub fn push_filtered_lfn(
+        &mut self,
+        short_name: &str,
+        lfn_opt: Option<&str>,
+        is_dir: bool,
+        size_bytes: u32,
+        allowed_ext: &str,
+    ) {
+        if short_name == "."
+            || (short_name == ".." && self.entries.iter().any(|e| e.name.as_str() == ".."))
+        {
             return;
         }
-        if !is_dir && !matches_ext(name, allowed_ext) {
+        let check_name = lfn_opt.filter(|s| !s.is_empty()).unwrap_or(short_name);
+        if !is_dir && !matches_ext(check_name, allowed_ext) {
             return;
         }
-        if let Some(entry) = DirEntry::new(name, is_dir, size_bytes) {
+        if let Some(entry) = DirEntry::new_with_lfn(short_name, lfn_opt, is_dir, size_bytes) {
             let _ = self.entries.push(entry);
         }
     }
@@ -395,5 +593,39 @@ mod tests {
         assert!(!is_valid_fat_name("FILE.LONG"));
         assert!(!is_valid_fat_name("BAD NAME.TXT"));
         assert!(!is_valid_fat_name("BAD:NAME.TXT"));
+    }
+
+    #[test]
+    fn lfn_display_marquee_truncation_and_83_derivation() {
+        let entry = DirEntry::new_with_lfn(
+            "GARAGE~1.SUB",
+            Some("Garage_Door_Rolling_Capture_433MHz.sub"),
+            false,
+            1024,
+        )
+        .expect("LFN entry");
+        assert_eq!(entry.name.as_str(), "GARAGE~1.SUB");
+        assert_eq!(entry.display_name(), "Garage_Door_Rolling_Capture_433MHz.sub");
+
+        // Unselected row truncates cleanly with ".."
+        let mut disp: String<32> = String::new();
+        format_lfn_display(entry.display_name(), 18, false, 0, &mut disp);
+        assert_eq!(disp.as_str(), "Garage_Door_Roll..");
+
+        // Selected row scrolls horizontally via marquee_step
+        format_lfn_display(entry.display_name(), 18, true, 0, &mut disp);
+        assert_eq!(disp.as_str(), "Garage_Door_Rollin");
+        format_lfn_display(entry.display_name(), 18, true, 4, &mut disp);
+        assert_eq!(disp.as_str(), "age_Door_Rolling_C");
+
+        // Short name derivation for LFN copy/create targets
+        let mut short: String<16> = String::new();
+        assert!(derive_short_83_name("My Long Wi-Fi Log 2026.log", false, &mut short).is_some());
+        assert!(is_valid_fat_name(short.as_str()));
+        assert_eq!(short.as_str(), "MYLONG~1.LOG");
+
+        assert!(is_valid_lfn_name("My Long Wi-Fi Log 2026.log"));
+        assert!(!is_valid_lfn_name("bad/slash.txt"));
+        assert!(!is_valid_lfn_name("bad:colon.txt"));
     }
 }

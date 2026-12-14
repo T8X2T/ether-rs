@@ -96,11 +96,11 @@ pub async fn rgb_led_task(pin: GPIO14<'static>, tx_creator: ChannelCreator<Async
         .set_rgb(Rgb { r: 0, g: 0, b: 0 }, LedBrightness::Pct0)
         .await;
 
-    if let Ok(cfg) =
+    if let Ok((color, brightness)) =
         embassy_time::with_timeout(Duration::from_millis(1200), LED_CONFIG_READY.wait()).await
     {
-        user_color = cfg.led_color;
-        user_brightness = cfg.led_brightness;
+        user_color = color;
+        user_brightness = brightness;
     }
 
     if ring.set_color(user_color, user_brightness).await {

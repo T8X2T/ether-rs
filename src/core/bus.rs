@@ -14,7 +14,6 @@ use crate::{
         usb::ducky::DuckyEvent,
         wifi::{attacks::BeaconSpamMode, scan::WifiApRecord},
     },
-    storage::flipper_fs::DeviceConfig,
 };
 use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use embassy_sync::{
@@ -241,6 +240,11 @@ pub enum StorageCommand {
         path: String<128>,
         filename: String<64>,
     },
+    LoadViewerWindow {
+        path: String<128>,
+        filename: String<64>,
+        offset: u32,
+    },
     LoadSubForTx {
         path: String<128>,
         filename: String<64>,
@@ -283,7 +287,21 @@ pub enum StorageCommand {
         dirname: String<16>,
         page: usize,
     },
-    SaveConfig(DeviceConfig),
+    CopyEntry {
+        src_path: String<128>,
+        src_name: String<64>,
+        dst_path: String<128>,
+        dst_name: String<16>,
+        page: usize,
+    },
+    MoveEntry {
+        src_path: String<128>,
+        src_name: String<64>,
+        dst_path: String<128>,
+        dst_name: String<16>,
+        page: usize,
+    },
+    SaveConfig,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -295,8 +313,9 @@ pub enum PowerCommand {
 pub enum AppEvent {
     DirReady,
     PreviewReady,
+    ViewerReady,
     SdCapacity(u64),
-    ConfigLoaded(DeviceConfig),
+    ConfigLoaded,
     SavedFile(&'static str),
     TvBGoneProgress {
         sent: u8,
@@ -465,8 +484,9 @@ pub static NFC_SLEEP_DONE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 pub static SLEEP_READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 pub static UI_FIRST_FRAME: Signal<CriticalSectionRawMutex, ()> = Signal::new();
-pub static LED_CONFIG_READY: Signal<CriticalSectionRawMutex, DeviceConfig> = Signal::new();
-pub static UI_CONFIG_READY: Signal<CriticalSectionRawMutex, DeviceConfig> = Signal::new();
+pub static LED_CONFIG_READY: Signal<CriticalSectionRawMutex, (LedColor, LedBrightness)> =
+    Signal::new();
+pub static UI_CONFIG_READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 /// Borrows RMT `CH0` from `rgb_led_task` with a 200 ms timeout and race-free cancellation.
 pub async fn acquire_led_ch0() -> Option<ChannelCreator<Async, 0>> {

@@ -4,7 +4,7 @@ use super::sd_browser::{DirPage, SdBrowser};
 #[cfg(target_arch = "xtensa")]
 use crate::hal::board::{SdCardDevice, SharedSpiDevice};
 use crate::hal::{
-    display::DisplayBrightness,
+    display::{DisplayBrightness, ScreenRotation},
     led::{LedBrightness, LedColor},
 };
 use core::fmt::Write;
@@ -25,8 +25,8 @@ use embedded_hal::spi::{ErrorType, Operation, SpiDevice as BlockingSpiDevice};
 use embedded_hal_async::spi::SpiDevice as AsyncSpiDevice;
 #[cfg(target_arch = "xtensa")]
 use embedded_sdmmc::{
-    Block, BlockDevice, BlockIdx, Error as SdmmcError, Mode, SdCard, SdCardError, TimeSource,
-    Timestamp, VolumeIdx, VolumeManager,
+    Block, BlockDevice, BlockIdx, Error as SdmmcError, LfnBuffer, Mode, SdCard, SdCardError,
+    TimeSource, Timestamp, VolumeIdx, VolumeManager,
 };
 use heapless::{String, Vec};
 
@@ -663,7 +663,339 @@ pub fn folder_for_path_and_name(path: &str, filename: &str) -> EtherFolder {
     }
 }
 
+pub const VIEWER_WINDOW_BYTES: usize = 2048;
+
+/// Bounded `.bss`-staged window of raw bytes for the scrollable Text & Hex File Viewer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileViewerWindow {
+    pub path: String<128>,
+    pub name: String<64>,
+    pub window_offset: u32,
+    pub total_size: u32,
+    pub len: usize,
+    pub buf: [u8; VIEWER_WINDOW_BYTES],
+}
+
+impl FileViewerWindow {
+    pub fn empty() -> Self {
+        Self {
+            path: String::new(),
+            name: String::new(),
+            window_offset: 0,
+            total_size: 0,
+            len: 0,
+            buf: [0u8; VIEWER_WINDOW_BYTES],
+        }
+    }
+
+    pub fn slice(&self) -> &[u8] {
+        &self.buf[..self.len.min(VIEWER_WINDOW_BYTES)]
+    }
+}
+
+/// Formats a page of line-wrapped text rows (`cols` chars wide, up to `rows` visible lines)
+/// from `data` starting at `line_offset`. Returns `(visible_lines, total_wrapped_lines)`.
+pub fn format_viewer_text_page(
+    data: &[u8],
+    line_offset: usize,
+    cols: usize,
+    rows: usize,
+) -> (Vec<String<52>, 8>, usize) {
+    let width = cols.clamp(8, 52);
+    let max_rows = rows.min(8);
+    let mut visible: Vec<String<52>, 8> = Vec::new();
+    let mut cur_line: String<52> = String::new();
+    let mut cur_cols = 0usize;
+    let mut line_idx = 0usize;
+
+    let mut emit_line = |line: &mut String<52>, idx: &mut usize| {
+        if *idx >= line_offset && visible.len() < max_rows {
+            let _ = visible.push(line.clone());
+        }
+        line.clear();
+        *idx += 1;
+    };
+
+    for &b in data {
+        if b == b'\r' {
+            continue;
+        }
+        if b == b'\n' {
+            emit_line(&mut cur_line, &mut line_idx);
+            cur_cols = 0;
+            continue;
+        }
+        let ch = if (0x20..=0x7E).contains(&b) {
+            b as char
+        } else if b == b'\t' {
+            ' '
+        } else {
+            '.'
+        };
+        if cur_cols >= width {
+            emit_line(&mut cur_line, &mut line_idx);
+            cur_cols = 0;
+        }
+        let _ = cur_line.push(ch);
+        cur_cols += 1;
+    }
+    if !cur_line.is_empty() || line_idx == 0 {
+        emit_line(&mut cur_line, &mut line_idx);
+    }
+    (visible, line_idx)
+}
+
+/// Formats a page of 8-byte Hex + ASCII inspector rows (`OOOO: XX .. |ASCII...`)
+/// from `data` starting at `row_offset`. Returns `(visible_rows, total_hex_rows)`.
+pub fn format_viewer_hex_page(
+    data: &[u8],
+    base_offset: u32,
+    row_offset: usize,
+    rows: usize,
+) -> (Vec<String<52>, 8>, usize) {
+    let max_rows = rows.min(8);
+    let total_rows = data.len().div_ceil(8).max(1);
+    let mut visible: Vec<String<52>, 8> = Vec::new();
+    if data.is_empty() {
+        if row_offset == 0 && max_rows > 0 {
+            let mut s: String<52> = String::new();
+            let _ = write!(s, "{:04X}: (empty)", base_offset & 0xFFFF);
+            let _ = visible.push(s);
+        }
+        return (visible, 1);
+    }
+
+    for r in row_offset..total_rows.min(row_offset + max_rows) {
+        let start = r * 8;
+        let end = (start + 8).min(data.len());
+        let chunk = &data[start..end];
+        let addr = base_offset.saturating_add(start as u32) & 0xFFFF;
+        let mut line: String<52> = String::new();
+        let _ = write!(line, "{:04X}:", addr);
+        for i in 0..8 {
+            if let Some(&b) = chunk.get(i) {
+                let _ = write!(line, " {:02X}", b);
+            } else {
+                let _ = line.push_str("   ");
+            }
+        }
+        let _ = line.push_str(" |");
+        for &b in chunk {
+            let ch = if (0x20..=0x7E).contains(&b) {
+                b as char
+            } else {
+                '.'
+            };
+            let _ = line.push(ch);
+        }
+        let _ = visible.push(line);
+    }
+    (visible, total_rows)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeymapLayout {
+    Us,
+    Tr,
+    De,
+    Uk,
+}
+
+impl KeymapLayout {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Us => "US",
+            Self::Tr => "TR",
+            Self::De => "DE",
+            Self::Uk => "UK",
+        }
+    }
+
+    pub fn from_label(s: &str) -> Option<Self> {
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("US") {
+            Some(Self::Us)
+        } else if t.eq_ignore_ascii_case("TR") {
+            Some(Self::Tr)
+        } else if t.eq_ignore_ascii_case("DE") {
+            Some(Self::De)
+        } else if t.eq_ignore_ascii_case("UK") {
+            Some(Self::Uk)
+        } else {
+            None
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Us => Self::Tr,
+            Self::Tr => Self::De,
+            Self::De => Self::Uk,
+            Self::Uk => Self::Us,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootApp {
+    Menu,
+    WifiScan,
+    SubGhz,
+    Nfc,
+    Ble,
+    Ir,
+}
+
+impl BootApp {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Menu => "Menu",
+            Self::WifiScan => "WifiScan",
+            Self::SubGhz => "SubGhz",
+            Self::Nfc => "Nfc",
+            Self::Ble => "Ble",
+            Self::Ir => "Ir",
+        }
+    }
+
+    pub fn from_label(s: &str) -> Option<Self> {
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("Menu") {
+            Some(Self::Menu)
+        } else if t.eq_ignore_ascii_case("WifiScan") {
+            Some(Self::WifiScan)
+        } else if t.eq_ignore_ascii_case("SubGhz") {
+            Some(Self::SubGhz)
+        } else if t.eq_ignore_ascii_case("Nfc") {
+            Some(Self::Nfc)
+        } else if t.eq_ignore_ascii_case("Ble") {
+            Some(Self::Ble)
+        } else if t.eq_ignore_ascii_case("Ir") {
+            Some(Self::Ir)
+        } else {
+            None
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Menu => Self::WifiScan,
+            Self::WifiScan => Self::SubGhz,
+            Self::SubGhz => Self::Nfc,
+            Self::Nfc => Self::Ble,
+            Self::Ble => Self::Ir,
+            Self::Ir => Self::Menu,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiTheme {
+    DarkAmber,
+    MatrixGreen,
+    CyberCyan,
+    ClassicMono,
+}
+
+impl UiTheme {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::DarkAmber => "DarkAmber",
+            Self::MatrixGreen => "MatrixGreen",
+            Self::CyberCyan => "CyberCyan",
+            Self::ClassicMono => "ClassicMono",
+        }
+    }
+
+    pub fn from_label(s: &str) -> Option<Self> {
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("DarkAmber") {
+            Some(Self::DarkAmber)
+        } else if t.eq_ignore_ascii_case("MatrixGreen") {
+            Some(Self::MatrixGreen)
+        } else if t.eq_ignore_ascii_case("CyberCyan") {
+            Some(Self::CyberCyan)
+        } else if t.eq_ignore_ascii_case("ClassicMono") {
+            Some(Self::ClassicMono)
+        } else {
+            None
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::CyberCyan => Self::MatrixGreen,
+            Self::MatrixGreen => Self::DarkAmber,
+            Self::DarkAmber => Self::ClassicMono,
+            Self::ClassicMono => Self::CyberCyan,
+        }
+    }
+
+    /// Returns `(primary_rgb565, dim_rgb565, accent_rgb565)` as `(r5, g6, b5)` tuples.
+    pub const fn palette_rgb565(self) -> ((u8, u8, u8), (u8, u8, u8), (u8, u8, u8)) {
+        match self {
+            Self::CyberCyan => ((0x0F, 0x3E, 0x1F), (0x04, 0x12, 0x0C), (0x1F, 0x3F, 0x00)),
+            Self::MatrixGreen => ((0x04, 0x3F, 0x06), (0x02, 0x12, 0x02), (0x16, 0x3F, 0x16)),
+            Self::DarkAmber => ((0x1F, 0x2B, 0x00), (0x0C, 0x0E, 0x00), (0x1F, 0x38, 0x10)),
+            Self::ClassicMono => ((0x1F, 0x3F, 0x1F), (0x08, 0x10, 0x08), (0x14, 0x2C, 0x1F)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenTimeout {
+    Sec15,
+    Sec30,
+    Sec60,
+    Never,
+}
+
+impl ScreenTimeout {
+    pub const fn secs(self) -> u16 {
+        match self {
+            Self::Sec15 => 15,
+            Self::Sec30 => 30,
+            Self::Sec60 => 60,
+            Self::Never => 0,
+        }
+    }
+
+    pub const fn from_secs(s: u16) -> Option<Self> {
+        match s {
+            15 => Some(Self::Sec15),
+            30 => Some(Self::Sec30),
+            60 => Some(Self::Sec60),
+            0 => Some(Self::Never),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Sec15 => "15s",
+            Self::Sec30 => "30s",
+            Self::Sec60 => "60s",
+            Self::Never => "Never",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Sec15 => Self::Sec30,
+            Self::Sec30 => Self::Sec60,
+            Self::Sec60 => Self::Never,
+            Self::Never => Self::Sec15,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct WifiStaProfile {
+    pub ssid: String<32>,
+    pub pass: String<64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceConfig {
     pub display_brightness: DisplayBrightness,
     pub led_color: LedColor,
@@ -671,6 +1003,15 @@ pub struct DeviceConfig {
     /// Default RF frequency in 10 kHz units (e.g., `43392` = `433.92 MHz`).
     pub rf_freq_mhz_x100: u32,
     pub wifi_hop_all: bool,
+    pub wifi_sta_ssid: String<32>,
+    pub wifi_sta_pass: String<64>,
+    pub wifi_sta_profiles: [WifiStaProfile; 2],
+    pub keymap: KeymapLayout,
+    pub volume: u8,
+    pub boot_app: BootApp,
+    pub theme: UiTheme,
+    pub rotation: ScreenRotation,
+    pub screen_timeout_s: ScreenTimeout,
 }
 
 impl Default for DeviceConfig {
@@ -681,17 +1022,67 @@ impl Default for DeviceConfig {
             led_brightness: LedBrightness::Pct25,
             rf_freq_mhz_x100: 43392,
             wifi_hop_all: false,
+            wifi_sta_ssid: String::new(),
+            wifi_sta_pass: String::new(),
+            wifi_sta_profiles: [WifiStaProfile::default(), WifiStaProfile::default()],
+            keymap: KeymapLayout::Us,
+            volume: 70,
+            boot_app: BootApp::Menu,
+            theme: UiTheme::CyberCyan,
+            rotation: ScreenRotation::Deg0,
+            screen_timeout_s: ScreenTimeout::Sec60,
         }
     }
 }
 
-pub fn format_config_text(cfg: &DeviceConfig) -> String<256> {
-    let mut out: String<256> = String::new();
+fn sanitize_cfg_str<const N: usize>(val: &str, out: &mut String<N>) {
+    out.clear();
+    for ch in val.chars() {
+        if ch == '\r' || ch == '\n' || ch.is_control() {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > N {
+            break;
+        }
+        let _ = out.push(ch);
+    }
+}
+
+pub fn format_config_text(cfg: &DeviceConfig) -> String<768> {
+    let mut out: String<768> = String::new();
     let _ = writeln!(out, "display_brightness={}", cfg.display_brightness.pct());
     let _ = writeln!(out, "led_color={}", cfg.led_color.label());
     let _ = writeln!(out, "led_brightness={}", cfg.led_brightness.pct());
     let _ = writeln!(out, "rf_freq_x100={}", cfg.rf_freq_mhz_x100);
     let _ = writeln!(out, "wifi_hop_all={}", if cfg.wifi_hop_all { 1 } else { 0 });
+    let _ = writeln!(out, "wifi_sta_ssid={}", cfg.wifi_sta_ssid.as_str());
+    let _ = writeln!(out, "wifi_sta_pass={}", cfg.wifi_sta_pass.as_str());
+    let _ = writeln!(
+        out,
+        "wifi_sta1_ssid={}",
+        cfg.wifi_sta_profiles[0].ssid.as_str()
+    );
+    let _ = writeln!(
+        out,
+        "wifi_sta1_pass={}",
+        cfg.wifi_sta_profiles[0].pass.as_str()
+    );
+    let _ = writeln!(
+        out,
+        "wifi_sta2_ssid={}",
+        cfg.wifi_sta_profiles[1].ssid.as_str()
+    );
+    let _ = writeln!(
+        out,
+        "wifi_sta2_pass={}",
+        cfg.wifi_sta_profiles[1].pass.as_str()
+    );
+    let _ = writeln!(out, "keymap={}", cfg.keymap.label());
+    let _ = writeln!(out, "volume={}", cfg.volume.min(100));
+    let _ = writeln!(out, "boot_app={}", cfg.boot_app.label());
+    let _ = writeln!(out, "theme={}", cfg.theme.label());
+    let _ = writeln!(out, "rotation={}", cfg.rotation.degrees());
+    let _ = writeln!(out, "screen_timeout_s={}", cfg.screen_timeout_s.secs());
     out
 }
 
@@ -725,8 +1116,8 @@ pub fn parse_config_text(text: &str) -> DeviceConfig {
             }
             "rf_freq_x100" => {
                 if let Ok(f) = val.parse::<u32>()
-                    && ((30000..=34800).contains(&f)
-                        || (38700..=46400).contains(&f)
+                    && ((30000..=35000).contains(&f)
+                        || (38700..=46800).contains(&f)
                         || (77900..=92800).contains(&f))
                 {
                     cfg.rf_freq_mhz_x100 = f;
@@ -737,6 +1128,44 @@ pub fn parse_config_text(text: &str) -> DeviceConfig {
                     cfg.wifi_hop_all = true;
                 } else if val == "0" || val.eq_ignore_ascii_case("false") {
                     cfg.wifi_hop_all = false;
+                }
+            }
+            "wifi_sta_ssid" => sanitize_cfg_str(val, &mut cfg.wifi_sta_ssid),
+            "wifi_sta_pass" => sanitize_cfg_str(val, &mut cfg.wifi_sta_pass),
+            "wifi_sta1_ssid" => sanitize_cfg_str(val, &mut cfg.wifi_sta_profiles[0].ssid),
+            "wifi_sta1_pass" => sanitize_cfg_str(val, &mut cfg.wifi_sta_profiles[0].pass),
+            "wifi_sta2_ssid" => sanitize_cfg_str(val, &mut cfg.wifi_sta_profiles[1].ssid),
+            "wifi_sta2_pass" => sanitize_cfg_str(val, &mut cfg.wifi_sta_profiles[1].pass),
+            "keymap" => {
+                if let Some(km) = KeymapLayout::from_label(val) {
+                    cfg.keymap = km;
+                }
+            }
+            "volume" => {
+                if let Ok(v) = val.parse::<u8>()
+                    && v <= 100
+                {
+                    cfg.volume = v;
+                }
+            }
+            "boot_app" => {
+                if let Some(app) = BootApp::from_label(val) {
+                    cfg.boot_app = app;
+                }
+            }
+            "theme" => {
+                if let Some(th) = UiTheme::from_label(val) {
+                    cfg.theme = th;
+                }
+            }
+            "rotation" => {
+                if let Some(rot) = val.parse::<u16>().ok().and_then(ScreenRotation::from_degrees) {
+                    cfg.rotation = rot;
+                }
+            }
+            "screen_timeout_s" => {
+                if let Some(to) = val.parse::<u16>().ok().and_then(ScreenTimeout::from_secs) {
+                    cfg.screen_timeout_s = to;
                 }
             }
             _ => {}
@@ -1330,12 +1759,15 @@ impl StorageManager {
 
         let mut browser = SdBrowser::new(folder);
         let allowed = folder.default_ext();
-        let mut name_buf: String<64> = String::new();
-        dir.iterate_dir(|entry| {
+        let mut name_buf: String<16> = String::new();
+        let mut lfn_storage = [0u8; 128];
+        let mut lfn_buf = LfnBuffer::new(&mut lfn_storage);
+        dir.iterate_dir_lfn(&mut lfn_buf, |entry, lfn_opt| {
             name_buf.clear();
             let _ = write!(name_buf, "{}", entry.name);
-            browser.push_filtered(
+            browser.push_filtered_lfn(
                 name_buf.as_str(),
+                lfn_opt,
                 entry.attributes.is_directory(),
                 entry.size,
                 allowed,
@@ -1347,7 +1779,7 @@ impl StorageManager {
     }
 
     /// Reads a bounded chunk from `(path, filename)` starting at `offset` bytes.
-    /// Returns `(bytes_read, reached_eof)` so callers can release `SPI_TRANSACTION_GATE` between chunks.
+    /// Supports both FAT 8.3 short names and VFAT Long File Names.
     pub fn read_file_chunk_at_offset(
         &mut self,
         path: &str,
@@ -1355,7 +1787,10 @@ impl StorageManager {
         offset: u32,
         buf: &mut [u8],
     ) -> Result<(usize, bool), StorageError> {
-        if !is_safe_sd_path(path) || !super::sd_browser::is_valid_fat_name(filename) {
+        let is_short = super::sd_browser::is_valid_fat_name(filename);
+        if !is_safe_sd_path(path)
+            || (!is_short && !super::sd_browser::is_valid_lfn_name(filename))
+        {
             return Err(SdmmcError::EndOfFile);
         }
         let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
@@ -1364,7 +1799,14 @@ impl StorageManager {
             let next = dir.open_dir(seg)?;
             dir = next;
         }
-        let file = dir.open_file_in_dir(filename, Mode::ReadOnly)?;
+        let file = if is_short {
+            match dir.open_file_in_dir(filename, Mode::ReadOnly) {
+                Ok(f) => f,
+                Err(_) => dir.open_long_name_file_in_dir(filename, Mode::ReadOnly)?,
+            }
+        } else {
+            dir.open_long_name_file_in_dir(filename, Mode::ReadOnly)?
+        };
         if offset >= file.length() {
             return Ok((0, true));
         }
@@ -1375,13 +1817,16 @@ impl StorageManager {
         Ok((n, eof))
     }
 
-    /// Returns the length in bytes of `(path, filename)` in a single bounded SD operation.
+    /// Returns the length in bytes of `(path, filename)` (supports 8.3 and VFAT LFN).
     pub fn file_length_at_path(
         &mut self,
         path: &str,
         filename: &str,
     ) -> Result<u32, StorageError> {
-        if !is_safe_sd_path(path) || !super::sd_browser::is_valid_fat_name(filename) {
+        let is_short = super::sd_browser::is_valid_fat_name(filename);
+        if !is_safe_sd_path(path)
+            || (!is_short && !super::sd_browser::is_valid_lfn_name(filename))
+        {
             return Err(SdmmcError::EndOfFile);
         }
         let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
@@ -1390,22 +1835,81 @@ impl StorageManager {
             let next = dir.open_dir(seg)?;
             dir = next;
         }
-        let file = dir.open_file_in_dir(filename, Mode::ReadOnly)?;
+        let file = if is_short {
+            match dir.open_file_in_dir(filename, Mode::ReadOnly) {
+                Ok(f) => f,
+                Err(_) => dir.open_long_name_file_in_dir(filename, Mode::ReadOnly)?,
+            }
+        } else {
+            dir.open_long_name_file_in_dir(filename, Mode::ReadOnly)?
+        };
         Ok(file.length())
+    }
+
+    /// Checks whether `name` exists inside `path`, returning `Some(is_dir)` if found.
+    pub fn entry_kind_at_path(
+        &mut self,
+        path: &str,
+        name: &str,
+    ) -> Result<Option<bool>, StorageError> {
+        if !is_safe_sd_path(path) {
+            return Err(SdmmcError::EndOfFile);
+        }
+        let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
+        let mut dir = volume.open_root_dir()?;
+        for seg in path.split('/').filter(|s| !s.is_empty()) {
+            let next = dir.open_dir(seg)?;
+            dir = next;
+        }
+        if super::sd_browser::is_valid_fat_name(name)
+            && let Ok(de) = dir.find_directory_entry(name)
+        {
+            return Ok(Some(de.attributes.is_directory()));
+        }
+        let mut found: Option<bool> = None;
+        let mut lfn_storage = [0u8; 128];
+        let mut lfn_buf = LfnBuffer::new(&mut lfn_storage);
+        dir.iterate_dir_lfn(&mut lfn_buf, |entry, lfn_opt| {
+            if let Some(lfn) = lfn_opt
+                && lfn.eq_ignore_ascii_case(name)
+            {
+                found = Some(entry.attributes.is_directory());
+                return core::ops::ControlFlow::Break(());
+            }
+            core::ops::ControlFlow::Continue(())
+        })?;
+        Ok(found)
+    }
+
+    /// Lists up to 32 raw `(short_83_name, is_dir)` child entries inside `path` for directory Copy/Move.
+    pub fn list_raw_children(
+        &mut self,
+        path: &str,
+    ) -> Result<Vec<(String<16>, bool), 32>, StorageError> {
+        if !is_safe_sd_path(path) {
+            return Err(SdmmcError::EndOfFile);
+        }
+        let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
+        let mut dir = volume.open_root_dir()?;
+        for seg in path.split('/').filter(|s| !s.is_empty()) {
+            let next = dir.open_dir(seg)?;
+            dir = next;
+        }
+        let mut out: Vec<(String<16>, bool), 32> = Vec::new();
+        dir.iterate_dir(|entry| {
+            let mut nm: String<16> = String::new();
+            let _ = write!(nm, "{}", entry.name);
+            if nm.as_str() != "." && nm.as_str() != ".." {
+                let _ = out.push((nm, entry.attributes.is_directory()));
+            }
+            core::ops::ControlFlow::Continue(())
+        })?;
+        Ok(out)
     }
 
     /// Checks whether `name` exists inside `path` in a single bounded SD operation.
     pub fn entry_exists_at_path(&mut self, path: &str, name: &str) -> Result<bool, StorageError> {
-        if !is_safe_sd_path(path) || !super::sd_browser::is_valid_fat_name(name) {
-            return Err(SdmmcError::EndOfFile);
-        }
-        let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
-        let mut dir = volume.open_root_dir()?;
-        for seg in path.split('/').filter(|s| !s.is_empty()) {
-            let next = dir.open_dir(seg)?;
-            dir = next;
-        }
-        Ok(dir.directory_entry_exists(name))
+        Ok(self.entry_kind_at_path(path, name)?.is_some())
     }
 
     /// Writes a bounded chunk to `(path, filename)`, truncating on the first chunk (`truncate = true`)
@@ -1524,14 +2028,14 @@ impl StorageManager {
         let file = ether.open_file_in_dir("CONFIG.CFG", Mode::ReadOnly)?;
 
         let mut buf = [0u8; 256];
-        let mut text: String<512> = String::new();
-        while !file.is_eof() && text.len() < 512 {
+        let mut text: String<768> = String::new();
+        while !file.is_eof() && text.len() < 768 {
             let n = file.read(&mut buf)?;
             if n == 0 {
                 break;
             }
             for &b in &buf[..n] {
-                if text.len() >= 512 {
+                if text.len() >= 768 {
                     break;
                 }
                 if b.is_ascii() {
@@ -1708,12 +2212,15 @@ impl StorageManager {
             browser.push_filtered("..", true, 0, "*");
         }
 
-        let mut name_buf: String<64> = String::new();
-        dir.iterate_dir(|entry| {
+        let mut name_buf: String<16> = String::new();
+        let mut lfn_storage = [0u8; 128];
+        let mut lfn_buf = LfnBuffer::new(&mut lfn_storage);
+        dir.iterate_dir_lfn(&mut lfn_buf, |entry, lfn_opt| {
             name_buf.clear();
             let _ = write!(name_buf, "{}", entry.name);
-            browser.push_filtered(
+            browser.push_filtered_lfn(
                 name_buf.as_str(),
+                lfn_opt,
                 entry.attributes.is_directory(),
                 entry.size,
                 "*",
@@ -2046,24 +2553,78 @@ mod tests {
 
     #[test]
     fn device_config_roundtrip_and_corrupt_fallback() {
-        let cfg = DeviceConfig {
+        let mut cfg = DeviceConfig {
             display_brightness: DisplayBrightness::Pct40,
             led_color: LedColor::Amber,
             led_brightness: LedBrightness::Pct75,
             rf_freq_mhz_x100: 86835,
             wifi_hop_all: true,
+            wifi_sta_ssid: String::try_from("HomeLab_5G").unwrap(),
+            wifi_sta_pass: String::try_from("Hunter2Pass!").unwrap(),
+            wifi_sta_profiles: [
+                WifiStaProfile {
+                    ssid: String::try_from("OfficeNet").unwrap(),
+                    pass: String::try_from("OfficePass123").unwrap(),
+                },
+                WifiStaProfile {
+                    ssid: String::try_from("HotspotPhone").unwrap(),
+                    pass: String::try_from("MobileKey99").unwrap(),
+                },
+            ],
+            keymap: KeymapLayout::Tr,
+            volume: 85,
+            boot_app: BootApp::WifiScan,
+            theme: UiTheme::DarkAmber,
+            rotation: ScreenRotation::Deg180,
+            screen_timeout_s: ScreenTimeout::Sec30,
         };
         let text = format_config_text(&cfg);
         assert_eq!(parse_config_text(text.as_str()), cfg);
 
+        // Verify Never (0s) timeout & DE keymap roundtrip
+        cfg.screen_timeout_s = ScreenTimeout::Never;
+        cfg.keymap = KeymapLayout::De;
+        cfg.theme = UiTheme::MatrixGreen;
+        assert_eq!(parse_config_text(format_config_text(&cfg).as_str()), cfg);
+
         // Partial/corrupt file falls back cleanly to defaults for invalid fields
-        let corrupt = "# comment\ndisplay_brightness=99\nled_color=Purple\nrf_freq_x100=12345\nwifi_hop_all=true\n";
+        let corrupt = "# comment\ndisplay_brightness=99\nled_color=Purple\nrf_freq_x100=12345\nwifi_hop_all=true\nrotation=90\nvolume=250\nscreen_timeout_s=999\n";
         let parsed = parse_config_text(corrupt);
         assert_eq!(parsed.display_brightness, DisplayBrightness::Pct80);
         assert_eq!(parsed.led_color, LedColor::Purple);
         assert_eq!(parsed.led_brightness, LedBrightness::Pct25);
         assert_eq!(parsed.rf_freq_mhz_x100, 43392);
         assert!(parsed.wifi_hop_all);
+        assert_eq!(parsed.rotation, ScreenRotation::Deg0);
+        assert_eq!(parsed.volume, 70);
+        assert_eq!(parsed.screen_timeout_s, ScreenTimeout::Sec60);
+        assert_eq!(parsed.keymap, KeymapLayout::Us);
+        assert_eq!(parsed.boot_app, BootApp::Menu);
+        assert_eq!(parsed.theme, UiTheme::CyberCyan);
+    }
+
+    #[test]
+    fn viewer_text_wrap_and_hex_ascii_paging() {
+        let sample = b"Hello World!\nSecond line that wraps across columns.\n\x00\xFFBin";
+        // Wrap at 16 columns, 3 visible rows per page
+        let (p0, total_lines) = format_viewer_text_page(sample, 0, 16, 3);
+        assert_eq!(total_lines, 5);
+        assert_eq!(p0.len(), 3);
+        assert_eq!(p0[0].as_str(), "Hello World!");
+        assert_eq!(p0[1].as_str(), "Second line that");
+        assert_eq!(p0[2].as_str(), " wraps across co");
+
+        let (p1, _) = format_viewer_text_page(sample, 3, 16, 3);
+        assert_eq!(p1.len(), 2);
+        assert_eq!(p1[0].as_str(), "lumns.");
+        assert_eq!(p1[1].as_str(), "..Bin");
+
+        // Hex + ASCII paging (8 bytes per row)
+        let (h0, total_hex) = format_viewer_hex_page(b"ABCDEFGH\x01\x02Z", 0x0100, 0, 2);
+        assert_eq!(total_hex, 2);
+        assert_eq!(h0.len(), 2);
+        assert_eq!(h0[0].as_str(), "0100: 41 42 43 44 45 46 47 48 |ABCDEFGH");
+        assert_eq!(h0[1].as_str(), "0108: 01 02 5A                |..Z");
     }
 
     #[test]

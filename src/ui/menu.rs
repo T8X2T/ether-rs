@@ -70,6 +70,12 @@ pub enum MenuAction {
     FilesSdInfo,
     ConfigBatteryPmic,
     ConfigDisplayBrightness,
+    ConfigTheme,
+    ConfigRotation,
+    ConfigScreenTimeout,
+    ConfigBootApp,
+    ConfigKeymap,
+    ConfigVolume,
     ConfigOtgBoost,
     ConfigLedColor,
     ConfigLedBrightness,
@@ -112,7 +118,7 @@ impl<const N: usize> OptionList<N> {
     }
 }
 
-pub fn build_menu(id: MenuId) -> OptionList<12> {
+pub fn build_menu(id: MenuId) -> OptionList<16> {
     let mut list = OptionList::new(id.title());
     match id {
         MenuId::Root => {
@@ -177,6 +183,12 @@ pub fn build_menu(id: MenuId) -> OptionList<12> {
         MenuId::Config => {
             list.push("Battery & PMIC", MenuAction::ConfigBatteryPmic)
                 .push("Display Brightness", MenuAction::ConfigDisplayBrightness)
+                .push("UI Theme", MenuAction::ConfigTheme)
+                .push("Screen Rotation", MenuAction::ConfigRotation)
+                .push("Screen Timeout", MenuAction::ConfigScreenTimeout)
+                .push("Boot App", MenuAction::ConfigBootApp)
+                .push("Keymap Layout", MenuAction::ConfigKeymap)
+                .push("Audio Volume", MenuAction::ConfigVolume)
                 .push("USB 5V OTG Boost", MenuAction::ConfigOtgBoost)
                 .push("LED Color", MenuAction::ConfigLedColor)
                 .push("LED Brightness", MenuAction::ConfigLedBrightness)
@@ -189,7 +201,7 @@ pub fn build_menu(id: MenuId) -> OptionList<12> {
 
 pub struct MenuNavigator {
     pub current: MenuId,
-    pub list: OptionList<12>,
+    pub list: OptionList<16>,
     pub selected: usize,
     pub stack: Vec<(MenuId, usize), 4>,
 }
@@ -255,6 +267,18 @@ mod tests {
 
         nav.move_by(1);
         assert_eq!(nav.selected_item().label, "Display Brightness");
+        nav.move_by(1);
+        assert_eq!(nav.selected_item().label, "UI Theme");
+        nav.move_by(1);
+        assert_eq!(nav.selected_item().label, "Screen Rotation");
+        nav.move_by(1);
+        assert_eq!(nav.selected_item().label, "Screen Timeout");
+        nav.move_by(1);
+        assert_eq!(nav.selected_item().label, "Boot App");
+        nav.move_by(1);
+        assert_eq!(nav.selected_item().label, "Keymap Layout");
+        nav.move_by(1);
+        assert_eq!(nav.selected_item().label, "Audio Volume");
         nav.move_by(1);
         assert_eq!(nav.selected_item().label, "USB 5V OTG Boost");
         nav.move_by(1);

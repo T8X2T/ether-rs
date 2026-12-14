@@ -1,5 +1,5 @@
 use crate::hal::{
-    display::DisplayBrightness,
+    display::{DisplayBrightness, ScreenRotation},
     led::{LedBrightness, LedColor},
 };
 #[cfg(target_arch = "xtensa")]
@@ -20,11 +20,16 @@ use crate::modules::rf::protocols::somfy_cmd_name;
 #[cfg(target_arch = "xtensa")]
 use crate::storage::sd_browser::matches_ext;
 use crate::storage::{
-    flipper_fs::FilePreview,
+    flipper_fs::{BootApp, FilePreview, KeymapLayout, ScreenTimeout, UiTheme},
     sd_browser::{
         DirEntry, DirPage, EtherFolder, format_capacity_label, is_valid_dir_name,
         is_valid_fat_name, pop_path_segment, push_path_segment,
     },
+};
+#[cfg(target_arch = "xtensa")]
+use crate::storage::{
+    flipper_fs::{format_viewer_hex_page, format_viewer_text_page},
+    sd_browser::format_lfn_display,
 };
 #[cfg(target_arch = "xtensa")]
 use crate::hal::display::{SCREEN_HEIGHT, SCREEN_WIDTH, STRIP_HEIGHT, St7789};
@@ -61,6 +66,7 @@ pub enum ActiveView {
     UsbDucky,
     FileBrowser(EtherFolder),
     FilePreview,
+    FileViewer,
     FileActions,
     ConfirmDelete,
     TextInput,
@@ -177,8 +183,20 @@ pub enum TextInputMode {
     Rename,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipboardEntry {
+    pub src_path: String<128>,
+    pub src_name: String<64>,
+    pub is_dir: bool,
+    pub is_move: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileActionItem {
+    ViewTextHex,
+    Copy,
+    Move,
+    Paste,
     Mkdir,
     Rename,
     Delete,
@@ -189,6 +207,10 @@ impl FileActionItem {
     #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
     pub const fn label(self) -> &'static str {
         match self {
+            Self::ViewTextHex => "View Text / Hex",
+            Self::Copy => "Copy Entry",
+            Self::Move => "Move (Cut) Entry",
+            Self::Paste => "Paste Here",
             Self::Mkdir => "New Folder (Mkdir)",
             Self::Rename => "Rename File",
             Self::Delete => "Delete Entry",
@@ -269,7 +291,14 @@ pub struct DashboardState {
     pub file_preview: FilePreview,
     pub file_action_selected: usize,
     pub file_action_target: String<64>,
+    pub file_action_display: String<64>,
     pub file_action_is_dir: bool,
+    pub clipboard: Option<ClipboardEntry>,
+    pub viewer_hex_mode: bool,
+    pub viewer_scroll: usize,
+    pub viewer_window_offset: u32,
+    pub viewer_total_size: u32,
+    pub lfn_marquee_tick: usize,
     pub confirm_delete_yes: bool,
     pub text_input_mode: TextInputMode,
     pub text_input_buf: String<16>,
@@ -300,6 +329,12 @@ pub struct DashboardState {
     pub battery_charging: bool,
     pub sd_mounted: bool,
     pub display_brightness: DisplayBrightness,
+    pub theme: UiTheme,
+    pub rotation: ScreenRotation,
+    pub screen_timeout_s: ScreenTimeout,
+    pub boot_app: BootApp,
+    pub keymap: KeymapLayout,
+    pub volume: u8,
     pub otg_boost: bool,
     pub led_color: LedColor,
     pub led_brightness: LedBrightness,
@@ -387,7 +422,14 @@ impl DashboardState {
             file_preview: FilePreview::empty(EtherFolder::SubGhz, ""),
             file_action_selected: 0,
             file_action_target: String::new(),
+            file_action_display: String::new(),
             file_action_is_dir: false,
+            clipboard: None,
+            viewer_hex_mode: false,
+            viewer_scroll: 0,
+            viewer_window_offset: 0,
+            viewer_total_size: 0,
+            lfn_marquee_tick: 0,
             confirm_delete_yes: false,
             text_input_mode: TextInputMode::Mkdir,
             text_input_buf: String::new(),
@@ -418,6 +460,12 @@ impl DashboardState {
             battery_charging: false,
             sd_mounted: false,
             display_brightness: DisplayBrightness::Pct80,
+            theme: UiTheme::CyberCyan,
+            rotation: ScreenRotation::Deg0,
+            screen_timeout_s: ScreenTimeout::Sec60,
+            boot_app: BootApp::Menu,
+            keymap: KeymapLayout::Us,
+            volume: 70,
             otg_boost: false,
             led_color: LedColor::Teal,
             led_brightness: LedBrightness::Pct25,
@@ -535,6 +583,12 @@ impl DashboardState {
             }
             ActiveView::FileBrowser(_) => {
                 wrap_index(&mut self.dir_selected, self.dir_page.entries.len(), delta);
+                self.lfn_marquee_tick = 0;
+                self.dirty_body = true;
+            }
+            ActiveView::FileViewer => {
+                let next = (self.viewer_scroll as isize + delta as isize).max(0) as usize;
+                self.viewer_scroll = next;
                 self.dirty_body = true;
             }
             ActiveView::FileActions => {
@@ -921,6 +975,38 @@ impl DashboardState {
                 self.dirty_body = true;
                 Some(entry.action)
             }
+            MenuAction::ConfigTheme => {
+                self.theme = self.theme.next();
+                self.dirty_status = true;
+                self.dirty_body = true;
+                Some(entry.action)
+            }
+            MenuAction::ConfigRotation => {
+                self.rotation = self.rotation.next();
+                self.dirty_status = true;
+                self.dirty_body = true;
+                Some(entry.action)
+            }
+            MenuAction::ConfigScreenTimeout => {
+                self.screen_timeout_s = self.screen_timeout_s.next();
+                self.dirty_body = true;
+                Some(entry.action)
+            }
+            MenuAction::ConfigBootApp => {
+                self.boot_app = self.boot_app.next();
+                self.dirty_body = true;
+                Some(entry.action)
+            }
+            MenuAction::ConfigKeymap => {
+                self.keymap = self.keymap.next();
+                self.dirty_body = true;
+                Some(entry.action)
+            }
+            MenuAction::ConfigVolume => {
+                self.volume = if self.volume >= 100 { 0 } else { (self.volume + 10).min(100) };
+                self.dirty_body = true;
+                Some(entry.action)
+            }
             MenuAction::ConfigOtgBoost => {
                 self.otg_boost = !self.otg_boost;
                 self.dirty_body = true;
@@ -1039,12 +1125,22 @@ impl DashboardState {
         true
     }
 
-    pub fn available_file_actions(&self) -> Vec<FileActionItem, 4> {
-        let mut items: Vec<FileActionItem, 4> = Vec::new();
-        let _ = items.push(FileActionItem::Mkdir);
+    pub fn available_file_actions(&self) -> Vec<FileActionItem, 8> {
+        let mut items: Vec<FileActionItem, 8> = Vec::new();
         let has_target = !self.file_action_target.is_empty()
             && self.file_action_target.as_str() != "."
             && self.file_action_target.as_str() != "..";
+        if has_target && !self.file_action_is_dir {
+            let _ = items.push(FileActionItem::ViewTextHex);
+        }
+        if has_target {
+            let _ = items.push(FileActionItem::Copy);
+            let _ = items.push(FileActionItem::Move);
+        }
+        if self.clipboard.is_some() {
+            let _ = items.push(FileActionItem::Paste);
+        }
+        let _ = items.push(FileActionItem::Mkdir);
         if has_target && !self.file_action_is_dir {
             let _ = items.push(FileActionItem::Rename);
             let _ = items.push(FileActionItem::Delete);
@@ -1056,13 +1152,41 @@ impl DashboardState {
     }
 
     pub fn open_file_actions(&mut self, target: &str, is_dir: bool) {
+        self.open_file_actions_with_display(target, target, is_dir);
+    }
+
+    pub fn open_file_actions_with_display(
+        &mut self,
+        short_target: &str,
+        display_name: &str,
+        is_dir: bool,
+    ) {
         self.file_action_target.clear();
-        let _ = self.file_action_target.push_str(target);
+        let _ = self.file_action_target.push_str(short_target);
+        self.file_action_display.clear();
+        let _ = self.file_action_display.push_str(display_name);
         self.file_action_is_dir = is_dir;
         self.file_action_selected = 0;
         self.active_view = ActiveView::FileActions;
         self.active_title = "File Actions";
         self.dirty_status = true;
+        self.dirty_body = true;
+    }
+
+    pub fn open_file_viewer(&mut self, total_size: u32) {
+        self.viewer_hex_mode = false;
+        self.viewer_scroll = 0;
+        self.viewer_window_offset = 0;
+        self.viewer_total_size = total_size;
+        self.active_view = ActiveView::FileViewer;
+        self.active_title = "Text / Hex View";
+        self.dirty_status = true;
+        self.dirty_body = true;
+    }
+
+    pub fn toggle_viewer_mode(&mut self) {
+        self.viewer_hex_mode = !self.viewer_hex_mode;
+        self.viewer_scroll = 0;
         self.dirty_body = true;
     }
 
@@ -1293,6 +1417,14 @@ impl DashboardState {
             self.dirty_body = true;
             return true;
         }
+        if self.active_view == ActiveView::FileViewer {
+            let folder = self.dir_page.folder;
+            self.active_view = ActiveView::FileBrowser(folder);
+            self.active_title = "SD Explorer";
+            self.dirty_status = true;
+            self.dirty_body = true;
+            return true;
+        }
         if matches!(
             self.active_view,
             ActiveView::FilePreview
@@ -1348,15 +1480,18 @@ impl DashboardState {
             display.begin_strip(y, bg);
             if self.active_view == ActiveView::SubGhzWaterfall {
                 let wf_guard = crate::modules::rf::waterfall::WATERFALL_STATE.lock().await;
-                self.draw_frame(display, y, wf_guard.as_ref(), None);
+                self.draw_frame(display, y, wf_guard.as_ref(), None, None);
             } else if matches!(
                 self.active_view,
                 ActiveView::NfcLive | ActiveView::NfcInspector
             ) {
                 let nfc_guard = crate::sys::staging::NFC_SAVE_STAGING.lock().await;
-                self.draw_frame(display, y, None, nfc_guard.as_ref());
+                self.draw_frame(display, y, None, nfc_guard.as_ref(), None);
+            } else if self.active_view == ActiveView::FileViewer {
+                let vw_guard = crate::sys::staging::FILE_VIEWER_STAGING.lock().await;
+                self.draw_frame(display, y, None, None, vw_guard.as_ref());
             } else {
-                self.draw_frame(display, y, None, None);
+                self.draw_frame(display, y, None, None, None);
             }
             display.flush_strip().await;
             y += STRIP_HEIGHT;
@@ -1373,12 +1508,14 @@ impl DashboardState {
         strip_y: u16,
         waterfall: Option<&crate::modules::rf::waterfall::PsramWaterfall>,
         nfc_dump: Option<&crate::modules::nfc::protocols::NfcDump>,
+        viewer_win: Option<&crate::storage::flipper_fs::FileViewerWindow>,
     ) {
-        let pri = Rgb565::new(0x0F, 0x3E, 0x1F);
+        let ((pr, pg, pb), (dr, dg, db), (ar, ag, ab)) = self.theme.palette_rgb565();
+        let pri = Rgb565::new(pr, pg, pb);
         let sec = Rgb565::WHITE;
-        let dim = Rgb565::new(0x08, 0x10, 0x08);
+        let dim = Rgb565::new(dr, dg, db);
         let warn = Rgb565::RED;
-        let chg = Rgb565::YELLOW;
+        let chg = Rgb565::new(ar, ag, ab);
 
         let text_pri = MonoTextStyle::new(&FONT_6X10, pri);
         let text_sec = MonoTextStyle::new(&FONT_6X10, sec);
@@ -2481,7 +2618,8 @@ impl DashboardState {
                     {
                         let y = 54 + ((idx - start) as i32 * 22);
                         let rect = Rectangle::new(Point::new(8, y - 12), Size::new(304, 18));
-                        let st = if idx == self.dir_selected {
+                        let is_sel = idx == self.dir_selected;
+                        let st = if is_sel {
                             let _ = rect
                                 .into_styled(PrimitiveStyle::with_fill(pri))
                                 .draw(display);
@@ -2489,11 +2627,20 @@ impl DashboardState {
                         } else {
                             text_sec
                         };
-                        let mut line: String<52> = String::new();
+                        let mut disp_nm: String<40> = String::new();
+                        let max_cols = if item.is_dir { 38 } else { 32 };
+                        format_lfn_display(
+                            item.display_name(),
+                            max_cols,
+                            is_sel,
+                            self.lfn_marquee_tick,
+                            &mut disp_nm,
+                        );
+                        let mut line: String<56> = String::new();
                         if item.is_dir {
-                            let _ = write!(line, "[DIR] {}", item.name);
+                            let _ = write!(line, "[DIR] {}", disp_nm);
                         } else {
-                            let _ = write!(line, "{} ({}B)", item.name, item.size_bytes);
+                            let _ = write!(line, "{} ({}B)", disp_nm, item.size_bytes);
                         }
                         let _ = Text::new(&line, Point::new(12, y), st).draw(display);
                     }
@@ -2510,13 +2657,26 @@ impl DashboardState {
                 if self.file_action_target.is_empty() {
                     let _ = write!(hdr, "Dir: {}", self.dir_path);
                 } else {
-                    let _ = write!(hdr, "Target: {}", self.file_action_target);
+                    let mut disp_nm: String<36> = String::new();
+                    let label_src = if self.file_action_display.is_empty() {
+                        self.file_action_target.as_str()
+                    } else {
+                        self.file_action_display.as_str()
+                    };
+                    format_lfn_display(label_src, 34, false, 0, &mut disp_nm);
+                    let _ = write!(hdr, "Target: {}", disp_nm);
                 }
                 let _ = Text::new(&hdr, Point::new(10, 36), text_pri).draw(display);
 
                 let actions = self.available_file_actions();
-                for (idx, act) in actions.iter().enumerate() {
-                    let y = 56 + (idx as i32 * 22);
+                const VIS_ACT: usize = 4;
+                let start = if self.file_action_selected >= VIS_ACT {
+                    self.file_action_selected + 1 - VIS_ACT
+                } else {
+                    0
+                };
+                for (idx, act) in actions.iter().enumerate().skip(start).take(VIS_ACT) {
+                    let y = 56 + ((idx - start) as i32 * 22);
                     let rect = Rectangle::new(Point::new(8, y - 12), Size::new(304, 18));
                     let st = if idx == self.file_action_selected {
                         let _ = rect
@@ -2532,6 +2692,47 @@ impl DashboardState {
                 }
                 let _ = Text::new("[ENC: Pick  SEL: Run  BACK: Cancel]", Point::new(10, 152), text_sec)
                     .draw(display);
+            }
+            ActiveView::FileViewer => {
+                if let Some(win) = viewer_win {
+                    let mut disp_nm: String<28> = String::new();
+                    format_lfn_display(win.name.as_str(), 24, false, 0, &mut disp_nm);
+                    let mode_lbl = if self.viewer_hex_mode { "HEX" } else { "TEXT" };
+                    let mut hdr: String<52> = String::new();
+                    let _ = write!(
+                        hdr,
+                        "[{}] {} (@{}/{}B)",
+                        mode_lbl, disp_nm, win.window_offset, win.total_size
+                    );
+                    let _ = Text::new(&hdr, Point::new(6, 35), text_pri).draw(display);
+
+                    const ROWS: usize = 6;
+                    let (lines, total_rows) = if self.viewer_hex_mode {
+                        format_viewer_hex_page(
+                            win.slice(),
+                            win.window_offset,
+                            self.viewer_scroll,
+                            ROWS,
+                        )
+                    } else {
+                        format_viewer_text_page(win.slice(), self.viewer_scroll, 48, ROWS)
+                    };
+                    for (i, line) in lines.iter().enumerate() {
+                        let y = 52 + (i as i32) * 16;
+                        let _ = Text::new(line.as_str(), Point::new(6, y), text_sec).draw(display);
+                    }
+                    let mut foot: String<52> = String::new();
+                    let _ = write!(
+                        foot,
+                        "Row {}/{}  [ENC:Scroll SEL:Mode BACK:Exit]",
+                        (self.viewer_scroll + 1).min(total_rows.max(1)),
+                        total_rows.max(1)
+                    );
+                    let _ = Text::new(&foot, Point::new(6, 158), text_chg).draw(display);
+                } else {
+                    let _ = Text::new("Loading file window...", Point::new(12, 84), text_sec)
+                        .draw(display);
+                }
             }
             ActiveView::ConfirmDelete => {
                 let mut msg: String<52> = String::new();
@@ -2700,15 +2901,17 @@ impl DashboardState {
                         }
                     }
                     let footer = if matches_ext(self.file_preview.name.as_str(), "SUB") {
-                        "[SEL: TX RF  BACK: Dir]"
+                        "[SEL: TX RF  HOLD: Actions  BACK: Dir]"
                     } else if matches_ext(self.file_preview.name.as_str(), "IR") {
-                        "[SEL: TX IR  BACK: Dir]"
+                        "[SEL: TX IR  HOLD: Actions  BACK: Dir]"
                     } else if matches_ext(self.file_preview.name.as_str(), "NFC") {
                         "[SEL: Write  HOLD: Emulate  BACK: Dir]"
-                    } else if matches_ext(self.file_preview.name.as_str(), "TXT") {
-                        "[SEL: Run HID  BACK: Dir]"
+                    } else if matches_ext(self.file_preview.name.as_str(), "TXT")
+                        && self.dir_path.as_str().contains("scripts")
+                    {
+                        "[SEL: Run HID  HOLD: Actions  BACK: Dir]"
                     } else {
-                        "[BACK: Dir]"
+                        "[SEL: Text/Hex  HOLD: Actions  BACK: Dir]"
                     };
                     let _ = Text::new(footer, Point::new(10, 152), text_chg).draw(display);
                 }
@@ -2749,26 +2952,34 @@ impl DashboardState {
                 let _ = Text::new(chg_str, Point::new(14, 114), text_chg).draw(display);
             }
             ActiveView::DeviceInfo => {
-                let _ = Text::new("Board : LilyGO T-Embed CC1101", Point::new(14, 44), text_pri)
+                let _ = Text::new("Board : LilyGO T-Embed CC1101", Point::new(14, 42), text_pri)
                     .draw(display);
-                let _ = Text::new("MCU   : ESP32-S3 | ST7789 320x170", Point::new(14, 66), text_sec)
-                    .draw(display);
-                let mut led_line: String<40> = String::new();
+                let mut ui_line: String<48> = String::new();
                 let _ = write!(
-                    led_line,
-                    "LED   : {} @ {} (GPIO14)",
-                    self.led_color.label(),
-                    self.led_brightness.label()
+                    ui_line,
+                    "UI    : {} {} TO:{}",
+                    self.theme.label(),
+                    self.rotation.label(),
+                    self.screen_timeout_s.label()
                 );
-                let _ = Text::new(&led_line, Point::new(14, 88), text_sec).draw(display);
+                let _ = Text::new(&ui_line, Point::new(14, 64), text_sec).draw(display);
+                let mut cfg_line: String<48> = String::new();
+                let _ = write!(
+                    cfg_line,
+                    "Cfg   : Boot:{} KB:{} Vol:{}%",
+                    self.boot_app.label(),
+                    self.keymap.label(),
+                    self.volume
+                );
+                let _ = Text::new(&cfg_line, Point::new(14, 86), text_sec).draw(display);
                 let mut io_line: String<44> = String::new();
                 let _ = write!(
                     io_line,
                     "Input : {} (ticks: {})",
                     self.last_input_label, self.encoder_ticks
                 );
-                let _ = Text::new(&io_line, Point::new(14, 110), text_chg).draw(display);
-                let _ = Text::new("Power : GPIO15 HOLD | GPIO6 Sleep", Point::new(14, 134), text_sec)
+                let _ = Text::new(&io_line, Point::new(14, 108), text_chg).draw(display);
+                let _ = Text::new("Power : GPIO15 HOLD | GPIO6 Sleep", Point::new(14, 132), text_sec)
                     .draw(display);
             }
         }
@@ -3079,17 +3290,51 @@ mod tests {
         assert!(dash.back());
         assert_eq!(dash.active_view, ActiveView::BleLive { advert_mode: false });
 
-        // File actions + ConfirmDelete + TextInput
+        // File actions + Copy/Move/Paste + ConfirmDelete + TextInput
         dash.enter_file_browser(EtherFolder::SubGhz, "/ether/subghz", "Files");
         dash.open_file_actions("CAP001.SUB", false);
         assert_eq!(dash.active_view, ActiveView::FileActions);
         let acts = dash.available_file_actions();
-        assert_eq!(acts.as_slice(), &[FileActionItem::Mkdir, FileActionItem::Rename, FileActionItem::Delete]);
+        assert_eq!(
+            acts.as_slice(),
+            &[
+                FileActionItem::ViewTextHex,
+                FileActionItem::Copy,
+                FileActionItem::Move,
+                FileActionItem::Mkdir,
+                FileActionItem::Rename,
+                FileActionItem::Delete,
+            ]
+        );
 
-        // Directory actions hide Rename and Delete
+        // Directory actions allow Copy/Move/Mkdir (+ Paste when clipboard set) and hide Rename/Delete/ViewTextHex
+        dash.clipboard = Some(ClipboardEntry {
+            src_path: String::try_from("/ether/subghz").unwrap(),
+            src_name: String::try_from("CAP001.SUB").unwrap(),
+            is_dir: false,
+            is_move: false,
+        });
         dash.open_file_actions("subghz", true);
-        assert_eq!(dash.available_file_actions().as_slice(), &[FileActionItem::Mkdir]);
+        assert_eq!(
+            dash.available_file_actions().as_slice(),
+            &[
+                FileActionItem::Copy,
+                FileActionItem::Move,
+                FileActionItem::Paste,
+                FileActionItem::Mkdir,
+            ]
+        );
+        dash.clipboard = None;
         dash.open_file_actions("CAP001.SUB", false);
+
+        // Text/Hex viewer mode toggle
+        dash.open_file_viewer(128);
+        assert_eq!(dash.active_view, ActiveView::FileViewer);
+        assert!(!dash.viewer_hex_mode);
+        dash.toggle_viewer_mode();
+        assert!(dash.viewer_hex_mode);
+        assert!(dash.back());
+        assert_eq!(dash.active_view, ActiveView::FileBrowser(EtherFolder::SubGhz));
 
         dash.open_confirm_delete();
         assert!(!dash.confirm_delete_yes);

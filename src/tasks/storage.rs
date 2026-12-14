@@ -21,13 +21,17 @@ use crate::{
     },
     storage::{
         flipper_fs::{
-            DeviceConfig, FilePreview, IrSignalFile, MAX_CUSTOM_MIFARE_KEYS, StorageError,
-            StorageManager, SubGhzRawFile, build_preview_from_text, folder_for_path_and_name,
-            format_ir_raw_header, format_nfc_block, format_nfc_header, format_nfc_page,
-            format_nfc_srix_block, format_sub_raw_chunk, format_sub_raw_header, parse_ir_line,
-            parse_mifare_keys_dic, parse_nfc_line, parse_sub_line,
+            DeviceConfig, FilePreview, FileViewerWindow, IrSignalFile, MAX_CUSTOM_MIFARE_KEYS,
+            StorageError, StorageManager, SubGhzRawFile, VIEWER_WINDOW_BYTES,
+            build_preview_from_text, folder_for_path_and_name, format_ir_raw_header,
+            format_nfc_block, format_nfc_header, format_nfc_page, format_nfc_srix_block,
+            format_sub_raw_chunk, format_sub_raw_header, parse_ir_line, parse_mifare_keys_dic,
+            parse_nfc_line, parse_sub_line,
         },
-        sd_browser::{DirPage, EtherFolder, is_valid_fat_name},
+        sd_browser::{
+            DirPage, EtherFolder, derive_short_83_name, is_valid_dir_name, is_valid_fat_name,
+            push_path_segment,
+        },
     },
     sys::{
         bus::{
@@ -38,8 +42,9 @@ use crate::{
             UsbCommand, WEBUI_SD_REQ, WEBUI_SD_RESP, WebUiSdRequest, WebUiSdResponse,
         },
         staging::{
-            DIR_PAGE_STAGING, FILE_PREVIEW_STAGING, IR_RAW_STAGING, NFC_CUSTOM_KEYS,
-            NFC_SAVE_STAGING, RF_TX_STAGING, SUB_SAVE_STAGING, WEBUI_DIR_STAGING, WEBUI_SD_BUF,
+            DEVICE_CONFIG_STAGING, DIR_PAGE_STAGING, FILE_PREVIEW_STAGING, FILE_VIEWER_STAGING,
+            IR_RAW_STAGING, NFC_CUSTOM_KEYS, NFC_SAVE_STAGING, RF_TX_STAGING, SUB_SAVE_STAGING,
+            WEBUI_DIR_STAGING, WEBUI_SD_BUF,
         },
     },
 };
@@ -204,6 +209,61 @@ async fn inspect_path_chunked(
         size_bytes,
         text.as_str(),
     ))
+}
+
+/// Loads up to `VIEWER_WINDOW_BYTES` (2 KiB) at `window_offset` into `FILE_VIEWER_STAGING` in 512 B chunks.
+async fn load_viewer_window_chunked(
+    storage: &mut StorageManager,
+    spi_bus: &'static SharedSpiBus,
+    path: &str,
+    filename: &str,
+    window_offset: u32,
+) -> Result<(), StorageError> {
+    let total_size = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+        storage.file_length_at_path(path, filename)
+    })
+    .await?;
+
+    let clamped_off = if total_size == 0 {
+        0
+    } else {
+        window_offset.min(total_size.saturating_sub(1))
+    };
+
+    {
+        let mut slot = FILE_VIEWER_STAGING.lock().await;
+        let win = slot.get_or_insert_with(FileViewerWindow::empty);
+        win.path.clear();
+        let _ = win.path.push_str(path);
+        win.name.clear();
+        let _ = win.name.push_str(filename);
+        win.window_offset = clamped_off;
+        win.total_size = total_size;
+        win.len = 0;
+    }
+
+    let mut read_total = 0usize;
+    let mut chunk = [0u8; SD_CHUNK_BYTES];
+    while read_total < VIEWER_WINDOW_BYTES {
+        let want = (VIEWER_WINDOW_BYTES - read_total).min(SD_CHUNK_BYTES);
+        let off = clamped_off.saturating_add(read_total as u32);
+        let (n, eof) = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+            storage.read_file_chunk_at_offset(path, filename, off, &mut chunk[..want])
+        })
+        .await?;
+        if n > 0 {
+            let mut slot = FILE_VIEWER_STAGING.lock().await;
+            if let Some(win) = slot.as_mut() {
+                win.buf[read_total..read_total + n].copy_from_slice(&chunk[..n]);
+                read_total += n;
+                win.len = read_total;
+            }
+        }
+        if eof || n == 0 {
+            break;
+        }
+    }
+    Ok(())
 }
 
 async fn load_sub_chunked(
@@ -607,6 +667,208 @@ async fn rename_file_chunked(
     Ok(())
 }
 
+async fn copy_single_file_chunked(
+    storage: &mut StorageManager,
+    spi_bus: &'static SharedSpiBus,
+    src_path: &str,
+    src_name: &str,
+    dst_path: &str,
+    dst_name: &str,
+) -> Result<(), StorageError> {
+    if !is_valid_fat_name(dst_name) {
+        return Err(StorageError::EndOfFile);
+    }
+    if src_path.trim_end_matches('/') == dst_path.trim_end_matches('/')
+        && src_name.eq_ignore_ascii_case(dst_name)
+    {
+        return Err(StorageError::FileAlreadyExists);
+    }
+    let exists = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+        storage.entry_exists_at_path(dst_path, dst_name)
+    })
+    .await?;
+    if exists {
+        return Err(StorageError::FileAlreadyExists);
+    }
+
+    let mut offset: u32 = 0;
+    let mut first = true;
+    let mut buf = [0u8; SD_CHUNK_BYTES];
+    loop {
+        let (n, eof) = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+            storage.read_file_chunk_at_offset(src_path, src_name, offset, &mut buf)
+        })
+        .await?;
+        offset = offset.saturating_add(n as u32);
+        if n > 0 || first {
+            sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+                storage.write_file_chunk_at_path(dst_path, dst_name, &buf[..n], first)
+            })
+            .await?;
+            first = false;
+        }
+        if eof {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Copies or moves a file or directory tree (iterative bounded stack of depth <= 8, 512 B chunks, zero heap).
+async fn copy_or_move_entry_chunked(
+    storage: &mut StorageManager,
+    spi_bus: &'static SharedSpiBus,
+    src_path: &str,
+    src_name: &str,
+    dst_path: &str,
+    dst_name_hint: &str,
+    is_move: bool,
+) -> Result<(), StorageError> {
+    let Some(is_dir) = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+        storage.entry_kind_at_path(src_path, src_name)
+    })
+    .await?
+    else {
+        return Err(StorageError::NotFound);
+    };
+
+    let mut dst_short: String<16> = String::new();
+    let raw_target = if dst_name_hint.is_empty() {
+        src_name
+    } else {
+        dst_name_hint
+    };
+    if derive_short_83_name(raw_target, is_dir, &mut dst_short).is_none() {
+        return Err(StorageError::EndOfFile);
+    }
+
+    if !is_dir {
+        // Auto-suffix `_C` when copying a file into the same folder under the same name
+        if !is_move
+            && src_path.trim_end_matches('/') == dst_path.trim_end_matches('/')
+            && src_name.eq_ignore_ascii_case(dst_short.as_str())
+        {
+            let (base, ext) = dst_short
+                .as_str()
+                .split_once('.')
+                .unwrap_or((dst_short.as_str(), ""));
+            let mut alt: String<16> = String::new();
+            for ch in base.chars().take(6) {
+                let _ = alt.push(ch);
+            }
+            let _ = alt.push_str("_C");
+            if !ext.is_empty() {
+                let _ = alt.push('.');
+                let _ = alt.push_str(ext);
+            }
+            dst_short = alt;
+        }
+        copy_single_file_chunked(
+            storage,
+            spi_bus,
+            src_path,
+            src_name,
+            dst_path,
+            dst_short.as_str(),
+        )
+        .await?;
+        if is_move {
+            sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+                storage.delete_entry(src_path, src_name)
+            })
+            .await?;
+        }
+        return Ok(());
+    }
+
+    // Directory copy / move: reject copying/moving a directory into itself or any descendant.
+    if !is_valid_dir_name(dst_short.as_str()) {
+        return Err(StorageError::EndOfFile);
+    }
+    let mut src_root_dir: String<128> = String::new();
+    let _ = src_root_dir.push_str(src_path);
+    push_path_segment(&mut src_root_dir, src_name);
+
+    let mut dst_root_dir: String<128> = String::new();
+    let _ = dst_root_dir.push_str(dst_path);
+    push_path_segment(&mut dst_root_dir, dst_short.as_str());
+
+    if dst_root_dir.as_str().eq_ignore_ascii_case(src_root_dir.as_str())
+        || (dst_root_dir.len() > src_root_dir.len()
+            && dst_root_dir.as_bytes()[..src_root_dir.len()]
+                .eq_ignore_ascii_case(src_root_dir.as_bytes())
+            && dst_root_dir.as_bytes()[src_root_dir.len()] == b'/')
+    {
+        return Err(StorageError::EndOfFile);
+    }
+
+    sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+        storage.make_dir(dst_path, dst_short.as_str())
+    })
+    .await?;
+
+    let mut work: Vec<(String<128>, String<128>), 8> = Vec::new();
+    let mut dirs_to_delete: Vec<(String<128>, String<16>), 8> = Vec::new();
+    let _ = work.push((src_root_dir, dst_root_dir));
+    if is_move {
+        let mut p: String<128> = String::new();
+        let _ = p.push_str(src_path);
+        let mut n: String<16> = String::new();
+        let _ = n.push_str(src_name);
+        let _ = dirs_to_delete.push((p, n));
+    }
+
+    while let Some((cur_src, cur_dst)) = work.pop() {
+        let children = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+            storage.list_raw_children(cur_src.as_str())
+        })
+        .await?;
+        for (child_name, child_is_dir) in children {
+            if child_is_dir {
+                sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+                    storage.make_dir(cur_dst.as_str(), child_name.as_str())
+                })
+                .await?;
+                let mut next_s = cur_src.clone();
+                push_path_segment(&mut next_s, child_name.as_str());
+                let mut next_d = cur_dst.clone();
+                push_path_segment(&mut next_d, child_name.as_str());
+                if is_move {
+                    let _ = dirs_to_delete.push((cur_src.clone(), child_name));
+                }
+                let _ = work.push((next_s, next_d));
+            } else {
+                copy_single_file_chunked(
+                    storage,
+                    spi_bus,
+                    cur_src.as_str(),
+                    child_name.as_str(),
+                    cur_dst.as_str(),
+                    child_name.as_str(),
+                )
+                .await?;
+                if is_move {
+                    sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+                        storage.delete_entry(cur_src.as_str(), child_name.as_str())
+                    })
+                    .await?;
+                }
+            }
+        }
+    }
+
+    if is_move {
+        // Delete source directories bottom-up
+        while let Some((parent_path, dir_name)) = dirs_to_delete.pop() {
+            sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+                storage.delete_entry(parent_path.as_str(), dir_name.as_str())
+            })
+            .await?;
+        }
+    }
+    Ok(())
+}
+
 fn is_sd_device_error(err: &StorageError) -> bool {
     matches!(err, StorageError::DeviceError(_))
 }
@@ -641,8 +903,13 @@ pub async fn storage_task(dev: SdCardDevice) {
         }
         SD_STATUS.signal(true);
         let _ = APP_EVENTS.try_send(AppEvent::SdCapacity(cap));
-        LED_CONFIG_READY.signal(cfg);
-        UI_CONFIG_READY.signal(cfg);
+        let led_pair = (cfg.led_color, cfg.led_brightness);
+        {
+            let mut slot = DEVICE_CONFIG_STAGING.lock().await;
+            *slot = Some(cfg);
+        }
+        LED_CONFIG_READY.signal(led_pair);
+        UI_CONFIG_READY.signal(());
     } else {
         println!("[sd] not mounted");
         {
@@ -652,8 +919,13 @@ pub async fn storage_task(dev: SdCardDevice) {
         }
         SD_STATUS.signal(false);
         let cfg = DeviceConfig::default();
-        LED_CONFIG_READY.signal(cfg);
-        UI_CONFIG_READY.signal(cfg);
+        let led_pair = (cfg.led_color, cfg.led_brightness);
+        {
+            let mut slot = DEVICE_CONFIG_STAGING.lock().await;
+            *slot = Some(cfg);
+        }
+        LED_CONFIG_READY.signal(led_pair);
+        UI_CONFIG_READY.signal(());
     }
 
     loop {
@@ -684,7 +956,11 @@ pub async fn storage_task(dev: SdCardDevice) {
                     }
                     SD_STATUS.signal(true);
                     let _ = APP_EVENTS.try_send(AppEvent::SdCapacity(cap));
-                    let _ = APP_EVENTS.try_send(AppEvent::ConfigLoaded(cfg));
+                    {
+                        let mut slot = DEVICE_CONFIG_STAGING.lock().await;
+                        *slot = Some(cfg);
+                    }
+                    let _ = APP_EVENTS.try_send(AppEvent::ConfigLoaded);
                 } else {
                     println!("[sd] refresh fail");
                     mark_sd_unmounted(&mut storage).await;
@@ -742,11 +1018,37 @@ pub async fn storage_task(dev: SdCardDevice) {
                     )
                     .await;
                 }
+                let _ = load_viewer_window_chunked(
+                    &mut storage,
+                    spi_bus,
+                    path.as_str(),
+                    filename.as_str(),
+                    0,
+                )
+                .await;
                 {
                     let mut slot = FILE_PREVIEW_STAGING.lock().await;
                     *slot = Some(preview);
                 }
                 let _ = APP_EVENTS.try_send(AppEvent::PreviewReady);
+            }
+            StorageCommand::LoadViewerWindow {
+                path,
+                filename,
+                offset,
+            } => {
+                if load_viewer_window_chunked(
+                    &mut storage,
+                    spi_bus,
+                    path.as_str(),
+                    filename.as_str(),
+                    offset,
+                )
+                .await
+                .is_ok()
+                {
+                    let _ = APP_EVENTS.try_send(AppEvent::ViewerReady);
+                }
             }
             StorageCommand::LoadSubForTx { path, filename } => {
                 if let Ok(sub) =
@@ -1070,8 +1372,78 @@ pub async fn storage_task(dev: SdCardDevice) {
                     "MKDIR ERR"
                 }));
             }
-            StorageCommand::SaveConfig(cfg) => {
-                let _ = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || storage.save_config(&cfg)).await;
+            StorageCommand::CopyEntry {
+                src_path,
+                src_name,
+                dst_path,
+                dst_name,
+                page,
+            } => {
+                let ok = copy_or_move_entry_chunked(
+                    &mut storage,
+                    spi_bus,
+                    src_path.as_str(),
+                    src_name.as_str(),
+                    dst_path.as_str(),
+                    dst_name.as_str(),
+                    false,
+                )
+                .await
+                .is_ok();
+                if let Ok(p) = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+                    storage.list_path(dst_path.as_str(), page, 16)
+                })
+                .await
+                {
+                    let mut slot = DIR_PAGE_STAGING.lock().await;
+                    *slot = Some(p);
+                }
+                let _ = APP_EVENTS.try_send(AppEvent::DirReady);
+                let _ = APP_EVENTS.try_send(AppEvent::SavedFile(if ok {
+                    "COPIED OK"
+                } else {
+                    "COPY ERR"
+                }));
+            }
+            StorageCommand::MoveEntry {
+                src_path,
+                src_name,
+                dst_path,
+                dst_name,
+                page,
+            } => {
+                let ok = copy_or_move_entry_chunked(
+                    &mut storage,
+                    spi_bus,
+                    src_path.as_str(),
+                    src_name.as_str(),
+                    dst_path.as_str(),
+                    dst_name.as_str(),
+                    true,
+                )
+                .await
+                .is_ok();
+                if let Ok(p) = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+                    storage.list_path(dst_path.as_str(), page, 16)
+                })
+                .await
+                {
+                    let mut slot = DIR_PAGE_STAGING.lock().await;
+                    *slot = Some(p);
+                }
+                let _ = APP_EVENTS.try_send(AppEvent::DirReady);
+                let _ = APP_EVENTS.try_send(AppEvent::SavedFile(if ok {
+                    "MOVED OK"
+                } else {
+                    "MOVE ERR"
+                }));
+            }
+            StorageCommand::SaveConfig => {
+                let cfg_opt = { DEVICE_CONFIG_STAGING.lock().await.clone() };
+                if let Some(cfg) = cfg_opt {
+                    let _ =
+                        sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || storage.save_config(&cfg)).await;
+                }
             }
         }
     }

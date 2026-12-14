@@ -6,7 +6,7 @@ use crate::{
         ir::rmt_ir::MAX_IR_TIMINGS, nfc::protocols::NfcDump, rf::rmt_subghz::MAX_PULSE_TIMINGS,
     },
     storage::{
-        flipper_fs::{FilePreview, MAX_CUSTOM_MIFARE_KEYS},
+        flipper_fs::{DeviceConfig, FilePreview, FileViewerWindow, MAX_CUSTOM_MIFARE_KEYS},
         sd_browser::DirPage,
     },
     ui::dashboard::DashboardState,
@@ -76,6 +76,8 @@ pub static DASHBOARD_STATE: StaticCell<DashboardState> = StaticCell::new();
 
 pub static DIR_PAGE_STAGING: StagingSlot<DirPage> = StagingSlot::new();
 pub static FILE_PREVIEW_STAGING: StagingSlot<FilePreview> = StagingSlot::new();
+pub static FILE_VIEWER_STAGING: StagingSlot<FileViewerWindow> = StagingSlot::new();
+pub static DEVICE_CONFIG_STAGING: StagingSlot<DeviceConfig> = StagingSlot::new();
 pub static RF_TX_STAGING: Mutex<CriticalSectionRawMutex, Vec<i32, MAX_PULSE_TIMINGS>> =
     Mutex::new(Vec::new());
 pub static SUB_SAVE_STAGING: Mutex<CriticalSectionRawMutex, Vec<i32, MAX_PULSE_TIMINGS>> =

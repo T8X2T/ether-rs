@@ -28,6 +28,52 @@ use crate::boards::active::{DISPLAY_X_OFFSET as X_OFFSET, DISPLAY_Y_OFFSET as Y_
 #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
 pub const STRIP_BUF_BYTES: usize = SCREEN_WIDTH as usize * STRIP_HEIGHT as usize * 2;
 
+/// Landscape screen orientation (`0°` normal or `180°` flipped).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenRotation {
+    Deg0,
+    Deg180,
+}
+
+impl ScreenRotation {
+    pub const fn degrees(self) -> u16 {
+        match self {
+            Self::Deg0 => 0,
+            Self::Deg180 => 180,
+        }
+    }
+
+    pub const fn from_degrees(deg: u16) -> Option<Self> {
+        match deg {
+            0 => Some(Self::Deg0),
+            180 => Some(Self::Deg180),
+            _ => None,
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Deg0 => Self::Deg180,
+            Self::Deg180 => Self::Deg0,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Deg0 => "0 deg",
+            Self::Deg180 => "180 deg",
+        }
+    }
+
+    /// ST7789 `MADCTL (0x36)` value: `0xA0` (`MY|MV`) for 0°, `0x60` (`MX|MV`) for 180°.
+    pub const fn madctl_byte(self) -> u8 {
+        match self {
+            Self::Deg0 => 0xA0,
+            Self::Deg180 => 0x60,
+        }
+    }
+}
+
 /// Discrete display backlight brightness levels mapped with a gamma ~2.2 curve (8-bit LEDC PWM).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisplayBrightness {
@@ -132,6 +178,13 @@ impl St7789 {
             strip_y: 0,
             strip_buf,
         }
+    }
+
+    pub async fn set_rotation(&mut self, rotation: ScreenRotation) {
+        let _gate = SPI_TRANSACTION_GATE.lock().await;
+        set_spi_freq_khz(self.spi_bus, SPI_FREQ_DISPLAY_KHZ).await;
+        self.write_cmd_data_locked(cmd::MADCTL, &[rotation.madctl_byte()])
+            .await;
     }
 
     pub fn set_brightness(&mut self, level: DisplayBrightness) {
