@@ -9,6 +9,8 @@ pub enum SubGhzProtocol {
     Linear,
     GateTx,
     Holtek,
+    KeeLoq,
+    SomfyTelis,
 }
 
 impl SubGhzProtocol {
@@ -21,6 +23,8 @@ impl SubGhzProtocol {
             Self::Linear => "Linear",
             Self::GateTx => "GateTX",
             Self::Holtek => "Holtek",
+            Self::KeeLoq => "KeeLoq",
+            Self::SomfyTelis => "Somfy Telis",
         }
     }
 
@@ -33,8 +37,25 @@ impl SubGhzProtocol {
             "Linear" => Some(Self::Linear),
             "GateTX" => Some(Self::GateTx),
             "Holtek" | "Holtek 12bit" | "Holtek_HT12X" => Some(Self::Holtek),
+            "KeeLoq" | "KeeLoq 64bit" => Some(Self::KeeLoq),
+            "Somfy Telis" | "Somfy RTS" => Some(Self::SomfyTelis),
             _ => None,
         }
+    }
+}
+
+pub const fn somfy_cmd_name(btn: u8) -> &'static str {
+    match btn & 0x0F {
+        0x1 => "My",
+        0x2 => "Up",
+        0x3 => "My+Up",
+        0x4 => "Down",
+        0x5 => "My+Down",
+        0x6 => "Up+Down",
+        0x8 => "Prog",
+        0x9 => "Sun+Flag",
+        0xA => "Flag",
+        _ => "Cmd",
     }
 }
 
@@ -44,11 +65,127 @@ pub struct DecodedSubGhz {
     pub key: u64,
     pub bits: u8,
     pub te_us: u16,
+    /// Protocol-specific serial or address (KeeLoq 28-bit serial, Somfy 24-bit address).
+    pub serial: u32,
+    /// Button nibble or command (KeeLoq 4-bit btn, Somfy 4-bit ctrl).
+    pub btn: u8,
+    /// Rolling counter (Somfy 16-bit rolling code; 0 for fixed-code/KeeLoq).
+    pub cnt: u16,
+    /// Protocol-specific flags: KeeLoq bit0=VLOW, bit1=RPT; Somfy=key byte (0xA0..=0xAF).
+    pub extra: u8,
 }
 
-pub fn encode_ook(decoded: &DecodedSubGhz) -> Vec<i32, 128> {
-    let mut out: Vec<i32, 128> = Vec::new();
-    let te = decoded.te_us as i32;
+impl DecodedSubGhz {
+    pub const fn fixed(protocol: SubGhzProtocol, key: u64, bits: u8, te_us: u16) -> Self {
+        Self {
+            protocol,
+            key,
+            bits,
+            te_us,
+            serial: 0,
+            btn: 0,
+            cnt: 0,
+            extra: 0,
+        }
+    }
+
+    pub const fn keeloq(
+        hop: u32,
+        serial: u32,
+        btn: u8,
+        vlow: bool,
+        repeat: bool,
+        te_us: u16,
+    ) -> Self {
+        let ser = serial & 0x0FFF_FFFF;
+        let b = btn & 0x0F;
+        let key = ((hop as u64) << 32) | ((b as u64) << 28) | (ser as u64);
+        let extra = (vlow as u8) | ((repeat as u8) << 1);
+        Self {
+            protocol: SubGhzProtocol::KeeLoq,
+            key,
+            bits: 66,
+            te_us,
+            serial: ser,
+            btn: b,
+            cnt: 0,
+            extra,
+        }
+    }
+
+    pub const fn somfy_telis(
+        key_byte: u8,
+        btn: u8,
+        cnt: u16,
+        addr: u32,
+        te_us: u16,
+    ) -> Self {
+        let a = addr & 0x00FF_FFFF;
+        let b = btn & 0x0F;
+        let raw0 = key_byte;
+        let raw1_hi = b << 4;
+        let raw2 = (cnt >> 8) as u8;
+        let raw3 = (cnt & 0xFF) as u8;
+        let raw4 = ((a >> 16) & 0xFF) as u8;
+        let raw5 = ((a >> 8) & 0xFF) as u8;
+        let raw6 = (a & 0xFF) as u8;
+        let mut cksum = 0u8;
+        cksum ^= raw0 ^ (raw0 >> 4);
+        cksum ^= raw1_hi ^ (raw1_hi >> 4);
+        cksum ^= raw2 ^ (raw2 >> 4);
+        cksum ^= raw3 ^ (raw3 >> 4);
+        cksum ^= raw4 ^ (raw4 >> 4);
+        cksum ^= raw5 ^ (raw5 >> 4);
+        cksum ^= raw6 ^ (raw6 >> 4);
+        let raw1 = raw1_hi | (cksum & 0x0F);
+        let key = ((raw0 as u64) << 48)
+            | ((raw1 as u64) << 40)
+            | ((raw2 as u64) << 32)
+            | ((raw3 as u64) << 24)
+            | ((raw4 as u64) << 16)
+            | ((raw5 as u64) << 8)
+            | (raw6 as u64);
+        Self {
+            protocol: SubGhzProtocol::SomfyTelis,
+            key,
+            bits: 56,
+            te_us,
+            serial: a,
+            btn: b,
+            cnt,
+            extra: raw0,
+        }
+    }
+
+    pub const fn keeloq_hop(&self) -> u32 {
+        (self.key >> 32) as u32
+    }
+
+    pub const fn keeloq_vlow(&self) -> bool {
+        (self.extra & 0x01) != 0
+    }
+
+    pub const fn keeloq_repeat(&self) -> bool {
+        (self.extra & 0x02) != 0
+    }
+}
+
+fn push_merged_pulse<const N: usize>(out: &mut Vec<i32, N>, pulse: i32) {
+    if pulse == 0 {
+        return;
+    }
+    if let Some(last) = out.last_mut() {
+        if (*last > 0 && pulse > 0) || (*last < 0 && pulse < 0) {
+            *last = last.saturating_add(pulse);
+            return;
+        }
+    }
+    let _ = out.push(pulse);
+}
+
+pub fn encode_ook(decoded: &DecodedSubGhz) -> Vec<i32, 256> {
+    let mut out: Vec<i32, 256> = Vec::new();
+    let te = decoded.te_us.max(100) as i32;
     let bits = decoded.bits.min(40);
 
     match decoded.protocol {
@@ -108,16 +245,325 @@ pub fn encode_ook(decoded: &DecodedSubGhz) -> Vec<i32, 128> {
                 }
             }
         }
+        SubGhzProtocol::KeeLoq => {
+            let te_k = decoded.te_us.clamp(250, 550) as i32;
+            // 11 preamble pairs + final preamble HIGH + 10*TE header gap
+            for _ in 0..11 {
+                let _ = out.push(te_k);
+                let _ = out.push(-te_k);
+            }
+            let _ = out.push(te_k);
+            let _ = out.push(-(10 * te_k));
+
+            let hop = decoded.keeloq_hop();
+            let serial = if decoded.serial != 0 {
+                decoded.serial & 0x0FFF_FFFF
+            } else {
+                (decoded.key as u32) & 0x0FFF_FFFF
+            };
+            let btn = if decoded.btn != 0 {
+                decoded.btn & 0x0F
+            } else {
+                ((decoded.key >> 28) as u8) & 0x0F
+            };
+            let fixed32 = ((btn as u32) << 28) | serial;
+            for bit_idx in 0..66u8 {
+                let is_one = if bit_idx < 32 {
+                    ((hop >> bit_idx) & 1) == 1
+                } else if bit_idx < 64 {
+                    ((fixed32 >> (bit_idx - 32)) & 1) == 1
+                } else if bit_idx == 64 {
+                    decoded.keeloq_vlow()
+                } else {
+                    decoded.keeloq_repeat()
+                };
+                if is_one {
+                    let _ = out.push(te_k);
+                    let _ = out.push(-(2 * te_k));
+                } else {
+                    let _ = out.push(2 * te_k);
+                    let _ = out.push(-te_k);
+                }
+            }
+        }
+        SubGhzProtocol::SomfyTelis => {
+            let te_s = decoded.te_us.clamp(450, 850) as i32;
+            let key_byte = if decoded.extra != 0 {
+                decoded.extra
+            } else {
+                0xA7
+            };
+            let built = DecodedSubGhz::somfy_telis(
+                key_byte,
+                decoded.btn,
+                decoded.cnt,
+                decoded.serial,
+                te_s as u16,
+            );
+            let mut frame = [
+                ((built.key >> 48) & 0xFF) as u8,
+                ((built.key >> 40) & 0xFF) as u8,
+                ((built.key >> 32) & 0xFF) as u8,
+                ((built.key >> 24) & 0xFF) as u8,
+                ((built.key >> 16) & 0xFF) as u8,
+                ((built.key >> 8) & 0xFF) as u8,
+                (built.key & 0xFF) as u8,
+            ];
+            for i in 1..7 {
+                frame[i] ^= frame[i - 1];
+            }
+            for _ in 0..2 {
+                push_merged_pulse(&mut out, 4 * te_s);
+                push_merged_pulse(&mut out, -(4 * te_s));
+            }
+            push_merged_pulse(&mut out, (te_s * 71) / 10);
+            push_merged_pulse(&mut out, -te_s);
+
+            for &byte in &frame {
+                for bit in (0..8).rev() {
+                    if ((byte >> bit) & 1) == 1 {
+                        push_merged_pulse(&mut out, -te_s);
+                        push_merged_pulse(&mut out, te_s);
+                    } else {
+                        push_merged_pulse(&mut out, te_s);
+                        push_merged_pulse(&mut out, -te_s);
+                    }
+                }
+            }
+        }
     }
     out
 }
 
 pub fn decode_ook(timings: &[i32]) -> Option<DecodedSubGhz> {
-    decode_linear(timings)
+    decode_keeloq(timings)
+        .or_else(|| decode_somfy_telis(timings))
+        .or_else(|| decode_linear(timings))
         .or_else(|| decode_princeton_or_ev1527(timings))
         .or_else(|| decode_gatetx(timings))
         .or_else(|| decode_holtek(timings))
         .or_else(|| decode_came_or_nice(timings))
+}
+
+/// Decodes Microchip KeeLoq (HCS301/HCS200) 66-bit PWM frames (TE ~400 us).
+fn decode_keeloq(timings: &[i32]) -> Option<DecodedSubGhz> {
+    if timings.len() < 137 {
+        return None;
+    }
+
+    for hdr_idx in 4..timings.len().saturating_sub(132) {
+        let gap = timings[hdr_idx];
+        if gap >= 0 {
+            continue;
+        }
+        let gap_abs = gap.saturating_abs();
+        if !(2400..=6400).contains(&gap_abs) {
+            continue;
+        }
+        let pre_hi = timings[hdr_idx - 1];
+        let pre_lo = timings[hdr_idx - 2];
+        if pre_hi <= 0 || pre_lo >= 0 {
+            continue;
+        }
+        let pre_te = (pre_hi.saturating_add(pre_lo.saturating_abs())) / 2;
+        if !(220..=600).contains(&pre_te) {
+            continue;
+        }
+        if gap_abs < pre_te.saturating_mul(6) || gap_abs > pre_te.saturating_mul(16) {
+            continue;
+        }
+
+        let data_start = hdr_idx + 1;
+        let mut hop: u32 = 0;
+        let mut fixed32: u32 = 0;
+        let mut vlow = false;
+        let mut repeat = false;
+        let mut te_sum: i32 = 0;
+        let mut valid = true;
+
+        for bit in 0..66usize {
+            let Some(&hi) = timings.get(data_start + bit * 2) else {
+                valid = false;
+                break;
+            };
+            let Some(&lo) = timings.get(data_start + bit * 2 + 1) else {
+                valid = false;
+                break;
+            };
+            if hi <= 0 || lo >= 0 {
+                valid = false;
+                break;
+            }
+            let lo_abs = lo.saturating_abs();
+            let is_one = if bit == 65 && lo_abs > pre_te.saturating_mul(4) {
+                te_sum = te_sum.saturating_add(pre_te);
+                hi < (pre_te * 3) / 2
+            } else {
+                let unit = hi.saturating_add(lo_abs) / 3;
+                if !(220..=600).contains(&unit) {
+                    valid = false;
+                    break;
+                }
+                te_sum = te_sum.saturating_add(unit);
+                if hi > lo_abs.saturating_mul(3) / 2 {
+                    false
+                } else if lo_abs > hi.saturating_mul(3) / 2 {
+                    true
+                } else {
+                    valid = false;
+                    break;
+                }
+            };
+
+            if is_one {
+                if bit < 32 {
+                    hop |= 1u32 << bit;
+                } else if bit < 64 {
+                    fixed32 |= 1u32 << (bit - 32);
+                } else if bit == 64 {
+                    vlow = true;
+                } else {
+                    repeat = true;
+                }
+            }
+        }
+
+        if !valid {
+            continue;
+        }
+
+        let te = (te_sum / 66) as u16;
+        let serial = fixed32 & 0x0FFF_FFFF;
+        let btn = ((fixed32 >> 28) & 0x0F) as u8;
+        return Some(DecodedSubGhz::keeloq(hop, serial, btn, vlow, repeat, te));
+    }
+    None
+}
+
+/// Decodes Somfy Telis RTS 56-bit (or 80-bit) Manchester frames (TE ~640 us) with checksum check.
+fn decode_somfy_telis(timings: &[i32]) -> Option<DecodedSubGhz> {
+    if timings.len() < 60 {
+        return None;
+    }
+
+    for sync_idx in 2..timings.len().saturating_sub(56) {
+        let sw_hi = timings[sync_idx];
+        if !(3400..=5800).contains(&sw_hi) {
+            continue;
+        }
+        let hw_lo = timings[sync_idx - 1];
+        let hw_hi = timings[sync_idx - 2];
+        if hw_hi <= 0 || hw_lo >= 0 {
+            continue;
+        }
+        let hw_lo_abs = hw_lo.saturating_abs();
+        if !(1800..=3400).contains(&hw_hi) || !(1800..=3400).contains(&hw_lo_abs) {
+            continue;
+        }
+        let te = ((hw_hi + hw_lo_abs) / 8).clamp(450, 850);
+        let lo_min = te / 2;
+        let lo_mid = (te * 3) / 2;
+        let lo_max = (te * 5) / 2;
+
+        let first_lo = timings[sync_idx + 1];
+        if first_lo >= 0 {
+            continue;
+        }
+        let first_lo_abs = first_lo.saturating_abs();
+        let mut half_bits: Vec<bool, 168> = Vec::new();
+        if (lo_min..=lo_mid).contains(&first_lo_abs) {
+            // Software sync -1*TE only
+        } else if (lo_mid + 1..=lo_max).contains(&first_lo_abs) {
+            let _ = half_bits.push(false);
+        } else {
+            continue;
+        }
+
+        let mut pulse_ok = true;
+        for &p in &timings[sync_idx + 2..] {
+            if half_bits.len() >= 160 {
+                break;
+            }
+            let mag = p.saturating_abs();
+            let lvl = p > 0;
+            if (lo_min..=lo_mid).contains(&mag) {
+                let _ = half_bits.push(lvl);
+            } else if (lo_mid + 1..=lo_max).contains(&mag) {
+                let _ = half_bits.push(lvl);
+                let _ = half_bits.push(lvl);
+            } else {
+                if !lvl && (half_bits.len() == 111 || half_bits.len() == 159) && mag > lo_max {
+                    let _ = half_bits.push(false);
+                } else if half_bits.len() < 112 {
+                    pulse_ok = false;
+                }
+                break;
+            }
+        }
+
+        if !pulse_ok || half_bits.len() < 112 {
+            continue;
+        }
+
+        let total_bits = if half_bits.len() >= 160 { 80usize } else { 56usize };
+        let mut frame = [0u8; 7];
+        let mut manchester_ok = true;
+        for bit_idx in 0..total_bits {
+            let h0 = half_bits[bit_idx * 2];
+            let h1 = half_bits[bit_idx * 2 + 1];
+            if h0 == h1 {
+                manchester_ok = false;
+                break;
+            }
+            let bit_val = if !h0 && h1 { 1u8 } else { 0u8 };
+            if bit_idx < 56 {
+                let byte_i = bit_idx / 8;
+                let shift = 7 - (bit_idx % 8);
+                frame[byte_i] |= bit_val << shift;
+            }
+        }
+        if !manchester_ok {
+            continue;
+        }
+
+        let mut raw = [0u8; 7];
+        raw[0] = frame[0];
+        for i in 1..7 {
+            raw[i] = frame[i] ^ frame[i - 1];
+        }
+
+        let mut cksum = 0u8;
+        for &b in &raw {
+            cksum ^= b ^ (b >> 4);
+        }
+        if (cksum & 0x0F) != 0 {
+            continue;
+        }
+
+        let key_byte = raw[0];
+        let btn = raw[1] >> 4;
+        let cnt = u16::from_be_bytes([raw[2], raw[3]]);
+        let serial = ((raw[4] as u32) << 16) | ((raw[5] as u32) << 8) | (raw[6] as u32);
+        let key = ((raw[0] as u64) << 48)
+            | ((raw[1] as u64) << 40)
+            | ((raw[2] as u64) << 32)
+            | ((raw[3] as u64) << 24)
+            | ((raw[4] as u64) << 16)
+            | ((raw[5] as u64) << 8)
+            | (raw[6] as u64);
+
+        return Some(DecodedSubGhz {
+            protocol: SubGhzProtocol::SomfyTelis,
+            key,
+            bits: total_bits as u8,
+            te_us: te as u16,
+            serial,
+            btn,
+            cnt,
+            extra: key_byte,
+        });
+    }
+    None
 }
 
 fn decode_linear(timings: &[i32]) -> Option<DecodedSubGhz> {
@@ -184,12 +630,7 @@ fn decode_linear(timings: &[i32]) -> Option<DecodedSubGhz> {
             continue;
         }
 
-        return Some(DecodedSubGhz {
-            protocol: SubGhzProtocol::Linear,
-            key,
-            bits: 10,
-            te_us: te,
-        });
+        return Some(DecodedSubGhz::fixed(SubGhzProtocol::Linear, key, 10, te));
     }
     None
 }
@@ -255,12 +696,7 @@ fn decode_gatetx(timings: &[i32]) -> Option<DecodedSubGhz> {
         if hdr_h < (te as i32 * 3) / 2 {
             continue;
         }
-        return Some(DecodedSubGhz {
-            protocol: SubGhzProtocol::GateTx,
-            key,
-            bits: 24,
-            te_us: te,
-        });
+        return Some(DecodedSubGhz::fixed(SubGhzProtocol::GateTx, key, 24, te));
     }
     None
 }
@@ -321,12 +757,7 @@ fn decode_holtek(timings: &[i32]) -> Option<DecodedSubGhz> {
         }
 
         let te = (te_sum / 41) as u16;
-        return Some(DecodedSubGhz {
-            protocol: SubGhzProtocol::Holtek,
-            key,
-            bits: 40,
-            te_us: te,
-        });
+        return Some(DecodedSubGhz::fixed(SubGhzProtocol::Holtek, key, 40, te));
     }
     None
 }
@@ -395,12 +826,7 @@ fn decode_princeton_or_ev1527(timings: &[i32]) -> Option<DecodedSubGhz> {
         } else {
             SubGhzProtocol::Princeton
         };
-        return Some(DecodedSubGhz {
-            protocol,
-            key,
-            bits: 24,
-            te_us: te,
-        });
+        return Some(DecodedSubGhz::fixed(protocol, key, 24, te));
     }
     None
 }
@@ -479,12 +905,7 @@ fn decode_came_or_nice(timings: &[i32]) -> Option<DecodedSubGhz> {
         } else {
             SubGhzProtocol::NiceFlo
         };
-        return Some(DecodedSubGhz {
-            protocol,
-            key,
-            bits: bits as u8,
-            te_us: te,
-        });
+        return Some(DecodedSubGhz::fixed(protocol, key, bits as u8, te));
     }
     None
 }
@@ -495,44 +916,25 @@ mod tests {
 
     #[test]
     fn princeton_and_ev1527_roundtrip() {
-        let princeton = DecodedSubGhz {
-            protocol: SubGhzProtocol::Princeton,
-            key: 0x00A5_5A3C,
-            bits: 24,
-            te_us: 350,
-        };
+        let princeton = DecodedSubGhz::fixed(SubGhzProtocol::Princeton, 0x00A5_5A3C, 24, 350);
         let enc = encode_ook(&princeton);
         assert_eq!(decode_ook(&enc), Some(princeton));
 
-        let ev = DecodedSubGhz {
-            protocol: SubGhzProtocol::Ev1527,
-            key: 0x00F1_2345,
-            bits: 24,
-            te_us: 250,
-        };
+        let ev = DecodedSubGhz::fixed(SubGhzProtocol::Ev1527, 0x00F1_2345, 24, 250);
         let enc_ev = encode_ook(&ev);
         assert_eq!(decode_ook(&enc_ev), Some(ev));
     }
 
     #[test]
-    fn came_and_nice_flo_roundtrip() {
-        let came12 = DecodedSubGhz {
-            protocol: SubGhzProtocol::Came,
-            key: 0x0ABC,
-            bits: 12,
-            te_us: 320,
-        };
-        let enc_came = encode_ook(&came12);
-        assert_eq!(decode_ook(&enc_came), Some(came12));
+    fn came_and_nice_flo_12_and_24_roundtrip() {
+        let came12 = DecodedSubGhz::fixed(SubGhzProtocol::Came, 0x0ABC, 12, 320);
+        assert_eq!(decode_ook(&encode_ook(&came12)), Some(came12));
 
-        let nice24 = DecodedSubGhz {
-            protocol: SubGhzProtocol::NiceFlo,
-            key: 0x00D4_E5F6,
-            bits: 24,
-            te_us: 700,
-        };
-        let enc_nice = encode_ook(&nice24);
-        assert_eq!(decode_ook(&enc_nice), Some(nice24));
+        let nice12 = DecodedSubGhz::fixed(SubGhzProtocol::NiceFlo, 0x05A3, 12, 700);
+        assert_eq!(decode_ook(&encode_ook(&nice12)), Some(nice12));
+
+        let nice24 = DecodedSubGhz::fixed(SubGhzProtocol::NiceFlo, 0x00D4_E5F6, 24, 700);
+        assert_eq!(decode_ook(&encode_ook(&nice24)), Some(nice24));
     }
 
     #[test]
@@ -546,28 +948,70 @@ mod tests {
 
     #[test]
     fn linear_gatetx_and_holtek_roundtrip() {
-        let linear = DecodedSubGhz {
-            protocol: SubGhzProtocol::Linear,
-            key: 0x02A5,
-            bits: 10,
-            te_us: 500,
-        };
+        let linear = DecodedSubGhz::fixed(SubGhzProtocol::Linear, 0x02A5, 10, 500);
         assert_eq!(decode_ook(&encode_ook(&linear)), Some(linear));
 
-        let gatetx = DecodedSubGhz {
-            protocol: SubGhzProtocol::GateTx,
-            key: 0x00A5_3C7E,
-            bits: 24,
-            te_us: 350,
-        };
+        let gatetx = DecodedSubGhz::fixed(SubGhzProtocol::GateTx, 0x00A5_3C7E, 24, 350);
         assert_eq!(decode_ook(&encode_ook(&gatetx)), Some(gatetx));
 
-        let holtek = DecodedSubGhz {
-            protocol: SubGhzProtocol::Holtek,
-            key: 0x0000_00AB_CD12_3456 & ((1u64 << 40) - 1),
-            bits: 40,
-            te_us: 430,
-        };
+        let holtek = DecodedSubGhz::fixed(
+            SubGhzProtocol::Holtek,
+            0x0000_00AB_CD12_3456 & ((1u64 << 40) - 1),
+            40,
+            430,
+        );
         assert_eq!(decode_ook(&encode_ook(&holtek)), Some(holtek));
+    }
+
+    #[test]
+    fn keeloq_66bit_roundtrip_and_flags() {
+        let kl = DecodedSubGhz::keeloq(0xCAFE_BABE, 0x0123_4567, 0x09, true, false, 400);
+        let enc = encode_ook(&kl);
+        assert_eq!(enc.len(), 24 + 132);
+        let dec = decode_ook(&enc).expect("KeeLoq should decode");
+        assert_eq!(dec, kl);
+        assert_eq!(dec.keeloq_hop(), 0xCAFE_BABE);
+        assert_eq!(dec.serial, 0x0123_4567);
+        assert_eq!(dec.btn, 0x09);
+        assert!(dec.keeloq_vlow());
+        assert!(!dec.keeloq_repeat());
+
+        let kl_rpt = DecodedSubGhz::keeloq(0x1357_9BDF, 0x0ABC_DEF0, 0x04, false, true, 380);
+        let mut enc_rpt = encode_ook(&kl_rpt);
+        if let Some(last) = enc_rpt.last_mut() {
+            *last -= 15_000;
+        }
+        let dec_rpt = decode_ook(&enc_rpt).expect("KeeLoq with guard gap should decode");
+        assert_eq!(dec_rpt.serial, kl_rpt.serial);
+        assert_eq!(dec_rpt.btn, kl_rpt.btn);
+        assert_eq!(dec_rpt.keeloq_hop(), kl_rpt.keeloq_hop());
+        assert!(!dec_rpt.keeloq_vlow());
+        assert!(dec_rpt.keeloq_repeat());
+    }
+
+    #[test]
+    fn somfy_telis_56bit_roundtrip_and_checksum_reject() {
+        for (key_byte, btn, cnt, addr) in [
+            (0xA7u8, 0x2u8, 0x0142u16, 0x123456u32),
+            (0xA3u8, 0x4u8, 0xBEEFu16, 0xABCDEFu32),
+            (0x27u8, 0x1u8, 0x0001u16, 0x000042u32),
+            (0xA0u8, 0x8u8, 0xFFFFu16, 0xFFFFFFu32),
+        ] {
+            let somfy = DecodedSubGhz::somfy_telis(key_byte, btn, cnt, addr, 640);
+            let enc = encode_ook(&somfy);
+            let dec = decode_ook(&enc).expect("Somfy Telis should decode");
+            assert_eq!(dec, somfy);
+            assert_eq!(dec.serial, addr);
+            assert_eq!(dec.btn, btn);
+            assert_eq!(dec.cnt, cnt);
+            assert_eq!(dec.extra, key_byte);
+        }
+
+        let somfy = DecodedSubGhz::somfy_telis(0xA7, 0x2, 0x0010, 0x112233, 640);
+        let mut bad = encode_ook(&somfy);
+        if let Some(slot) = bad.get_mut(10) {
+            *slot = if *slot > 0 { 1280 } else { -1280 };
+        }
+        assert_eq!(decode_somfy_telis(&bad), None);
     }
 }

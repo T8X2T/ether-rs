@@ -11,8 +11,9 @@ use crate::{
     hal::led::Rgb,
     modules::rf::{
         cc1101::{Cc1101, ISM_SCAN_FREQS_MHZ, ModulationProfile, analyzer_bar_for_freq},
-        protocols::decode_ook,
+        protocols::{decode_ook, encode_ook},
         rmt_subghz::{MAX_PULSE_TIMINGS, RmtSubGhz},
+        waterfall::{WATERFALL_BANDS, WATERFALL_BINS, WATERFALL_STATE},
     },
 };
 use embassy_futures::select::{Either, select};
@@ -24,6 +25,7 @@ enum RfMode {
     Idle,
     Rx,
     Analyzer,
+    Waterfall(u8),
 }
 
 #[embassy_executor::task]
@@ -116,6 +118,66 @@ pub async fn rf_task(mut radio: Cc1101, mut rmt_rf: RmtSubGhz) {
                     }
                 }
             }
+            RfMode::Waterfall(band_idx) => {
+                match select(
+                    RF_COMMANDS.receive(),
+                    Timer::after(Duration::from_millis(15)),
+                )
+                .await
+                {
+                    Either::First(cmd) => {
+                        mode = handle_rf_cmd(
+                            &mut radio,
+                            &mut rmt_rf,
+                            &mut active_freq_mhz,
+                            cmd,
+                            mode,
+                        )
+                        .await;
+                    }
+                    Either::Second(()) => {
+                        let band = &WATERFALL_BANDS[(band_idx as usize) % WATERFALL_BANDS.len()];
+                        let mut row = [-120i8; WATERFALL_BINS];
+                        let mut aborted = false;
+                        for (bin, slot) in row.iter_mut().enumerate() {
+                            if !RF_COMMANDS.is_empty() {
+                                aborted = true;
+                                break;
+                            }
+                            let freq = band.freq_for_bin(bin);
+                            if radio.set_frequency_mhz(freq).await.is_ok()
+                                && radio.enter_rx().await.is_ok()
+                            {
+                                Timer::after(Duration::from_millis(2)).await;
+                                let val = radio.rssi_dbm().await.unwrap_or(-120);
+                                *slot = val.clamp(-128, 0) as i8;
+                            }
+                        }
+                        if !aborted {
+                            let (peak_bin, peak_dbm) = {
+                                let mut guard = WATERFALL_STATE.lock().await;
+                                if let Some(wf) = guard.as_mut() {
+                                    wf.push_row(&row)
+                                } else {
+                                    let mut best_b = 0u8;
+                                    let mut best_v = -128i16;
+                                    for (i, &v) in row.iter().enumerate() {
+                                        if (v as i16) > best_v {
+                                            best_v = v as i16;
+                                            best_b = i as u8;
+                                        }
+                                    }
+                                    (best_b, best_v)
+                                }
+                            };
+                            let _ = RF_TELEMETRY.try_send(RfTelemetry::WaterfallRow {
+                                peak_bin,
+                                peak_dbm,
+                            });
+                        }
+                    }
+                }
+            }
             RfMode::Idle => {
                 let cmd = RF_COMMANDS.receive().await;
                 mode =
@@ -132,6 +194,7 @@ async fn transmit_ook_borrowed(
     tx_preset: ModulationProfile,
     restore_freq_mhz: f64,
     return_to_rx: bool,
+    repeats: u8,
 ) {
     let _tx_gate = RMT_TX_BORROW_GATE.lock().await;
     let pulses = RF_TX_STAGING.lock().await;
@@ -149,7 +212,9 @@ async fn transmit_ook_borrowed(
         let _ = radio.configure_profile(tx_preset).await;
     }
     if radio.set_frequency_mhz(tx_freq_mhz).await.is_ok() && radio.enter_tx().await.is_ok() {
-        let (_, returned_ch0) = rmt_rf.transmit_with_ch0(ch0, &pulses, 3).await;
+        let (_, returned_ch0) = rmt_rf
+            .transmit_with_ch0(ch0, &pulses, repeats.clamp(1, 10))
+            .await;
         ch0 = returned_ch0;
     }
     drop(pulses);
@@ -160,6 +225,8 @@ async fn transmit_ook_borrowed(
     let _ = radio.set_frequency_mhz(restore_freq_mhz).await;
     if return_to_rx {
         let _ = radio.enter_rx().await;
+    } else {
+        let _ = radio.set_idle().await;
     }
 
     if let Some(ch6) = ch6 {
@@ -202,6 +269,28 @@ async fn handle_rf_cmd(
             }));
             RfMode::Analyzer
         }
+        RfCommand::StartWaterfall { band_idx } => {
+            let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
+                r: 0,
+                g: 180,
+                b: 255,
+            }));
+            RfMode::Waterfall(band_idx % (WATERFALL_BANDS.len() as u8))
+        }
+        RfCommand::SetWaterfallBand(band_idx) => {
+            let idx = band_idx % (WATERFALL_BANDS.len() as u8);
+            {
+                let mut guard = WATERFALL_STATE.lock().await;
+                if let Some(wf) = guard.as_mut() {
+                    wf.clear_for_band(idx);
+                }
+            }
+            if matches!(mode, RfMode::Waterfall(_)) {
+                RfMode::Waterfall(idx)
+            } else {
+                mode
+            }
+        }
         RfCommand::StopRx => {
             let _ = radio.set_idle().await;
             let _ = radio.set_frequency_mhz(*active_freq_mhz).await;
@@ -216,6 +305,7 @@ async fn handle_rf_cmd(
                 ModulationProfile::Ook650Khz,
                 *active_freq_mhz,
                 mode == RfMode::Rx,
+                3,
             )
             .await;
             mode
@@ -228,9 +318,57 @@ async fn handle_rf_cmd(
                 preset,
                 *active_freq_mhz,
                 mode == RfMode::Rx,
+                3,
             )
             .await;
             mode
+        }
+        RfCommand::TransmitCustom {
+            freq_mhz,
+            preset,
+            decoded,
+            raw_pattern,
+            repeats,
+        } => {
+            {
+                let mut tx_buf = RF_TX_STAGING.lock().await;
+                tx_buf.clear();
+                if let Some(dec) = decoded {
+                    let encoded = encode_ook(&dec);
+                    let _ = tx_buf.extend_from_slice(&encoded);
+                } else {
+                    // Raw 16-bit OOK pulse train (TE = 350 us)
+                    let te = 350i32;
+                    for i in (0..16).rev() {
+                        if ((raw_pattern >> i) & 1) == 1 {
+                            let _ = tx_buf.push(3 * te);
+                            let _ = tx_buf.push(-te);
+                        } else {
+                            let _ = tx_buf.push(te);
+                            let _ = tx_buf.push(-(3 * te));
+                        }
+                    }
+                    let _ = tx_buf.push(te);
+                    let _ = tx_buf.push(-(31 * te));
+                }
+            }
+            let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
+                r: 255,
+                g: 90,
+                b: 0,
+            }));
+            transmit_ook_borrowed(
+                radio,
+                rmt_rf,
+                freq_mhz,
+                preset,
+                *active_freq_mhz,
+                false,
+                repeats,
+            )
+            .await;
+            let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
+            RfMode::Idle
         }
         RfCommand::Sleep => {
             let _ = radio.sleep().await;

@@ -8,9 +8,15 @@ use crate::modules::{
     ble::advert::BleScanTable,
     ir::protocols::IrFrame,
     nfc::protocols::NfcDeviceType,
-    rf::protocols::DecodedSubGhz,
+    rf::{
+        cc1101::{ModulationProfile, band_for_freq},
+        protocols::{DecodedSubGhz, SubGhzProtocol},
+        waterfall::{WATERFALL_BANDS, WATERFALL_BINS},
+    },
     wifi::scan::WifiApTable,
 };
+#[cfg(target_arch = "xtensa")]
+use crate::modules::rf::protocols::somfy_cmd_name;
 #[cfg(target_arch = "xtensa")]
 use crate::storage::sd_browser::matches_ext;
 use crate::storage::{
@@ -40,6 +46,8 @@ pub enum ActiveView {
     Menu,
     SubGhzLive,
     SubGhzAnalyzer,
+    SubGhzWaterfall,
+    SubGhzCustomTx,
     IrLive,
     IrTvBGone,
     NfcLive,
@@ -58,6 +66,100 @@ pub enum ActiveView {
     SdInfo,
     BatteryPmic,
     DeviceInfo,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CustomTxMod {
+    AskOok,
+    Fsk2,
+}
+
+impl CustomTxMod {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AskOok => "ASK/OOK",
+            Self::Fsk2 => "2-FSK",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::AskOok => Self::Fsk2,
+            Self::Fsk2 => Self::AskOok,
+        }
+    }
+
+    pub const fn profile(self) -> ModulationProfile {
+        match self {
+            Self::AskOok => ModulationProfile::Ook650Khz,
+            Self::Fsk2 => ModulationProfile::Fsk2Dev2_38Khz,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CustomTxProtocol {
+    RawOok,
+    Princeton24,
+    NiceFlo12,
+    SomfyRts,
+}
+
+impl CustomTxProtocol {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::RawOok => "Raw Pulse/OOK",
+            Self::Princeton24 => "Princeton 24b",
+            Self::NiceFlo12 => "Nice FLO 12b",
+            Self::SomfyRts => "Somfy RTS 56b",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::RawOok => Self::Princeton24,
+            Self::Princeton24 => Self::NiceFlo12,
+            Self::NiceFlo12 => Self::SomfyRts,
+            Self::SomfyRts => Self::RawOok,
+        }
+    }
+}
+
+/// Steps a Sub-GHz frequency by `delta * 0.10 MHz` while staying strictly inside CC1101 PLL bands
+/// (`300..=350`, `387..=468`, `779..=928 MHz`).
+pub fn step_valid_cc1101_freq(freq_mhz: f64, delta: i8) -> f64 {
+    if delta == 0 {
+        return if band_for_freq(freq_mhz).is_some() {
+            freq_mhz
+        } else {
+            433.92
+        };
+    }
+    let step = (delta as f64) * 0.10;
+    let raw = (freq_mhz + step).max(0.0);
+    let mut next = ((raw * 100.0 + 0.5) as u32 as f64) / 100.0;
+    if band_for_freq(next).is_some() {
+        return next;
+    }
+    // Jump cleanly across CC1101 VCO band gaps
+    if delta > 0 {
+        if next < 300.0 {
+            next = 300.0;
+        } else if next > 350.0 && next < 387.0 {
+            next = 387.0;
+        } else if next > 468.0 && next < 779.0 {
+            next = 779.0;
+        } else if next > 928.0 {
+            next = 300.0;
+        }
+    } else if next < 300.0 {
+        next = 928.0;
+    } else if next > 350.0 && next < 387.0 {
+        next = 350.0;
+    } else if next > 468.0 && next < 779.0 {
+        next = 468.0;
+    }
+    next
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,6 +275,21 @@ pub struct DashboardState {
     pub analyzer_rssi: [i16; 7],
     pub analyzer_peak_idx: usize,
     pub analyzer_peak_dbm: i16,
+    pub waterfall_band_idx: u8,
+    pub waterfall_cursor_bin: u8,
+    pub waterfall_peak_bin: u8,
+    pub waterfall_peak_dbm: i16,
+    pub waterfall_psram_ok: bool,
+    pub custom_tx_row: usize,
+    pub custom_tx_editing: bool,
+    pub custom_tx_freq_mhz: f64,
+    pub custom_tx_mod: CustomTxMod,
+    pub custom_tx_proto: CustomTxProtocol,
+    pub custom_tx_payload: u32,
+    pub custom_tx_digit: u8,
+    pub custom_tx_btn: u8,
+    pub custom_tx_cnt: u16,
+    pub custom_tx_repeats: u8,
     pub battery_soc: u8,
     pub battery_mv: u16,
     pub battery_ma: i16,
@@ -273,6 +390,21 @@ impl DashboardState {
             analyzer_rssi: [-120; 7],
             analyzer_peak_idx: 4,
             analyzer_peak_dbm: -120,
+            waterfall_band_idx: 1, // 433.92 MHz default
+            waterfall_cursor_bin: (WATERFALL_BINS / 2) as u8,
+            waterfall_peak_bin: (WATERFALL_BINS / 2) as u8,
+            waterfall_peak_dbm: -120,
+            waterfall_psram_ok: false,
+            custom_tx_row: 0,
+            custom_tx_editing: false,
+            custom_tx_freq_mhz: 433.92,
+            custom_tx_mod: CustomTxMod::AskOok,
+            custom_tx_proto: CustomTxProtocol::Princeton24,
+            custom_tx_payload: 0x00A5_5A3C,
+            custom_tx_digit: 0,
+            custom_tx_btn: 0x02, // Somfy Up
+            custom_tx_cnt: 0x0001,
+            custom_tx_repeats: 3,
             battery_soc: 100,
             battery_mv: 4200,
             battery_ma: 0,
@@ -426,6 +558,53 @@ impl DashboardState {
                 wrap_index(&mut self.wifi_selected, self.wifi_aps.as_slice().len(), delta);
                 self.dirty_body = true;
             }
+            ActiveView::SubGhzWaterfall => {
+                let mut cur = self.waterfall_cursor_bin as usize;
+                wrap_index(&mut cur, WATERFALL_BINS, delta);
+                self.waterfall_cursor_bin = cur as u8;
+                self.dirty_body = true;
+            }
+            ActiveView::SubGhzCustomTx => {
+                if !self.custom_tx_editing {
+                    wrap_index(&mut self.custom_tx_row, 7, delta);
+                } else {
+                    match self.custom_tx_row {
+                        0 => {
+                            self.custom_tx_freq_mhz =
+                                step_valid_cc1101_freq(self.custom_tx_freq_mhz, delta);
+                        }
+                        1 => {
+                            if delta != 0 {
+                                self.custom_tx_mod = self.custom_tx_mod.next();
+                            }
+                        }
+                        2 => {
+                            if delta != 0 {
+                                self.custom_tx_proto = self.custom_tx_proto.next();
+                            }
+                        }
+                        3 => {
+                            // Adjust the selected hex nibble (0 = LSB .. 5 = MSB of 24-bit payload)
+                            let shift = (self.custom_tx_digit % 6) * 4;
+                            let nib = ((self.custom_tx_payload >> shift) & 0x0F) as i32;
+                            let next_nib = (nib + delta as i32).rem_euclid(16) as u32;
+                            self.custom_tx_payload = (self.custom_tx_payload
+                                & !(0x0Fu32 << shift))
+                                | (next_nib << shift);
+                        }
+                        4 => {
+                            let next = (self.custom_tx_btn as i32 + delta as i32).rem_euclid(16);
+                            self.custom_tx_btn = next as u8;
+                        }
+                        5 => {
+                            let next = (self.custom_tx_repeats as i32 + delta as i32).clamp(1, 10);
+                            self.custom_tx_repeats = next as u8;
+                        }
+                        _ => {}
+                    }
+                }
+                self.dirty_body = true;
+            }
             ActiveView::BleLive { advert_mode: false } => {
                 wrap_index(&mut self.ble_selected, self.ble_devices.as_slice().len(), delta);
                 self.dirty_body = true;
@@ -457,6 +636,28 @@ impl DashboardState {
             MenuAction::SubGhzFreqAnalyzer => {
                 self.active_view = ActiveView::SubGhzAnalyzer;
                 self.active_title = "Freq Analyzer";
+                self.dirty_status = true;
+                self.dirty_body = true;
+                Some(entry.action)
+            }
+            MenuAction::SubGhzWaterfall => {
+                self.active_view = ActiveView::SubGhzWaterfall;
+                self.active_title = "RF Waterfall";
+                self.waterfall_cursor_bin = (WATERFALL_BINS / 2) as u8;
+                self.waterfall_peak_bin = (WATERFALL_BINS / 2) as u8;
+                self.waterfall_peak_dbm = -120;
+                self.dirty_status = true;
+                self.dirty_body = true;
+                Some(entry.action)
+            }
+            MenuAction::SubGhzCustomTx => {
+                self.active_view = ActiveView::SubGhzCustomTx;
+                self.active_title = "Custom RF TX";
+                self.custom_tx_row = 0;
+                self.custom_tx_editing = false;
+                if band_for_freq(self.freq_mhz).is_some() {
+                    self.custom_tx_freq_mhz = self.freq_mhz;
+                }
                 self.dirty_status = true;
                 self.dirty_body = true;
                 Some(entry.action)
@@ -917,7 +1118,116 @@ impl DashboardState {
         }
     }
 
+    pub fn waterfall_cursor_freq_mhz(&self) -> f64 {
+        let band = &WATERFALL_BANDS[(self.waterfall_band_idx as usize) % WATERFALL_BANDS.len()];
+        band.freq_for_bin(self.waterfall_cursor_bin as usize)
+    }
+
+    pub fn waterfall_cycle_band(&mut self) -> u8 {
+        self.waterfall_band_idx = (self.waterfall_band_idx + 1) % (WATERFALL_BANDS.len() as u8);
+        self.waterfall_cursor_bin = (WATERFALL_BINS / 2) as u8;
+        self.waterfall_peak_bin = (WATERFALL_BINS / 2) as u8;
+        self.waterfall_peak_dbm = -120;
+        self.dirty_body = true;
+        self.waterfall_band_idx
+    }
+
+    pub fn waterfall_jump_to_rx(&mut self) -> f64 {
+        let freq = self.waterfall_cursor_freq_mhz();
+        self.freq_mhz = freq;
+        self.active_view = ActiveView::SubGhzLive;
+        self.active_title = "Sub-GHz RX";
+        self.pulse_count = 0;
+        self.last_decoded = None;
+        self.dirty_status = true;
+        self.dirty_body = true;
+        freq
+    }
+
+    /// Handles `SEL` in `SubGhzCustomTx`. Returns `true` when `[TX NOW]` is triggered.
+    pub fn custom_tx_press_select(&mut self) -> bool {
+        match self.custom_tx_row {
+            1 => {
+                self.custom_tx_mod = self.custom_tx_mod.next();
+                self.custom_tx_editing = false;
+                self.dirty_body = true;
+                false
+            }
+            2 => {
+                self.custom_tx_proto = self.custom_tx_proto.next();
+                self.custom_tx_editing = false;
+                self.dirty_body = true;
+                false
+            }
+            6 => {
+                self.custom_tx_editing = false;
+                self.dirty_body = true;
+                true
+            }
+            _ => {
+                self.custom_tx_editing = !self.custom_tx_editing;
+                self.dirty_body = true;
+                false
+            }
+        }
+    }
+
+    /// Handles `HOLD SEL` in `SubGhzCustomTx`: cycles ISM presets on Freq row or hex digit on Payload row.
+    pub fn custom_tx_hold_select(&mut self) {
+        match self.custom_tx_row {
+            0 => {
+                self.custom_tx_freq_mhz = if (self.custom_tx_freq_mhz - 315.0).abs() < 1.0 {
+                    433.92
+                } else if (self.custom_tx_freq_mhz - 433.92).abs() < 1.0 {
+                    868.35
+                } else if (self.custom_tx_freq_mhz - 868.35).abs() < 1.0 {
+                    915.00
+                } else {
+                    315.00
+                };
+                self.dirty_body = true;
+            }
+            3 => {
+                self.custom_tx_digit = (self.custom_tx_digit + 1) % 6;
+                self.dirty_body = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// Builds the `DecodedSubGhz` (or `None` for Raw OOK) for the current Custom TX configuration.
+    pub fn build_custom_tx_frame(&mut self) -> (Option<DecodedSubGhz>, u16) {
+        match self.custom_tx_proto {
+            CustomTxProtocol::RawOok => (None, (self.custom_tx_payload & 0xFFFF) as u16),
+            CustomTxProtocol::Princeton24 => {
+                let key = ((self.custom_tx_payload & 0x00FF_FFF0) | (self.custom_tx_btn as u32 & 0x0F)) as u64;
+                (Some(DecodedSubGhz::fixed(SubGhzProtocol::Princeton, key, 24, 350)), 0)
+            }
+            CustomTxProtocol::NiceFlo12 => {
+                let key = ((self.custom_tx_payload & 0x0FF0) | (self.custom_tx_btn as u32 & 0x0F)) as u64;
+                (Some(DecodedSubGhz::fixed(SubGhzProtocol::NiceFlo, key, 12, 700)), 0)
+            }
+            CustomTxProtocol::SomfyRts => {
+                let cnt = self.custom_tx_cnt;
+                self.custom_tx_cnt = self.custom_tx_cnt.wrapping_add(1);
+                let dec = DecodedSubGhz::somfy_telis(
+                    0xA7,
+                    self.custom_tx_btn & 0x0F,
+                    cnt,
+                    self.custom_tx_payload & 0x00FF_FFFF,
+                    640,
+                );
+                (Some(dec), 0)
+            }
+        }
+    }
+
     pub fn back(&mut self) -> bool {
+        if self.active_view == ActiveView::SubGhzCustomTx && self.custom_tx_editing {
+            self.custom_tx_editing = false;
+            self.dirty_body = true;
+            return true;
+        }
         if self.active_view == ActiveView::WifiAttack {
             self.clear_wifi_op();
         }
@@ -988,7 +1298,12 @@ impl DashboardState {
         let mut y = y_start;
         while y < y_end {
             display.begin_strip(y, bg);
-            self.draw_frame(display);
+            if self.active_view == ActiveView::SubGhzWaterfall {
+                let wf_guard = crate::modules::rf::waterfall::WATERFALL_STATE.lock().await;
+                self.draw_frame(display, y, wf_guard.as_ref());
+            } else {
+                self.draw_frame(display, y, None);
+            }
             display.flush_strip().await;
             y += STRIP_HEIGHT;
         }
@@ -998,7 +1313,12 @@ impl DashboardState {
     }
 
     #[cfg(target_arch = "xtensa")]
-    fn draw_frame(&self, display: &mut St7789) {
+    fn draw_frame(
+        &self,
+        display: &mut St7789,
+        strip_y: u16,
+        waterfall: Option<&crate::modules::rf::waterfall::PsramWaterfall>,
+    ) {
         let pri = Rgb565::new(0x0F, 0x3E, 0x1F);
         let sec = Rgb565::WHITE;
         let dim = Rgb565::new(0x08, 0x10, 0x08);
@@ -1170,16 +1490,51 @@ impl DashboardState {
 
                 if let Some(dec) = self.last_decoded {
                     let mut p_line: String<48> = String::new();
-                    let _ = write!(
-                        p_line,
-                        "{} {}b TE:{}us",
-                        dec.protocol.flipper_name(),
-                        dec.bits,
-                        dec.te_us
-                    );
-                    let _ = Text::new(&p_line, Point::new(10, 136), text_pri).draw(display);
                     let mut k_line: String<48> = String::new();
-                    let _ = write!(k_line, "Key: 0x{:X}  [SEL:TX HOLD:Save]", dec.key);
+                    match dec.protocol {
+                        SubGhzProtocol::KeeLoq => {
+                            let _ = write!(
+                                p_line,
+                                "KeeLoq 66b Ser:{:07X} Btn:{:X}",
+                                dec.serial, dec.btn
+                            );
+                            let vl = if dec.keeloq_vlow() { "VL " } else { "" };
+                            let rp = if dec.keeloq_repeat() { "RP " } else { "" };
+                            let _ = write!(
+                                k_line,
+                                "Hop:{:08X} {}{}[SEL:TX H:Sv]",
+                                dec.keeloq_hop(),
+                                vl,
+                                rp
+                            );
+                        }
+                        SubGhzProtocol::SomfyTelis => {
+                            let _ = write!(
+                                p_line,
+                                "Somfy {}b {}({:X}) Cnt:{:04X}",
+                                dec.bits,
+                                somfy_cmd_name(dec.btn),
+                                dec.btn,
+                                dec.cnt
+                            );
+                            let _ = write!(
+                                k_line,
+                                "Addr:{:06X} K:{:02X} [SEL:TX H:Sv]",
+                                dec.serial, dec.extra
+                            );
+                        }
+                        _ => {
+                            let _ = write!(
+                                p_line,
+                                "{} {}b TE:{}us",
+                                dec.protocol.flipper_name(),
+                                dec.bits,
+                                dec.te_us
+                            );
+                            let _ = write!(k_line, "Key: 0x{:X}  [SEL:TX HOLD:Save]", dec.key);
+                        }
+                    }
+                    let _ = Text::new(&p_line, Point::new(10, 136), text_pri).draw(display);
                     let _ = Text::new(&k_line, Point::new(10, 152), text_sec).draw(display);
                 } else if self.pulse_count > 0 {
                     let _ = Text::new(
@@ -1233,6 +1588,142 @@ impl DashboardState {
                         .draw(display);
                     let _ = Text::new(LABELS[i], Point::new(x + 3, 156), text_sec).draw(display);
                 }
+            }
+            ActiveView::SubGhzWaterfall => {
+                use crate::modules::rf::waterfall::{WATERFALL_ROWS, rssi_to_rgb565};
+                let band =
+                    &WATERFALL_BANDS[(self.waterfall_band_idx as usize) % WATERFALL_BANDS.len()];
+                let pk_mhz = band.freq_for_bin(self.waterfall_peak_bin as usize);
+                let pk_i = pk_mhz as u32;
+                let pk_f = ((pk_mhz - pk_i as f64) * 100.0 + 0.5) as u32;
+                let cur_mhz = band.freq_for_bin(self.waterfall_cursor_bin as usize);
+                let cur_i = cur_mhz as u32;
+                let cur_f = ((cur_mhz - cur_i as f64) * 100.0 + 0.5) as u32;
+
+                let mut l1: String<48> = String::new();
+                let _ = write!(
+                    l1,
+                    "{}  Pk:{}.{:02} ({}dBm)",
+                    band.label, pk_i, pk_f, self.waterfall_peak_dbm
+                );
+                let _ = Text::new(&l1, Point::new(6, 33), text_pri).draw(display);
+
+                let mut l2: String<48> = String::new();
+                let _ = write!(
+                    l2,
+                    "Cur:{}.{:02} MHz  {}",
+                    cur_i,
+                    cur_f,
+                    if self.waterfall_psram_ok {
+                        "PSRAM 6K"
+                    } else {
+                        "NO PSRAM"
+                    }
+                );
+                let _ = Text::new(&l2, Point::new(6, 44), text_sec).draw(display);
+
+                // Waterfall plot region: y = 48..144 (96 rows), x = 0..320 (64 bins * 5px)
+                const WF_TOP: u16 = 48;
+                const WF_BOT: u16 = WF_TOP + WATERFALL_ROWS as u16;
+                let strip_end = strip_y.saturating_add(STRIP_HEIGHT);
+                if let Some(wf) = waterfall {
+                    let y0 = WF_TOP.max(strip_y);
+                    let y1 = WF_BOT.min(strip_end);
+                    for py in y0..y1 {
+                        let age = (py - WF_TOP) as usize;
+                        if let Some(row) = wf.row_at_age(age) {
+                            for (bin, &dbm) in row.iter().enumerate() {
+                                let col = rssi_to_rgb565(dbm);
+                                let _ = Rectangle::new(
+                                    Point::new((bin * 5) as i32, py as i32),
+                                    Size::new(5, 1),
+                                )
+                                .into_styled(PrimitiveStyle::with_fill(col))
+                                .draw(display);
+                            }
+                        }
+                    }
+                    // Cursor crosshair & peak marker
+                    let cur_x = (self.waterfall_cursor_bin as i32) * 5 + 2;
+                    let _ = Line::new(
+                        Point::new(cur_x, WF_TOP as i32),
+                        Point::new(cur_x, WF_BOT as i32 - 1),
+                    )
+                    .into_styled(PrimitiveStyle::with_stroke(sec, 1))
+                    .draw(display);
+                    let pk_x = (self.waterfall_peak_bin as i32) * 5 + 2;
+                    let _ = Rectangle::new(Point::new(pk_x - 1, WF_TOP as i32 - 2), Size::new(3, 2))
+                        .into_styled(PrimitiveStyle::with_fill(warn))
+                        .draw(display);
+                } else {
+                    let _ = Text::new(
+                        "PSRAM unavailable - Waterfall disabled",
+                        Point::new(36, 96),
+                        text_chg,
+                    )
+                    .draw(display);
+                }
+
+                let _ = Text::new(
+                    "[ENC:Cursor  SEL:RX  HOLD:Band]",
+                    Point::new(6, 158),
+                    text_sec,
+                )
+                .draw(display);
+            }
+            ActiveView::SubGhzCustomTx => {
+                let f_i = self.custom_tx_freq_mhz as u32;
+                let f_f = ((self.custom_tx_freq_mhz - f_i as f64) * 100.0 + 0.5) as u32;
+                let mut rows: [String<48>; 7] = [
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                ];
+                let _ = write!(rows[0], "Freq:   {}.{:02} MHz (HOLD:Band)", f_i, f_f);
+                let _ = write!(rows[1], "Mod:    {}", self.custom_tx_mod.label());
+                let _ = write!(rows[2], "Proto:  {}", self.custom_tx_proto.label());
+                let _ = write!(
+                    rows[3],
+                    "Data:   0x{:06X} (dig:{})",
+                    self.custom_tx_payload & 0x00FF_FFFF,
+                    self.custom_tx_digit
+                );
+                if self.custom_tx_proto == CustomTxProtocol::SomfyRts {
+                    let _ = write!(
+                        rows[4],
+                        "Btn:    0x{:X} ({}) Cnt:{:04X}",
+                        self.custom_tx_btn,
+                        somfy_cmd_name(self.custom_tx_btn),
+                        self.custom_tx_cnt
+                    );
+                } else {
+                    let _ = write!(rows[4], "Btn:    0x{:X}", self.custom_tx_btn);
+                }
+                let _ = write!(rows[5], "Repeat: {}x burst", self.custom_tx_repeats);
+                let _ = write!(rows[6], "[ TX NOW ]");
+
+                for (idx, line) in rows.iter().enumerate() {
+                    let y = 26 + (idx as i32) * 18;
+                    let selected = idx == self.custom_tx_row;
+                    if selected {
+                        let fill = if self.custom_tx_editing { chg } else { pri };
+                        let _ = Rectangle::new(Point::new(6, y), Size::new(308, 16))
+                            .into_styled(PrimitiveStyle::with_fill(fill))
+                            .draw(display);
+                    }
+                    let style = if selected { text_sel } else { text_sec };
+                    let _ = Text::new(line.as_str(), Point::new(12, y + 11), style).draw(display);
+                }
+                let hint = if self.custom_tx_editing {
+                    "[ENC:Edit  SEL:Done  HOLD:Digit]"
+                } else {
+                    "[ENC:Nav  SEL:Edit/TX  BACK:Exit]"
+                };
+                let _ = Text::new(hint, Point::new(12, 162), text_pri).draw(display);
             }
             ActiveView::IrLive => {
                 if let Some(ir) = self.last_ir {
@@ -2142,7 +2633,7 @@ mod tests {
         assert_eq!(dash.active_view, ActiveView::SubGhzAnalyzer);
         assert!(dash.back());
 
-        dash.move_selection(1);
+        dash.move_selection(3);
         assert_eq!(dash.select(), Some(MenuAction::SubGhzCycleFreq));
         assert!((dash.freq_mhz - 868.35).abs() < 0.01);
         assert_eq!(dash.select(), Some(MenuAction::SubGhzCycleFreq));
@@ -2348,5 +2839,45 @@ mod tests {
         dash.clear_toast();
         assert_eq!(dash.toast_msg, None);
         assert!(dash.dirty_status);
+    }
+
+    #[test]
+    fn subghz_waterfall_and_custom_tx_builder_flow() {
+        // CC1101 frequency stepping skips PLL gaps cleanly
+        assert_eq!(step_valid_cc1101_freq(350.0, 1), 387.0);
+        assert_eq!(step_valid_cc1101_freq(468.0, 1), 779.0);
+        assert_eq!(step_valid_cc1101_freq(928.0, 1), 300.0);
+        assert_eq!(step_valid_cc1101_freq(387.0, -1), 350.0);
+
+        let mut dash = DashboardState::new();
+        // Enter Sub-GHz -> Spectrum Waterfall (index 2)
+        assert_eq!(dash.select(), None);
+        dash.move_selection(2);
+        assert_eq!(dash.select(), Some(MenuAction::SubGhzWaterfall));
+        assert_eq!(dash.active_view, ActiveView::SubGhzWaterfall);
+        let f0 = dash.waterfall_cursor_freq_mhz();
+        dash.move_selection(3);
+        assert!(dash.waterfall_cursor_freq_mhz() > f0);
+        let rx_freq = dash.waterfall_jump_to_rx();
+        assert_eq!(dash.active_view, ActiveView::SubGhzLive);
+        assert!((dash.freq_mhz - rx_freq).abs() < 0.001);
+
+        // Return to Sub-GHz menu -> Custom TX Builder (index 3)
+        assert!(dash.back());
+        dash.move_selection(1);
+        assert_eq!(dash.select(), Some(MenuAction::SubGhzCustomTx));
+        assert_eq!(dash.active_view, ActiveView::SubGhzCustomTx);
+        // Select Proto row (2) and cycle to SomfyRts
+        dash.move_selection(2);
+        assert!(!dash.custom_tx_press_select()); // NiceFlo12
+        assert!(!dash.custom_tx_press_select()); // SomfyRts
+        assert_eq!(dash.custom_tx_proto, CustomTxProtocol::SomfyRts);
+        let (dec_opt, _) = dash.build_custom_tx_frame();
+        let dec = dec_opt.expect("Somfy RTS frame");
+        assert_eq!(dec.protocol, SubGhzProtocol::SomfyTelis);
+        assert_eq!(dec.cnt, 1);
+        // Rolling counter increments on next TX
+        let (dec2, _) = dash.build_custom_tx_frame();
+        assert_eq!(dec2.unwrap().cnt, 2);
     }
 }

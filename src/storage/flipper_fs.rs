@@ -76,6 +76,10 @@ pub struct SubGhzRawFile {
     pub bits: u8,
     pub key: u64,
     pub te_us: u16,
+    pub serial: u32,
+    pub btn: u8,
+    pub cnt: u16,
+    pub extra: u8,
     pub raw_data: Vec<i32, 512>,
 }
 
@@ -121,6 +125,26 @@ pub fn format_sub_decoded(freq_hz: u32, dec: &DecodedSubGhz, out: &mut String<25
         dec.key,
         dec.te_us
     );
+    match dec.protocol {
+        SubGhzProtocol::KeeLoq => {
+            let _ = write!(
+                out,
+                "Serial: {:07X}\nBtn: {:X}\nVLow: {}\nRepeat: {}\n",
+                dec.serial,
+                dec.btn,
+                dec.keeloq_vlow() as u8,
+                dec.keeloq_repeat() as u8
+            );
+        }
+        SubGhzProtocol::SomfyTelis => {
+            let _ = write!(
+                out,
+                "Serial: {:06X}\nBtn: {:X}\nCnt: {:04X}\nExtra: {:02X}\n",
+                dec.serial, dec.btn, dec.cnt, dec.extra
+            );
+        }
+        _ => {}
+    }
 }
 
 pub fn parse_sub_line(line: &str, out: &mut SubGhzRawFile) {
@@ -152,6 +176,30 @@ pub fn parse_sub_line(line: &str, out: &mut SubGhzRawFile) {
     } else if let Some(val) = line.strip_prefix("TE:") {
         if let Ok(te) = val.trim().parse::<u16>() {
             out.te_us = te;
+        }
+    } else if let Some(val) = line.strip_prefix("Serial:") {
+        if let Ok(ser) = u32::from_str_radix(val.trim(), 16) {
+            out.serial = ser;
+        }
+    } else if let Some(val) = line.strip_prefix("Btn:") {
+        if let Ok(b) = u8::from_str_radix(val.trim(), 16) {
+            out.btn = b;
+        }
+    } else if let Some(val) = line.strip_prefix("Cnt:") {
+        if let Ok(c) = u16::from_str_radix(val.trim(), 16) {
+            out.cnt = c;
+        }
+    } else if let Some(val) = line.strip_prefix("Extra:") {
+        if let Ok(ex) = u8::from_str_radix(val.trim(), 16) {
+            out.extra = ex;
+        }
+    } else if let Some(val) = line.strip_prefix("VLow:") {
+        if val.trim() == "1" {
+            out.extra |= 0x01;
+        }
+    } else if let Some(val) = line.strip_prefix("Repeat:") {
+        if val.trim() == "1" {
+            out.extra |= 0x02;
         }
     } else if let Some(val) = line.strip_prefix("RAW_Data:") {
         for tok in val.split_whitespace() {
@@ -432,6 +480,10 @@ pub fn build_preview_from_text(
                 bits: 0,
                 key: 0,
                 te_us: 0,
+                serial: 0,
+                btn: 0,
+                cnt: 0,
+                extra: 0,
                 raw_data: Vec::new(),
             };
             for line in content.lines() {
@@ -926,6 +978,10 @@ impl StorageManager {
             bits: 0,
             key: 0,
             te_us: 0,
+            serial: 0,
+            btn: 0,
+            cnt: 0,
+            extra: 0,
             raw_data: Vec::new(),
         };
 
@@ -1675,6 +1731,10 @@ impl StorageManager {
             bits: 0,
             key: 0,
             te_us: 0,
+            serial: 0,
+            btn: 0,
+            cnt: 0,
+            extra: 0,
             raw_data: Vec::new(),
         };
 
@@ -1763,6 +1823,10 @@ mod tests {
             bits: 0,
             key: 0,
             te_us: 0,
+            serial: 0,
+            btn: 0,
+            cnt: 0,
+            extra: 0,
             raw_data: Vec::new(),
         };
         for l in hdr.lines().chain(chunk.lines()) {
@@ -1776,30 +1840,12 @@ mod tests {
     #[test]
     fn flipper_sub_decoded_roundtrip() {
         let cases = [
-            DecodedSubGhz {
-                protocol: SubGhzProtocol::Princeton,
-                key: 0x00A5_5A3C,
-                bits: 24,
-                te_us: 350,
-            },
-            DecodedSubGhz {
-                protocol: SubGhzProtocol::Ev1527,
-                key: 0x00F1_2345,
-                bits: 24,
-                te_us: 250,
-            },
-            DecodedSubGhz {
-                protocol: SubGhzProtocol::Came,
-                key: 0x0ABC,
-                bits: 12,
-                te_us: 320,
-            },
-            DecodedSubGhz {
-                protocol: SubGhzProtocol::NiceFlo,
-                key: 0x00D4_E5F6,
-                bits: 24,
-                te_us: 700,
-            },
+            DecodedSubGhz::fixed(SubGhzProtocol::Princeton, 0x00A5_5A3C, 24, 350),
+            DecodedSubGhz::fixed(SubGhzProtocol::Ev1527, 0x00F1_2345, 24, 250),
+            DecodedSubGhz::fixed(SubGhzProtocol::Came, 0x0ABC, 12, 320),
+            DecodedSubGhz::fixed(SubGhzProtocol::NiceFlo, 0x00D4_E5F6, 24, 700),
+            DecodedSubGhz::keeloq(0xCAFE_BABE, 0x0123_4567, 0x05, true, false, 400),
+            DecodedSubGhz::somfy_telis(0xA7, 0x2, 0x0142, 0x123456, 640),
         ];
 
         for dec in cases {
@@ -1812,6 +1858,10 @@ mod tests {
                 bits: 0,
                 key: 0,
                 te_us: 0,
+                serial: 0,
+                btn: 0,
+                cnt: 0,
+                extra: 0,
                 raw_data: Vec::new(),
             };
             for l in text.lines() {
@@ -1822,6 +1872,10 @@ mod tests {
             assert_eq!(parsed.bits, dec.bits);
             assert_eq!(parsed.key, dec.key);
             assert_eq!(parsed.te_us, dec.te_us);
+            assert_eq!(parsed.serial, dec.serial);
+            assert_eq!(parsed.btn, dec.btn);
+            assert_eq!(parsed.cnt, dec.cnt);
+            assert_eq!(parsed.extra, dec.extra);
         }
     }
 

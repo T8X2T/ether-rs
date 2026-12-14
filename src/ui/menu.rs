@@ -35,6 +35,8 @@ pub enum MenuAction {
     OpenSubmenu(MenuId),
     SubGhzRead,
     SubGhzFreqAnalyzer,
+    SubGhzWaterfall,
+    SubGhzCustomTx,
     SubGhzCycleFreq,
     SubGhzSaved,
     IrRead,
@@ -126,6 +128,8 @@ pub fn build_menu(id: MenuId) -> OptionList<12> {
         MenuId::SubGhz => {
             list.push("Read / Sniff", MenuAction::SubGhzRead)
                 .push("Freq Analyzer", MenuAction::SubGhzFreqAnalyzer)
+                .push("Spectrum Waterfall", MenuAction::SubGhzWaterfall)
+                .push("Custom TX Builder", MenuAction::SubGhzCustomTx)
                 .push("Cycle Freq", MenuAction::SubGhzCycleFreq)
                 .push("Saved .sub Files", MenuAction::SubGhzSaved);
         }
@@ -266,9 +270,11 @@ mod tests {
         assert_eq!(files.as_slice()[5].action, MenuAction::FilesSdInfo);
 
         let rf = build_menu(MenuId::SubGhz);
-        assert_eq!(rf.as_slice().len(), 4);
-        assert_eq!(rf.as_slice()[2].action, MenuAction::SubGhzCycleFreq);
-        assert_eq!(rf.as_slice()[3].action, MenuAction::SubGhzSaved);
+        assert_eq!(rf.as_slice().len(), 6);
+        assert_eq!(rf.as_slice()[2].action, MenuAction::SubGhzWaterfall);
+        assert_eq!(rf.as_slice()[3].action, MenuAction::SubGhzCustomTx);
+        assert_eq!(rf.as_slice()[4].action, MenuAction::SubGhzCycleFreq);
+        assert_eq!(rf.as_slice()[5].action, MenuAction::SubGhzSaved);
 
         let ir = build_menu(MenuId::Infrared);
         assert_eq!(ir.as_slice().len(), 3);

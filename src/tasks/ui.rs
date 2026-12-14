@@ -59,6 +59,26 @@ async fn handle_input_event(
                 ActiveView::SubGhzLive => {
                     let _ = RF_COMMANDS.try_send(RfCommand::TransmitRaw);
                 }
+                ActiveView::SubGhzWaterfall => {
+                    let freq = dash.waterfall_jump_to_rx();
+                    crate::modules::rf::waterfall::close_waterfall().await;
+                    let _ = RF_COMMANDS.try_send(RfCommand::SetFreq(freq));
+                    let _ = RF_COMMANDS.try_send(RfCommand::StartRx);
+                }
+                ActiveView::SubGhzCustomTx => {
+                    if dash.custom_tx_press_select() {
+                        let (decoded, raw_pattern) = dash.build_custom_tx_frame();
+                        let _ = RF_COMMANDS.try_send(RfCommand::TransmitCustom {
+                            freq_mhz: dash.custom_tx_freq_mhz,
+                            preset: dash.custom_tx_mod.profile(),
+                            decoded,
+                            raw_pattern,
+                            repeats: dash.custom_tx_repeats,
+                        });
+                        dash.last_input_label = "RF TX";
+                        let _ = APP_EVENTS.try_send(AppEvent::SavedFile("RF CUSTOM TX SENT"));
+                    }
+                }
                 ActiveView::IrLive => {
                     if let Some(frame) = dash.last_ir {
                         let _ = IR_COMMANDS.try_send(IrCommand::SendFrame(frame));
@@ -241,6 +261,28 @@ async fn handle_input_event(
                                 let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
                                 let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
                                 let _ = RF_COMMANDS.try_send(RfCommand::StartAnalyzer);
+                            }
+                            MenuAction::SubGhzWaterfall => {
+                                let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
+                                let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
+                                let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
+                                dash.waterfall_psram_ok =
+                                    crate::modules::rf::waterfall::open_waterfall(
+                                        dash.waterfall_band_idx,
+                                    )
+                                    .await;
+                                dash.dirty_body = true;
+                                let _ = RF_COMMANDS.try_send(RfCommand::StartWaterfall {
+                                    band_idx: dash.waterfall_band_idx,
+                                });
+                            }
+                            MenuAction::SubGhzCustomTx => {
+                                let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
+                                let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
+                                let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
+                                let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                             }
                             MenuAction::SubGhzCycleFreq => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::SetFreq(dash.freq_mhz));
@@ -433,6 +475,13 @@ async fn handle_input_event(
                         decoded: dash.last_decoded,
                     });
                 }
+                ActiveView::SubGhzWaterfall => {
+                    let band = dash.waterfall_cycle_band();
+                    let _ = RF_COMMANDS.try_send(RfCommand::SetWaterfallBand(band));
+                }
+                ActiveView::SubGhzCustomTx => {
+                    dash.custom_tx_hold_select();
+                }
                 ActiveView::IrLive => {
                     let _ = STORAGE_COMMANDS.try_send(StorageCommand::SaveIrCapture {
                         frame: dash.last_ir,
@@ -504,6 +553,13 @@ async fn handle_input_event(
             dash.sleep_countdown = None;
             match dash.active_view {
                 ActiveView::SubGhzLive | ActiveView::SubGhzAnalyzer => {
+                    let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
+                }
+                ActiveView::SubGhzWaterfall => {
+                    let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
+                    crate::modules::rf::waterfall::close_waterfall().await;
+                }
+                ActiveView::SubGhzCustomTx if !dash.custom_tx_editing => {
                     let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                 }
                 ActiveView::IrLive | ActiveView::IrTvBGone => {
@@ -835,6 +891,13 @@ pub async fn ui_task(
                     dash.analyzer_peak_idx = peak_idx;
                     dash.analyzer_peak_dbm = peak_dbm;
                     if dash.active_view == ActiveView::SubGhzAnalyzer {
+                        dash.dirty_body = true;
+                    }
+                }
+                RfTelemetry::WaterfallRow { peak_bin, peak_dbm } => {
+                    dash.waterfall_peak_bin = peak_bin;
+                    dash.waterfall_peak_dbm = peak_dbm;
+                    if dash.active_view == ActiveView::SubGhzWaterfall {
                         dash.dirty_body = true;
                     }
                 }

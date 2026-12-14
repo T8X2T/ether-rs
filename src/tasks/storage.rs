@@ -219,6 +219,10 @@ async fn load_sub_chunked(
         bits: 0,
         key: 0,
         te_us: 0,
+        serial: 0,
+        btn: 0,
+        cnt: 0,
+        extra: 0,
         raw_data: Vec::new(),
     };
     let mut offset: u32 = 0;
@@ -739,6 +743,10 @@ pub async fn storage_task(dev: SdCardDevice) {
                             key: sub.key,
                             bits: sub.bits.max(12),
                             te_us: sub.te_us.max(150),
+                            serial: sub.serial,
+                            btn: sub.btn,
+                            cnt: sub.cnt,
+                            extra: sub.extra,
                         };
                         let encoded = encode_ook(&dec);
                         let _ = tx_buf.extend_from_slice(&encoded);

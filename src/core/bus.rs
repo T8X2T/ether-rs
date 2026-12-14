@@ -40,11 +40,22 @@ pub enum RfCommand {
     SetFreq(f64),
     StartRx,
     StartAnalyzer,
+    StartWaterfall {
+        band_idx: u8,
+    },
+    SetWaterfallBand(u8),
     StopRx,
     TransmitRaw,
     TransmitTempFreq {
         freq_mhz: f64,
         preset: ModulationProfile,
+    },
+    TransmitCustom {
+        freq_mhz: f64,
+        preset: ModulationProfile,
+        decoded: Option<DecodedSubGhz>,
+        raw_pattern: u16,
+        repeats: u8,
     },
     Sleep,
 }
@@ -59,6 +70,10 @@ pub enum RfTelemetry {
     AnalyzerSweep {
         rssi: [i16; 7],
         peak_idx: usize,
+        peak_dbm: i16,
+    },
+    WaterfallRow {
+        peak_bin: u8,
         peak_dbm: i16,
     },
 }
