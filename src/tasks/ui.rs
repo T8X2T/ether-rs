@@ -51,7 +51,14 @@ async fn handle_input_event(
 ) {
     match event {
         InputEvent::EncoderStep(step) => {
-            dash.move_selection(step);
+            if dash.active_view == ActiveView::FilePreview
+                && matches_ext(dash.file_preview.name.as_str(), "NFC")
+                && step != 0
+            {
+                dash.open_nfc_inspector(true);
+            } else {
+                dash.move_selection(step);
+            }
         }
         InputEvent::SelectShort => {
             dash.record_input(0, "SEL");
@@ -94,8 +101,23 @@ async fn handle_input_event(
                     dash.nfc_blocks = 0;
                     dash.nfc_pages = 0;
                     dash.dirty_body = true;
-                    let dump = dash.active_title == "NFC Dump";
-                    let _ = NFC_COMMANDS.try_send(NfcCommand::StartPoll { dump });
+                    match dash.active_title {
+                        "EMV Reader" => {
+                            let _ = NFC_COMMANDS.try_send(NfcCommand::StartEmv);
+                        }
+                        "SRIX4K / ST25TB" => {
+                            let _ = NFC_COMMANDS.try_send(NfcCommand::StartSrix);
+                        }
+                        title => {
+                            let dump = title == "NFC Dump";
+                            let _ = NFC_COMMANDS.try_send(NfcCommand::StartPoll { dump });
+                        }
+                    }
+                }
+                ActiveView::NfcInspector => {
+                    dash.last_input_label = "NFC WRITE";
+                    let _ = NFC_COMMANDS.try_send(NfcCommand::StartWrite);
+                    let _ = APP_EVENTS.try_send(AppEvent::SavedFile("PRESENT TAG TO WRITE"));
                 }
                 ActiveView::WifiScan => {
                     let _ = dash.open_wifi_detail();
@@ -320,6 +342,20 @@ async fn handle_input_event(
                                 let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
                                 let _ = NFC_COMMANDS.try_send(NfcCommand::StartPoll { dump: true });
                             }
+                            MenuAction::NfcEmvRead => {
+                                let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
+                                let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
+                                let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
+                                let _ = NFC_COMMANDS.try_send(NfcCommand::StartEmv);
+                            }
+                            MenuAction::NfcSrixRead => {
+                                let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
+                                let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
+                                let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
+                                let _ = NFC_COMMANDS.try_send(NfcCommand::StartSrix);
+                            }
                             MenuAction::WifiScanAps => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                                 let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
@@ -490,6 +526,10 @@ async fn handle_input_event(
                 ActiveView::NfcLive => {
                     let _ = STORAGE_COMMANDS.try_send(StorageCommand::SaveNfcCapture);
                 }
+                ActiveView::NfcInspector => {
+                    dash.last_input_label = "NFC EMU";
+                    let _ = NFC_COMMANDS.try_send(NfcCommand::StartEmulate);
+                }
                 ActiveView::WifiDetail | ActiveView::WifiScan => {
                     if let Some((bssid, channel)) = dash.selected_wifi_ap() {
                         let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
@@ -565,7 +605,7 @@ async fn handle_input_event(
                 ActiveView::IrLive | ActiveView::IrTvBGone => {
                     let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
                 }
-                ActiveView::NfcLive => {
+                ActiveView::NfcLive | ActiveView::NfcInspector => {
                     let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
                 }
                 ActiveView::WifiScan => {

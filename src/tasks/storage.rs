@@ -24,8 +24,8 @@ use crate::{
             DeviceConfig, FilePreview, IrSignalFile, MAX_CUSTOM_MIFARE_KEYS, StorageError,
             StorageManager, SubGhzRawFile, build_preview_from_text, folder_for_path_and_name,
             format_ir_raw_header, format_nfc_block, format_nfc_header, format_nfc_page,
-            format_sub_raw_chunk, format_sub_raw_header, parse_ir_line, parse_mifare_keys_dic,
-            parse_nfc_line, parse_sub_line,
+            format_nfc_srix_block, format_sub_raw_chunk, format_sub_raw_header, parse_ir_line,
+            parse_mifare_keys_dic, parse_nfc_line, parse_sub_line,
         },
         sd_browser::{DirPage, EtherFolder, is_valid_fat_name},
     },
@@ -330,8 +330,10 @@ async fn load_nfc_chunked(
         out.uid.clear();
         out.atqa = [0, 0];
         out.sak = 0;
+        out.ats.clear();
         out.blocks.clear();
         out.pages.clear();
+        out.emv = None;
     }
 
     let mut offset: u32 = 0;
@@ -480,15 +482,19 @@ async fn save_nfc_dump_chunked(
     filename: &str,
 ) -> Result<(), StorageError> {
     let mut batch: String<512> = String::new();
-    let (total_blocks, total_pages) = {
+    let (total_blocks, total_pages, is_srix) = {
         let guard = NFC_SAVE_STAGING.lock().await;
         let Some(dump) = guard.as_ref() else {
             return Err(StorageError::EndOfFile);
         };
-        let mut hdr: String<192> = String::new();
+        let mut hdr: String<320> = String::new();
         format_nfc_header(dump, &mut hdr);
         let _ = batch.push_str(hdr.as_str());
-        (dump.blocks.len(), dump.pages.len())
+        (
+            dump.blocks.len(),
+            dump.pages.len(),
+            dump.device_type == NfcDeviceType::Srix4k,
+        )
     };
 
     let mut blk_idx: usize = 0;
@@ -519,7 +525,11 @@ async fn save_nfc_dump_chunked(
                     let Some(page) = dump.pages.get(pg_idx) else {
                         return Err(StorageError::EndOfFile);
                     };
-                    format_nfc_page(pg_idx, page, &mut pg_line);
+                    if is_srix {
+                        format_nfc_srix_block(pg_idx, page, &mut pg_line);
+                    } else {
+                        format_nfc_page(pg_idx, page, &mut pg_line);
+                    }
                     if batch.len() + pg_line.len() > batch.capacity() {
                         break;
                     }
@@ -723,6 +733,15 @@ pub async fn storage_task(dev: SdCardDevice) {
                         filename.as_str(),
                     )
                 });
+                if crate::storage::sd_browser::matches_ext(filename.as_str(), "NFC") {
+                    let _ = load_nfc_chunked(
+                        &mut storage,
+                        spi_bus,
+                        path.as_str(),
+                        filename.as_str(),
+                    )
+                    .await;
+                }
                 {
                     let mut slot = FILE_PREVIEW_STAGING.lock().await;
                     *slot = Some(preview);

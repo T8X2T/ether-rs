@@ -26,6 +26,9 @@ use heapless::Vec;
 enum NfcMode {
     Idle,
     Poll { dump: bool },
+    Emv,
+    Srix,
+    SrixWrite,
     Write,
     Emulate,
 }
@@ -95,18 +98,56 @@ pub async fn nfc_task(dev: Pn532Device) {
                     }));
                     mode = NfcMode::Poll { dump };
                 }
-                NfcCommand::StartWrite => {
+                NfcCommand::StartEmv => {
                     if fw_info.is_none() || pn532.sam_configuration().await.is_err() {
                         fw_info = probe_and_configure_pn532(&mut pn532).await;
                     }
                     armed = fw_info.is_some() && pn532.start_passive_target_detection().await.is_ok();
                     idle_ticks = 0;
                     let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
+                        r: 0,
+                        g: 160,
+                        b: 255,
+                    }));
+                    mode = NfcMode::Emv;
+                }
+                NfcCommand::StartSrix => {
+                    if fw_info.is_none() || pn532.sam_configuration().await.is_err() {
+                        fw_info = probe_and_configure_pn532(&mut pn532).await;
+                    }
+                    armed = false;
+                    idle_ticks = 0;
+                    let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
+                        r: 255,
+                        g: 180,
+                        b: 0,
+                    }));
+                    mode = NfcMode::Srix;
+                }
+                NfcCommand::StartWrite => {
+                    if fw_info.is_none() || pn532.sam_configuration().await.is_err() {
+                        fw_info = probe_and_configure_pn532(&mut pn532).await;
+                    }
+                    let is_srix = {
+                        let guard = NFC_SAVE_STAGING.lock().await;
+                        guard
+                            .as_ref()
+                            .is_some_and(|d| d.device_type == NfcDeviceType::Srix4k)
+                    };
+                    let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
                         r: 255,
                         g: 64,
                         b: 0,
                     }));
-                    mode = NfcMode::Write;
+                    idle_ticks = 0;
+                    if is_srix {
+                        armed = false;
+                        mode = NfcMode::SrixWrite;
+                    } else {
+                        armed = fw_info.is_some()
+                            && pn532.start_passive_target_detection().await.is_ok();
+                        mode = NfcMode::Write;
+                    }
                 }
                 NfcCommand::StartEmulate => {
                     if fw_info.is_none() || pn532.sam_configuration().await.is_err() {
@@ -161,13 +202,88 @@ pub async fn nfc_task(dev: Pn532Device) {
                 },
                 Either::Second(()) => {}
             },
-            NfcMode::Poll { .. } | NfcMode::Write => {
+            NfcMode::Srix | NfcMode::SrixWrite => {
+                match select(NFC_COMMANDS.receive(), Timer::after(Duration::from_millis(80))).await {
+                    Either::First(cmd) => match cmd {
+                        NfcCommand::StopPoll => {
+                            let _ = pn532.sam_configuration().await;
+                            let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
+                            mode = NfcMode::Idle;
+                        }
+                        NfcCommand::PowerDown => {
+                            let _ = pn532.power_down().await;
+                            NFC_SLEEP_DONE.signal(());
+                            mode = NfcMode::Idle;
+                        }
+                        other => {
+                            let _ = NFC_COMMANDS.try_send(other);
+                            mode = NfcMode::Idle;
+                        }
+                    },
+                    Either::Second(()) => {
+                        if let Some(uid) = pn532.srix_initiate_and_select().await {
+                            if mode == NfcMode::SrixWrite {
+                                let written = {
+                                    let slot = NFC_SAVE_STAGING.lock().await;
+                                    if let Some(dump_ref) = slot.as_ref() {
+                                        let (w, _s) = pn532.write_srix_dump(dump_ref).await;
+                                        w
+                                    } else {
+                                        0
+                                    }
+                                };
+                                let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(
+                                    if written > 0 {
+                                        Rgb { r: 0, g: 220, b: 48 }
+                                    } else {
+                                        Rgb { r: 220, g: 0, b: 0 }
+                                    },
+                                ));
+                                let _ = APP_EVENTS.try_send(AppEvent::SavedFile(
+                                    if written > 0 { "SRIX WRITTEN" } else { "WRITE FAIL" },
+                                ));
+                                mode = NfcMode::Idle;
+                                continue;
+                            }
+                            let (pages, uid_out) = {
+                                let mut slot = NFC_SAVE_STAGING.lock().await;
+                                let out = slot.get_or_insert_with(|| {
+                                    NfcDump::new(NfcDeviceType::Srix4k, Vec::new(), [0, 0], 0)
+                                });
+                                pn532.dump_srix_into(&uid, out).await;
+                                (out.pages.len() as u16, out.uid.clone())
+                            };
+                            let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
+                                r: 0,
+                                g: 220,
+                                b: 48,
+                            }));
+                            let _ = embassy_time::with_timeout(
+                                Duration::from_millis(50),
+                                APP_EVENTS.send(AppEvent::NfcTag {
+                                    device_type: NfcDeviceType::Srix4k,
+                                    uid: uid_out,
+                                    atqa: [0x00, 0x00],
+                                    sak: 0x00,
+                                    blocks: 0,
+                                    pages,
+                                }),
+                            )
+                            .await;
+                            mode = NfcMode::Idle;
+                        }
+                    }
+                }
+            }
+            NfcMode::Poll { .. } | NfcMode::Emv | NfcMode::Write => {
                 if !armed {
                     match select(NFC_COMMANDS.receive(), Timer::after(Duration::from_millis(250)))
                         .await
                     {
                         Either::First(cmd) => match cmd {
                             NfcCommand::StartPoll { dump: d } => mode = NfcMode::Poll { dump: d },
+                            NfcCommand::StartEmv => mode = NfcMode::Emv,
+                            NfcCommand::StartSrix => mode = NfcMode::Srix,
                             NfcCommand::StartWrite => mode = NfcMode::Write,
                             NfcCommand::StartEmulate => {
                                 let _ = NFC_COMMANDS.try_send(NfcCommand::StartEmulate);
@@ -212,6 +328,17 @@ pub async fn nfc_task(dev: Pn532Device) {
                                 && pn532.start_passive_target_detection().await.is_ok();
                             idle_ticks = 0;
                             mode = NfcMode::Poll { dump: d };
+                        }
+                        NfcCommand::StartEmv => {
+                            armed = fw_info.is_some()
+                                && pn532.start_passive_target_detection().await.is_ok();
+                            idle_ticks = 0;
+                            mode = NfcMode::Emv;
+                        }
+                        NfcCommand::StartSrix => {
+                            armed = false;
+                            idle_ticks = 0;
+                            mode = NfcMode::Srix;
                         }
                         NfcCommand::StartWrite => {
                             armed = fw_info.is_some()
@@ -263,8 +390,11 @@ pub async fn nfc_task(dev: Pn532Device) {
                                             let _ = out.uid.extend_from_slice(&tag.uid);
                                             out.atqa = tag.atqa;
                                             out.sak = tag.sak;
+                                            out.ats.clear();
+                                            let _ = out.ats.extend_from_slice(&tag.ats);
                                             out.blocks.clear();
                                             out.pages.clear();
+                                            out.emv = None;
                                         }
                                         let blocks = out.blocks.len() as u16;
                                         let pages = out.pages.len() as u16;
@@ -296,13 +426,58 @@ pub async fn nfc_task(dev: Pn532Device) {
                                         .await;
                                         mode = NfcMode::Idle;
                                     }
+                                    NfcMode::Emv => {
+                                        let (uid, atqa, sak) = {
+                                            let mut slot = NFC_SAVE_STAGING.lock().await;
+                                            let out = slot.get_or_insert_with(|| {
+                                                NfcDump::new(
+                                                    NfcDeviceType::EmvIsoDep,
+                                                    Vec::new(),
+                                                    [0, 0],
+                                                    0,
+                                                )
+                                            });
+                                            let _ = pn532.read_emv_into(&tag, out).await;
+                                            (out.uid.clone(), out.atqa, out.sak)
+                                        };
+                                        drop(custom_keys);
+                                        let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(
+                                            Rgb {
+                                                r: 0,
+                                                g: 220,
+                                                b: 48,
+                                            },
+                                        ));
+                                        let _ = embassy_time::with_timeout(
+                                            Duration::from_millis(50),
+                                            APP_EVENTS.send(AppEvent::NfcTag {
+                                                device_type: NfcDeviceType::EmvIsoDep,
+                                                uid,
+                                                atqa,
+                                                sak,
+                                                blocks: 0,
+                                                pages: 0,
+                                            }),
+                                        )
+                                        .await;
+                                        mode = NfcMode::Idle;
+                                    }
                                     NfcMode::Write => {
                                         let slot = NFC_SAVE_STAGING.lock().await;
                                         let written = if let Some(dump_ref) = slot.as_ref() {
-                                            let (w, _s) = pn532
-                                                .write_dump(&tag, dump_ref, &custom_keys)
-                                                .await;
-                                            w
+                                            if dump_ref.device_type == NfcDeviceType::Srix4k {
+                                                if pn532.srix_initiate_and_select().await.is_some() {
+                                                    let (w, _s) = pn532.write_srix_dump(dump_ref).await;
+                                                    w
+                                                } else {
+                                                    0
+                                                }
+                                            } else {
+                                                let (w, _s) = pn532
+                                                    .write_dump(&tag, dump_ref, &custom_keys)
+                                                    .await;
+                                                w
+                                            }
                                         } else {
                                             0
                                         };

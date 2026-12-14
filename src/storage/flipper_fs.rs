@@ -274,7 +274,7 @@ pub fn parse_ir_line(line: &str, out: &mut IrSignalFile) {
 }
 
 #[allow(dead_code)]
-pub fn format_nfc_header(dump: &NfcDump, out: &mut String<192>) {
+pub fn format_nfc_header(dump: &NfcDump, out: &mut String<320>) {
     out.clear();
     let _ = write!(
         out,
@@ -289,6 +289,36 @@ pub fn format_nfc_header(dump: &NfcDump, out: &mut String<192>) {
         "\nATQA: {:02X} {:02X}\nSAK: {:02X}\n",
         dump.atqa[0], dump.atqa[1], dump.sak
     );
+    if !dump.ats.is_empty() {
+        let _ = out.push_str("ATS:");
+        for &b in &dump.ats {
+            let _ = write!(out, " {:02X}", b);
+        }
+        let _ = out.push('\n');
+    }
+    if let Some(emv) = dump.emv.as_ref() {
+        if !emv.app_label.is_empty() {
+            let _ = writeln!(out, "Application: {}", emv.app_label.as_str());
+        }
+        if !emv.aid.is_empty() {
+            let _ = out.push_str("AID:");
+            for &b in &emv.aid {
+                let _ = write!(out, " {:02X}", b);
+            }
+            let _ = out.push('\n');
+        }
+        let mut masked_pan: String<24> = String::new();
+        emv.format_pan(true, &mut masked_pan);
+        let _ = writeln!(out, "Masked PAN: {}", masked_pan.as_str());
+        if emv.has_expiry {
+            let mut exp: String<8> = String::new();
+            emv.format_expiry(&mut exp);
+            let _ = writeln!(out, "Expiry: {}", exp.as_str());
+        }
+        if let Some(atc) = emv.atc {
+            let _ = writeln!(out, "ATC: {:04X}", atc);
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -299,6 +329,16 @@ pub fn format_nfc_block(idx: usize, block: &[u8; 16], out: &mut String<96>) {
         let _ = write!(out, " {:02X}", b);
     }
     let _ = out.push('\n');
+}
+
+#[allow(dead_code)]
+pub fn format_nfc_srix_block(idx: usize, block: &[u8; 4], out: &mut String<64>) {
+    out.clear();
+    let _ = writeln!(
+        out,
+        "Block {}: {:02X} {:02X} {:02X} {:02X}",
+        idx, block[0], block[1], block[2], block[3]
+    );
 }
 
 #[allow(dead_code)]
@@ -333,6 +373,13 @@ pub fn parse_nfc_line(line: &str, out: &mut NfcDump) {
         if let Ok(b) = u8::from_str_radix(val.trim(), 16) {
             out.sak = b;
         }
+    } else if let Some(val) = line.strip_prefix("ATS:") {
+        out.ats.clear();
+        for tok in val.split_whitespace() {
+            if let Ok(b) = u8::from_str_radix(tok, 16) {
+                let _ = out.ats.push(b);
+            }
+        }
     } else if let Some(rest) = line.strip_prefix("Block ") {
         if let Some((_, data)) = rest.split_once(':') {
             let mut blk = [0u8; 16];
@@ -345,6 +392,8 @@ pub fn parse_nfc_line(line: &str, out: &mut NfcDump) {
             }
             if count == 16 {
                 let _ = out.blocks.push(blk);
+            } else if count == 4 {
+                let _ = out.pages.push([blk[0], blk[1], blk[2], blk[3]]);
             }
         }
     } else if let Some(rest) = line.strip_prefix("Page ")
@@ -1216,7 +1265,7 @@ impl StorageManager {
         let nfc_dir = ether.open_dir("nfc")?;
         let file = nfc_dir.open_file_in_dir(filename, Mode::ReadWriteCreateOrTruncate)?;
 
-        let mut hdr: String<192> = String::new();
+        let mut hdr: String<320> = String::new();
         format_nfc_header(dump, &mut hdr);
         file.write(hdr.as_bytes())?;
 
@@ -1941,7 +1990,7 @@ mod tests {
         let _ = dump.blocks.push([0xAA; 16]);
         let _ = dump.pages.push([0x11, 0x22, 0x33, 0x44]);
 
-        let mut hdr: String<192> = String::new();
+        let mut hdr: String<320> = String::new();
         let mut blk: String<96> = String::new();
         let mut pg: String<64> = String::new();
         format_nfc_header(&dump, &mut hdr);
@@ -2093,7 +2142,7 @@ A0A1A2A3A4A5
             let _ = dump4k.blocks.push([i as u8; 16]);
         }
         let mut parsed4k = NfcDump::new(NfcDeviceType::Iso14443a, Vec::new(), [0, 0], 0);
-        let mut hdr: String<192> = String::new();
+        let mut hdr: String<320> = String::new();
         format_nfc_header(&dump4k, &mut hdr);
         for l in hdr.lines() {
             parse_nfc_line(l, &mut parsed4k);
@@ -2163,5 +2212,34 @@ A0A1A2A3A4A5
         let bad = parse_ap_config("ssid=GoodAP\npass=short\n");
         assert_eq!(bad.ssid.as_str(), "GoodAP");
         assert_eq!(bad.pass.as_str(), DEFAULT_AP_PASS);
+    }
+
+    #[test]
+    fn flipper_srix4k_nfc_roundtrip() {
+        let mut uid: Vec<u8, 10> = Vec::new();
+        let _ = uid.extend_from_slice(&[0xD0, 0x02, 0x1A, 0x2B, 0x3C, 0x4D, 0x5E, 0x6F]);
+        let mut srix = NfcDump::new(NfcDeviceType::Srix4k, uid.clone(), [0x00, 0x00], 0x00);
+        for blk in 0..128u8 {
+            let _ = srix.pages.push([blk, blk ^ 0x5A, 0xA5, 127 - blk]);
+        }
+
+        let mut hdr: String<320> = String::new();
+        format_nfc_header(&srix, &mut hdr);
+        assert!(hdr.as_str().contains("Device type: ST25TB"));
+
+        let mut parsed = NfcDump::new(NfcDeviceType::Iso14443a, Vec::new(), [0, 0], 0);
+        for l in hdr.lines() {
+            parse_nfc_line(l.trim(), &mut parsed);
+        }
+        let mut line: String<64> = String::new();
+        for (idx, blk) in srix.pages.iter().enumerate() {
+            format_nfc_srix_block(idx, blk, &mut line);
+            parse_nfc_line(line.trim(), &mut parsed);
+        }
+        assert_eq!(parsed.device_type, NfcDeviceType::Srix4k);
+        assert_eq!(parsed.uid.as_slice(), uid.as_slice());
+        assert_eq!(parsed.pages.len(), 128);
+        assert_eq!(parsed.pages[0], [0, 0x5A, 0xA5, 127]);
+        assert_eq!(parsed.pages[127], [127, 127 ^ 0x5A, 0xA5, 0]);
     }
 }

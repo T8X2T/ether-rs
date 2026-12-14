@@ -51,6 +51,7 @@ pub enum ActiveView {
     IrLive,
     IrTvBGone,
     NfcLive,
+    NfcInspector,
     WifiScan,
     WifiDetail,
     WifiAttack,
@@ -233,6 +234,9 @@ pub struct DashboardState {
     pub nfc_hw_ok: Option<bool>,
     pub nfc_fw_ver: (u8, u8),
     pub nfc_irq_low: bool,
+    pub nfc_emv_mask_pan: bool,
+    pub nfc_inspect_offset: usize,
+    pub nfc_inspect_from_file: bool,
     pub wifi_aps: WifiApTable<16>,
     pub wifi_selected: usize,
     pub wifi_detail_bssid: [u8; 6],
@@ -334,6 +338,9 @@ impl DashboardState {
             nfc_hw_ok: None,
             nfc_fw_ver: (0, 0),
             nfc_irq_low: false,
+            nfc_emv_mask_pan: true,
+            nfc_inspect_offset: 0,
+            nfc_inspect_from_file: false,
             wifi_aps: WifiApTable::new(),
             wifi_selected: 0,
             wifi_detail_bssid: [0; 6],
@@ -554,6 +561,21 @@ impl DashboardState {
                 );
                 self.dirty_body = true;
             }
+            ActiveView::NfcLive => {
+                if self.last_nfc_type == Some(NfcDeviceType::EmvIsoDep) {
+                    if delta != 0 {
+                        self.nfc_emv_mask_pan = !self.nfc_emv_mask_pan;
+                        self.dirty_body = true;
+                    }
+                } else if (self.nfc_blocks > 0 || self.nfc_pages > 0) && delta != 0 {
+                    self.open_nfc_inspector(false);
+                }
+            }
+            ActiveView::NfcInspector => {
+                let next = (self.nfc_inspect_offset as isize + delta as isize).max(0) as usize;
+                self.nfc_inspect_offset = next.min(512);
+                self.dirty_body = true;
+            }
             ActiveView::WifiScan => {
                 wrap_index(&mut self.wifi_selected, self.wifi_aps.as_slice().len(), delta);
                 self.dirty_body = true;
@@ -701,12 +723,16 @@ impl DashboardState {
                 );
                 Some(entry.action)
             }
-            MenuAction::NfcReadTag | MenuAction::NfcMifareDump => {
+            MenuAction::NfcReadTag
+            | MenuAction::NfcMifareDump
+            | MenuAction::NfcEmvRead
+            | MenuAction::NfcSrixRead => {
                 self.active_view = ActiveView::NfcLive;
-                self.active_title = if entry.action == MenuAction::NfcMifareDump {
-                    "NFC Dump"
-                } else {
-                    "NFC Reader"
+                self.active_title = match entry.action {
+                    MenuAction::NfcMifareDump => "NFC Dump",
+                    MenuAction::NfcEmvRead => "EMV Reader",
+                    MenuAction::NfcSrixRead => "SRIX4K / ST25TB",
+                    _ => "NFC Reader",
                 };
                 self.last_nfc_type = None;
                 self.last_nfc_uid.clear();
@@ -714,6 +740,7 @@ impl DashboardState {
                 self.last_nfc_sak = 0;
                 self.nfc_blocks = 0;
                 self.nfc_pages = 0;
+                self.nfc_emv_mask_pan = true;
                 self.dirty_status = true;
                 self.dirty_body = true;
                 Some(entry.action)
@@ -1222,7 +1249,28 @@ impl DashboardState {
         }
     }
 
+    pub fn open_nfc_inspector(&mut self, from_file: bool) {
+        self.active_view = ActiveView::NfcInspector;
+        self.active_title = "NFC Inspector";
+        self.nfc_inspect_offset = 0;
+        self.nfc_inspect_from_file = from_file;
+        self.dirty_status = true;
+        self.dirty_body = true;
+    }
+
     pub fn back(&mut self) -> bool {
+        if self.active_view == ActiveView::NfcInspector {
+            if self.nfc_inspect_from_file {
+                self.active_view = ActiveView::FilePreview;
+                self.active_title = "File Inspector";
+            } else {
+                self.active_view = ActiveView::NfcLive;
+                self.active_title = "NFC Dump";
+            }
+            self.dirty_status = true;
+            self.dirty_body = true;
+            return true;
+        }
         if self.active_view == ActiveView::SubGhzCustomTx && self.custom_tx_editing {
             self.custom_tx_editing = false;
             self.dirty_body = true;
@@ -1300,9 +1348,15 @@ impl DashboardState {
             display.begin_strip(y, bg);
             if self.active_view == ActiveView::SubGhzWaterfall {
                 let wf_guard = crate::modules::rf::waterfall::WATERFALL_STATE.lock().await;
-                self.draw_frame(display, y, wf_guard.as_ref());
+                self.draw_frame(display, y, wf_guard.as_ref(), None);
+            } else if matches!(
+                self.active_view,
+                ActiveView::NfcLive | ActiveView::NfcInspector
+            ) {
+                let nfc_guard = crate::sys::staging::NFC_SAVE_STAGING.lock().await;
+                self.draw_frame(display, y, None, nfc_guard.as_ref());
             } else {
-                self.draw_frame(display, y, None);
+                self.draw_frame(display, y, None, None);
             }
             display.flush_strip().await;
             y += STRIP_HEIGHT;
@@ -1318,6 +1372,7 @@ impl DashboardState {
         display: &mut St7789,
         strip_y: u16,
         waterfall: Option<&crate::modules::rf::waterfall::PsramWaterfall>,
+        nfc_dump: Option<&crate::modules::nfc::protocols::NfcDump>,
     ) {
         let pri = Rgb565::new(0x0F, 0x3E, 0x1F);
         let sec = Rgb565::WHITE;
@@ -1775,33 +1830,251 @@ impl DashboardState {
                 let _ = Text::new(&hw_line, Point::new(14, 38), hw_style).draw(display);
 
                 if let Some(dev_type) = self.last_nfc_type {
-                    let mut l1: String<40> = String::new();
-                    let mut l2: String<40> = String::new();
-                    let mut l3: String<40> = String::new();
-                    let mut l4: String<40> = String::new();
-                    let _ = write!(l1, "Type: {}", dev_type.flipper_name());
-                    let _ = l2.push_str("UID :");
-                    for &b in &self.last_nfc_uid {
-                        let _ = write!(l2, " {:02X}", b);
+                    let mut l1: String<48> = String::new();
+                    let mut l2: String<48> = String::new();
+                    let mut l3: String<48> = String::new();
+                    let mut l4: String<48> = String::new();
+                    if dev_type == NfcDeviceType::EmvIsoDep {
+                        if let Some(emv) = nfc_dump.and_then(|d| d.emv.as_ref()) {
+                            let label = if !emv.app_label.is_empty() {
+                                emv.app_label.as_str()
+                            } else {
+                                emv.brand_name()
+                            };
+                            let _ = write!(l1, "EMV: {} ({})", label, emv.brand_name());
+                            let mut pan_str: String<24> = String::new();
+                            emv.format_pan(self.nfc_emv_mask_pan, &mut pan_str);
+                            let _ = write!(l2, "PAN: {}", pan_str.as_str());
+                            let mut exp_str: String<8> = String::new();
+                            emv.format_expiry(&mut exp_str);
+                            if let Some(atc) = emv.atc {
+                                let _ = write!(l3, "Exp: {}  ATC: {:04X}", exp_str.as_str(), atc);
+                            } else {
+                                let _ = write!(l3, "Exp: {}  SAK: {:02X}", exp_str.as_str(), self.last_nfc_sak);
+                            }
+                            if !emv.cardholder.is_empty() {
+                                let _ = write!(l4, "Name: {}", emv.cardholder.as_str());
+                            } else {
+                                let _ = write!(
+                                    l4,
+                                    "PAN Mode: {}  [ENC:Toggle]",
+                                    if self.nfc_emv_mask_pan { "MASKED" } else { "FULL" }
+                                );
+                            }
+                        } else {
+                            let _ = write!(l1, "Type: EMV ISO-DEP");
+                            let _ = write!(l2, "No EMV app responded");
+                        }
+                        let _ = Text::new(&l1, Point::new(10, 56), text_pri).draw(display);
+                        let _ = Text::new(&l2, Point::new(10, 74), text_chg).draw(display);
+                        let _ = Text::new(&l3, Point::new(10, 92), text_sec).draw(display);
+                        let _ = Text::new(&l4, Point::new(10, 110), text_sec).draw(display);
+                        let _ = Text::new(
+                            "[ENC:Mask  SEL:Scan  HOLD:Save]",
+                            Point::new(10, 144),
+                            text_sec,
+                        )
+                        .draw(display);
+                    } else if let Some(amiibo) = nfc_dump.and_then(|d| d.amiibo_info()) {
+                        let _ = write!(
+                            l1,
+                            "NTAG215 (Amiibo) BCC:{}",
+                            if amiibo.bcc_valid { "OK" } else { "ERR" }
+                        );
+                        let _ = l2.push_str("UID:");
+                        for &b in &amiibo.uid {
+                            let _ = write!(l2, " {:02X}", b);
+                        }
+                        let _ = write!(
+                            l3,
+                            "CharID: {:02X}{:02X}{:02X}{:02X} {:02X}{:02X}{:02X}{:02X}",
+                            amiibo.char_game_id[0],
+                            amiibo.char_game_id[1],
+                            amiibo.char_game_id[2],
+                            amiibo.char_game_id[3],
+                            amiibo.char_game_id[4],
+                            amiibo.char_game_id[5],
+                            amiibo.char_game_id[6],
+                            amiibo.char_game_id[7],
+                        );
+                        let _ = write!(
+                            l4,
+                            "135 pgs  Lock: {}",
+                            if amiibo.is_locked() { "LOCKED" } else { "OPEN" }
+                        );
+                        let _ = Text::new(&l1, Point::new(10, 56), text_pri).draw(display);
+                        let _ = Text::new(&l2, Point::new(10, 74), text_sec).draw(display);
+                        let _ = Text::new(&l3, Point::new(10, 92), text_chg).draw(display);
+                        let _ = Text::new(&l4, Point::new(10, 110), text_sec).draw(display);
+                        let _ = Text::new(
+                            "[ENC:Inspect SEL:Scan H:Save]",
+                            Point::new(10, 144),
+                            text_sec,
+                        )
+                        .draw(display);
+                    } else {
+                        let _ = write!(l1, "Type: {}", dev_type.flipper_name());
+                        let _ = l2.push_str("UID :");
+                        for &b in &self.last_nfc_uid {
+                            let _ = write!(l2, " {:02X}", b);
+                        }
+                        let ats_len = nfc_dump.map(|d| d.ats.len()).unwrap_or(0);
+                        if dev_type == NfcDeviceType::Srix4k {
+                            let _ = write!(l3, "Proto: ISO14443-2B (ST25TB)");
+                            let _ = write!(l4, "SRIX4K: {}x32b (OTP:0-6)", self.nfc_pages);
+                        } else {
+                            let _ = write!(
+                                l3,
+                                "ATQA:{:02X}{:02X} SAK:{:02X} ATS:{}B",
+                                self.last_nfc_atqa[0],
+                                self.last_nfc_atqa[1],
+                                self.last_nfc_sak,
+                                ats_len
+                            );
+                            let _ = write!(l4, "Dump: {} blks / {} pgs", self.nfc_blocks, self.nfc_pages);
+                        }
+                        let _ = Text::new(&l1, Point::new(10, 56), text_pri).draw(display);
+                        let _ = Text::new(&l2, Point::new(10, 74), text_sec).draw(display);
+                        let _ = Text::new(&l3, Point::new(10, 92), text_sec).draw(display);
+                        let _ = Text::new(&l4, Point::new(10, 110), text_chg).draw(display);
+                        let hint = if self.nfc_blocks > 0 || self.nfc_pages > 0 {
+                            "[ENC:Inspect SEL:Scan H:Save]"
+                        } else {
+                            "[SEL: Rescan  HOLD: Save .nfc]"
+                        };
+                        let _ = Text::new(hint, Point::new(10, 144), text_sec).draw(display);
                     }
-                    let _ = write!(
-                        l3,
-                        "ATQA: {:02X}{:02X}  SAK: {:02X}",
-                        self.last_nfc_atqa[0], self.last_nfc_atqa[1], self.last_nfc_sak
-                    );
-                    let _ = write!(l4, "Dump: {} blks / {} pgs", self.nfc_blocks, self.nfc_pages);
-                    let _ = Text::new(&l1, Point::new(14, 58), text_pri).draw(display);
-                    let _ = Text::new(&l2, Point::new(14, 76), text_sec).draw(display);
-                    let _ = Text::new(&l3, Point::new(14, 94), text_sec).draw(display);
-                    let _ = Text::new(&l4, Point::new(14, 112), text_chg).draw(display);
-                    let _ = Text::new("[SEL: Rescan  HOLD: Save .nfc]", Point::new(14, 138), text_sec)
-                        .draw(display);
                 } else {
-                    let _ = Text::new("Scanning ISO14443A...", Point::new(14, 70), text_sec)
-                        .draw(display);
+                    let scan_msg = match self.active_title {
+                        "EMV Reader" => "Scanning EMV ISO-DEP...",
+                        "SRIX4K / ST25TB" => "Scanning ST25TB (Type-B)...",
+                        _ => "Scanning ISO14443A...",
+                    };
+                    let _ = Text::new(scan_msg, Point::new(14, 70), text_sec).draw(display);
                     let _ = Text::new("Present tag to antenna", Point::new(14, 92), text_sec)
                         .draw(display);
                     let _ = Text::new("[SEL: Rescan  BACK: Menu]", Point::new(14, 138), text_sec)
+                        .draw(display);
+                }
+            }
+            ActiveView::NfcInspector => {
+                if let Some(dump) = nfc_dump {
+                    let mut hdr: String<52> = String::new();
+                    let tag_label = if dump.amiibo_info().is_some() {
+                        "NTAG215 Amiibo"
+                    } else {
+                        dump.device_type.flipper_name()
+                    };
+                    let _ = write!(hdr, "{} ({}b/{}p)", tag_label, dump.blocks.len(), dump.pages.len());
+                    let _ = Text::new(&hdr, Point::new(6, 33), text_pri).draw(display);
+
+                    let mut meta: String<52> = String::new();
+                    let _ = meta.push_str("UID:");
+                    for &b in dump.uid.iter().take(7) {
+                        let _ = write!(meta, "{:02X}", b);
+                    }
+                    let _ = write!(
+                        meta,
+                        " SAK:{:02X} ATS:{}B",
+                        dump.sak,
+                        dump.ats.len()
+                    );
+                    let _ = Text::new(&meta, Point::new(6, 45), text_sec).draw(display);
+
+                    const VIS_ROWS: usize = 6;
+                    if !dump.blocks.is_empty() {
+                        // 2 rows (8 bytes each) per 16-byte MIFARE block
+                        let total_rows = dump.blocks.len() * 2;
+                        let start = self.nfc_inspect_offset.min(total_rows.saturating_sub(VIS_ROWS));
+                        for i in 0..VIS_ROWS {
+                            let row = start + i;
+                            if row >= total_rows {
+                                break;
+                            }
+                            let blk_i = row / 2;
+                            let half = row % 2;
+                            let slice = &dump.blocks[blk_i][half * 8..(half + 1) * 8];
+                            let mut line: String<52> = String::new();
+                            let _ = write!(
+                                line,
+                                "{:03}{}:",
+                                blk_i,
+                                if half == 0 { 'a' } else { 'b' }
+                            );
+                            for &b in slice {
+                                let _ = write!(line, " {:02X}", b);
+                            }
+                            let _ = line.push_str(" |");
+                            for &b in slice {
+                                let ch = if (0x20..=0x7E).contains(&b) { b as char } else { '.' };
+                                let _ = line.push(ch);
+                            }
+                            let y = 60 + (i as i32) * 15;
+                            let is_trailer = !crate::modules::nfc::protocols::is_writable_mifare_block(
+                                blk_i as u8,
+                            );
+                            let style = if is_trailer { text_chg } else { text_sec };
+                            let _ = Text::new(&line, Point::new(6, y), style).draw(display);
+                        }
+                    } else if !dump.pages.is_empty() {
+                        let total_rows = dump.pages.len();
+                        let start = self.nfc_inspect_offset.min(total_rows.saturating_sub(VIS_ROWS));
+                        let is_srix = dump.device_type == NfcDeviceType::Srix4k;
+                        let is_amiibo = dump.amiibo_info().is_some();
+                        for i in 0..VIS_ROWS {
+                            let pg_i = start + i;
+                            if pg_i >= total_rows {
+                                break;
+                            }
+                            let pg = dump.pages[pg_i];
+                            let mut line: String<52> = String::new();
+                            let pfx = if is_srix { 'B' } else { 'P' };
+                            let _ = write!(
+                                line,
+                                "{}{:03}: {:02X} {:02X} {:02X} {:02X} |",
+                                pfx, pg_i, pg[0], pg[1], pg[2], pg[3]
+                            );
+                            for &b in &pg {
+                                let ch = if (0x20..=0x7E).contains(&b) { b as char } else { '.' };
+                                let _ = line.push(ch);
+                            }
+                            let note = if is_srix {
+                                match pg_i {
+                                    0..=4 => " [OTP]",
+                                    5..=6 => " [CNT]",
+                                    _ => "",
+                                }
+                            } else {
+                                match pg_i {
+                                    0..=1 => " [UID]",
+                                    2 => " [LOCK]",
+                                    3 => " [CC]",
+                                    21..=22 if is_amiibo => " [CHAR]",
+                                    130..=134 if is_amiibo => " [CFG]",
+                                    _ => "",
+                                }
+                            };
+                            let _ = line.push_str(note);
+                            let y = 60 + (i as i32) * 15;
+                            let protected = !crate::modules::nfc::protocols::is_writable_ntag_page(
+                                dump.device_type,
+                                pg_i as u8,
+                            );
+                            let style = if protected { text_chg } else { text_sec };
+                            let _ = Text::new(&line, Point::new(6, y), style).draw(display);
+                        }
+                    } else {
+                        let _ = Text::new("No blocks/pages in dump", Point::new(14, 88), text_sec)
+                            .draw(display);
+                    }
+                    let _ = Text::new(
+                        "[ENC:Scroll  SEL:Write  HOLD:Emu]",
+                        Point::new(6, 160),
+                        text_pri,
+                    )
+                    .draw(display);
+                } else {
+                    let _ = Text::new("No NFC dump staged", Point::new(14, 88), text_warn)
                         .draw(display);
                 }
             }
@@ -2755,6 +3028,16 @@ mod tests {
         assert!(dash.back());
 
         dash.move_selection(2);
+        assert_eq!(dash.select(), Some(MenuAction::NfcEmvRead));
+        assert_eq!(dash.active_view, ActiveView::NfcLive);
+        assert!(dash.back());
+
+        dash.move_selection(1);
+        assert_eq!(dash.select(), Some(MenuAction::NfcSrixRead));
+        assert_eq!(dash.active_view, ActiveView::NfcLive);
+        assert!(dash.back());
+
+        dash.move_selection(1);
         assert_eq!(dash.select(), Some(MenuAction::NfcSaved));
         assert_eq!(dash.active_view, ActiveView::FileBrowser(EtherFolder::Nfc));
         assert_eq!(dash.dir_path.as_str(), "/ether/nfc");

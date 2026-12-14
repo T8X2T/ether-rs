@@ -1,9 +1,16 @@
-use super::protocols::{
-    CMD_GETFIRMWAREVERSION, CMD_INDATAEXCHANGE, CMD_INLISTPASSIVETARGET, CMD_POWERDOWN,
-    CMD_SAMCONFIGURATION, CMD_TGINITASTARGET, DEFAULT_MIFARE_KEYS, FirmwareVersion, FrameError,
-    Iso14443aTag, NfcDeviceType, NfcDump, PN532_I2C_READY, build_pn532_command_frame,
-    classify_iso14443a, is_writable_mifare_block, is_writable_ntag_page, mifare_sector_layout,
-    parse_firmware_version, parse_in_list_passive_target, parse_pn532_ack, parse_pn532_response,
+use super::{
+    emv::{
+        EmvCardInfo, SELECT_PPSE_APDU, build_gpo_apdu, build_read_record_apdu,
+        build_select_aid_apdu, parse_emv_tlv,
+    },
+    protocols::{
+        CMD_GETFIRMWAREVERSION, CMD_INCOMMUNICATETHRU, CMD_INDATAEXCHANGE,
+        CMD_INLISTPASSIVETARGET, CMD_POWERDOWN, CMD_SAMCONFIGURATION, CMD_TGINITASTARGET,
+        DEFAULT_MIFARE_KEYS, FirmwareVersion, FrameError, Iso14443aTag, NfcDeviceType, NfcDump,
+        PN532_I2C_READY, build_pn532_command_frame, classify_iso14443a, is_writable_mifare_block,
+        is_writable_ntag_page, mifare_sector_layout, parse_firmware_version,
+        parse_in_list_passive_target, parse_pn532_ack, parse_pn532_response,
+    },
 };
 use crate::hal::board::{PN532_I2C_ADDR, Pn532Device, SharedI2cBus, SharedI2cDevice};
 use embassy_futures::select::select;
@@ -330,8 +337,11 @@ impl Pn532 {
         let _ = out.uid.extend_from_slice(&tag.uid);
         out.atqa = tag.atqa;
         out.sak = tag.sak;
+        out.ats.clear();
+        let _ = out.ats.extend_from_slice(&tag.ats);
         out.blocks.clear();
         out.pages.clear();
+        out.emv = None;
 
         let mut target_num = tag.target_num;
 
@@ -380,8 +390,279 @@ impl Pn532 {
                     page = page.saturating_add(4);
                 }
             }
-            NfcDeviceType::Iso14443a => {}
+            NfcDeviceType::EmvIsoDep => {
+                self.read_emv_into(tag, out).await;
+            }
+            NfcDeviceType::Iso14443a | NfcDeviceType::Srix4k => {}
         }
+    }
+
+    /// Transceives an ISO14443-4 APDU via PN532 `InDataExchange (0x40)` and strips the status byte.
+    pub async fn in_data_exchange_apdu(
+        &mut self,
+        target_num: u8,
+        apdu: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, Pn532Error<<SharedI2cDevice as embedded_hal_async::i2c::ErrorType>::Error>>
+    {
+        let mut payload: Vec<u8, 56> = Vec::new();
+        let _ = payload.push(CMD_INDATAEXCHANGE);
+        let _ = payload.push(target_num);
+        if payload.extend_from_slice(apdu).is_err() {
+            return Err(Pn532Error::InvalidFrame);
+        }
+        let mut resp = [0u8; 192];
+        let len = self.command(&payload, &mut resp, 200).await?;
+        if len == 0 || (resp[0] & 0x3F) != 0 {
+            return Err(Pn532Error::CardError(*resp.first().unwrap_or(&0xFF)));
+        }
+        let data_len = (len - 1).min(out.len());
+        out[..data_len].copy_from_slice(&resp[1..1 + data_len]);
+        Ok(data_len)
+    }
+
+    /// Executes contactless EMV flow: `SELECT PPSE` -> `SELECT AID` -> `GPO` -> `READ RECORD`.
+    pub async fn read_emv_into(&mut self, tag: &Iso14443aTag, out: &mut NfcDump) -> bool {
+        out.device_type = NfcDeviceType::EmvIsoDep;
+        out.uid.clear();
+        let _ = out.uid.extend_from_slice(&tag.uid);
+        out.atqa = tag.atqa;
+        out.sak = tag.sak;
+        out.ats.clear();
+        let _ = out.ats.extend_from_slice(&tag.ats);
+        out.blocks.clear();
+        out.pages.clear();
+
+        let mut info = EmvCardInfo::empty();
+        let mut buf = [0u8; 188];
+
+        // 1. SELECT PPSE (2PAY.SYS.DDF01)
+        if let Ok(n) = self
+            .in_data_exchange_apdu(tag.target_num, &SELECT_PPSE_APDU, &mut buf)
+            .await
+            && n >= 2
+            && buf[n - 2] == 0x90
+            && buf[n - 1] == 0x00
+        {
+            parse_emv_tlv(&buf[..n - 2], &mut info);
+        }
+
+        // 2. SELECT AID (parsed from PPSE, or probe Visa/Mastercard AIDs as fallback)
+        const FALLBACK_AIDS: [&[u8]; 2] = [
+            &[0xA0, 0x00, 0x00, 0x00, 0x03, 0x10, 0x10], // Visa
+            &[0xA0, 0x00, 0x00, 0x00, 0x04, 0x10, 0x10], // Mastercard
+        ];
+        let mut aid_selected = false;
+        if !info.aid.is_empty()
+            && let Some(apdu) = build_select_aid_apdu(&info.aid)
+            && let Ok(n) = self
+                .in_data_exchange_apdu(tag.target_num, &apdu, &mut buf)
+                .await
+            && n >= 2
+            && buf[n - 2] == 0x90
+            && buf[n - 1] == 0x00
+        {
+            parse_emv_tlv(&buf[..n - 2], &mut info);
+            aid_selected = true;
+        }
+        if !aid_selected {
+            for &aid in &FALLBACK_AIDS {
+                if let Some(apdu) = build_select_aid_apdu(aid)
+                    && let Ok(n) = self
+                        .in_data_exchange_apdu(tag.target_num, &apdu, &mut buf)
+                        .await
+                    && n >= 2
+                    && buf[n - 2] == 0x90
+                    && buf[n - 1] == 0x00
+                {
+                    info.aid.clear();
+                    let _ = info.aid.extend_from_slice(aid);
+                    parse_emv_tlv(&buf[..n - 2], &mut info);
+                    aid_selected = true;
+                    break;
+                }
+            }
+        }
+
+        // 3. GET PROCESSING OPTIONS (GPO)
+        if aid_selected {
+            let gpo = build_gpo_apdu(info.pdol_total_len as usize);
+            if let Ok(n) = self
+                .in_data_exchange_apdu(tag.target_num, &gpo, &mut buf)
+                .await
+                && n >= 2
+                && buf[n - 2] == 0x90
+                && buf[n - 1] == 0x00
+            {
+                parse_emv_tlv(&buf[..n - 2], &mut info);
+            }
+
+            // 4. READ RECORD across AFL entries (bounded to max 8 records)
+            let mut reads = 0u8;
+            if !info.afl.is_empty() {
+                let afl_copy = info.afl.clone();
+                for entry in &afl_copy {
+                    let sfi = entry[0] >> 3;
+                    let first_rec = entry[1].max(1);
+                    let last_rec = entry[2].min(first_rec.saturating_add(3));
+                    for rec in first_rec..=last_rec {
+                        if reads >= 8 {
+                            break;
+                        }
+                        let apdu = build_read_record_apdu(sfi, rec);
+                        if let Ok(n) = self
+                            .in_data_exchange_apdu(tag.target_num, &apdu, &mut buf)
+                            .await
+                            && n >= 2
+                            && buf[n - 2] == 0x90
+                            && buf[n - 1] == 0x00
+                        {
+                            parse_emv_tlv(&buf[..n - 2], &mut info);
+                        }
+                        reads += 1;
+                    }
+                }
+            } else {
+                for sfi in 1..=2u8 {
+                    for rec in 1..=2u8 {
+                        let apdu = build_read_record_apdu(sfi, rec);
+                        if let Ok(n) = self
+                            .in_data_exchange_apdu(tag.target_num, &apdu, &mut buf)
+                            .await
+                            && n >= 2
+                            && buf[n - 2] == 0x90
+                            && buf[n - 1] == 0x00
+                        {
+                            parse_emv_tlv(&buf[..n - 2], &mut info);
+                        }
+                    }
+                }
+            }
+        }
+
+        let ok = info.has_any_data();
+        out.emv = Some(info);
+        ok
+    }
+
+    /// Raw PN532 `InCommunicateThru (0x42)` exchange for ST25TB / SRIX4K (ISO14443-2B).
+    async fn in_communicate_thru(
+        &mut self,
+        tx: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, Pn532Error<<SharedI2cDevice as embedded_hal_async::i2c::ErrorType>::Error>>
+    {
+        let mut payload: Vec<u8, 24> = Vec::new();
+        let _ = payload.push(CMD_INCOMMUNICATETHRU);
+        if payload.extend_from_slice(tx).is_err() {
+            return Err(Pn532Error::InvalidFrame);
+        }
+        let mut resp = [0u8; 24];
+        let len = self.command(&payload, &mut resp, 80).await?;
+        if len == 0 || (resp[0] & 0x3F) != 0 {
+            return Err(Pn532Error::CardError(*resp.first().unwrap_or(&0xFF)));
+        }
+        let n = (len - 1).min(out.len());
+        out[..n].copy_from_slice(&resp[1..1 + n]);
+        Ok(n)
+    }
+
+    /// Detects and selects an ST25TB / SRIX4K tag (Type-B field + `INITIATE` + `SELECT`).
+    /// Returns the 8-byte MSB-first UID if a tag responds.
+    pub async fn srix_initiate_and_select(&mut self) -> Option<Vec<u8, 10>> {
+        // Activate 106 kbps Type-B modulation via InListPassiveTarget(MaxTg=1, BrTy=0x03, AFI=0x00)
+        let mut dummy = [0u8; 24];
+        let _ = self
+            .command(&[CMD_INLISTPASSIVETARGET, 0x01, 0x03, 0x00], &mut dummy, 40)
+            .await;
+
+        // ST25TB INITIATE (0x06, 0x00) -> 1-byte Chip_ID
+        let mut id_buf = [0u8; 4];
+        let n = self.in_communicate_thru(&[0x06, 0x00], &mut id_buf).await.ok()?;
+        if n < 1 {
+            return None;
+        }
+        let chip_id = id_buf[0];
+
+        // ST25TB SELECT (0x0E, chip_id) -> echoes chip_id
+        let mut sel_buf = [0u8; 4];
+        let sn = self
+            .in_communicate_thru(&[0x0E, chip_id], &mut sel_buf)
+            .await
+            .ok()?;
+        if sn < 1 || sel_buf[0] != chip_id {
+            return None;
+        }
+
+        // ST25TB GET_UID (0x0B) -> 8-byte UID (LSB first on air -> store MSB first)
+        let mut uid_raw = [0u8; 8];
+        let un = self.in_communicate_thru(&[0x0B], &mut uid_raw).await.ok()?;
+        let mut uid: Vec<u8, 10> = Vec::new();
+        if un == 8 {
+            for &b in uid_raw.iter().rev() {
+                let _ = uid.push(b);
+            }
+        } else {
+            let _ = uid.push(chip_id);
+        }
+        Some(uid)
+    }
+
+    /// Reads one 32-bit block (`0..128`) from a selected SRIX4K tag (`0x08 <blk>`).
+    pub async fn srix_read_block(&mut self, block: u8) -> Option<[u8; 4]> {
+        let mut buf = [0u8; 4];
+        let n = self.in_communicate_thru(&[0x08, block], &mut buf).await.ok()?;
+        if n == 4 { Some(buf) } else { None }
+    }
+
+    /// Writes one 32-bit block to a selected SRIX4K tag (`0x09 <blk> <4 bytes>`).
+    pub async fn srix_write_block(&mut self, block: u8, data: &[u8; 4]) -> bool {
+        let mut buf = [0u8; 4];
+        let _ = self
+            .in_communicate_thru(
+                &[0x09, block, data[0], data[1], data[2], data[3]],
+                &mut buf,
+            )
+            .await;
+        Timer::after(Duration::from_millis(7)).await;
+        self.srix_read_block(block).await == Some(*data)
+    }
+
+    /// Dumps all 128 × 32-bit blocks (512 B) of a selected SRIX4K tag into `out.pages`.
+    pub async fn dump_srix_into(&mut self, uid: &Vec<u8, 10>, out: &mut NfcDump) {
+        out.device_type = NfcDeviceType::Srix4k;
+        out.uid.clear();
+        let _ = out.uid.extend_from_slice(uid);
+        out.atqa = [0x00, 0x00];
+        out.sak = 0x00;
+        out.ats.clear();
+        out.blocks.clear();
+        out.pages.clear();
+        out.emv = None;
+
+        for blk in 0..128u8 {
+            let data = self.srix_read_block(blk).await.unwrap_or([0xFF; 4]);
+            let _ = out.pages.push(data);
+        }
+    }
+
+    /// Writes safe SRIX4K EEPROM blocks (`7..128`, skipping OTP/counter blocks `0..=6`).
+    pub async fn write_srix_dump(&mut self, dump: &NfcDump) -> (u16, u16) {
+        let mut written: u16 = 0;
+        let mut skipped: u16 = 0;
+        for (idx, data) in dump.pages.iter().enumerate() {
+            let blk = idx as u8;
+            if !is_writable_ntag_page(NfcDeviceType::Srix4k, blk) {
+                skipped = skipped.saturating_add(1);
+                continue;
+            }
+            if self.srix_write_block(blk, data).await {
+                written = written.saturating_add(1);
+            } else {
+                skipped = skipped.saturating_add(1);
+            }
+        }
+        (written, skipped)
     }
 
     /// Writes safe data blocks/pages from `dump` to `tag`, skipping UID/trailer/lock/config regions.
@@ -545,10 +826,11 @@ impl Pn532 {
         out: &mut [u8],
     ) -> Result<usize, Pn532Error<<SharedI2cDevice as embedded_hal_async::i2c::ErrorType>::Error>>
     {
-        let mut buf = [0u8; 64];
+        let mut buf = [0u8; 256];
+        let read_len = (out.len() + 12).clamp(32, 256);
         for attempt in 0..2 {
-            self.i2c.read(PN532_I2C_ADDR, &mut buf).await?;
-            match parse_pn532_response(&buf, expected_cmd, out) {
+            self.i2c.read(PN532_I2C_ADDR, &mut buf[..read_len]).await?;
+            match parse_pn532_response(&buf[..read_len], expected_cmd, out) {
                 Ok(n) => return Ok(n),
                 Err(FrameError::NotReady) if attempt == 0 => {
                     Timer::after(Duration::from_millis(2)).await;

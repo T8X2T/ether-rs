@@ -96,6 +96,8 @@ pub struct IrTelemetry {
 #[derive(Clone, Copy, Debug)]
 pub enum NfcCommand {
     StartPoll { dump: bool },
+    StartEmv,
+    StartSrix,
     StartWrite,
     StartEmulate,
     StopPoll,

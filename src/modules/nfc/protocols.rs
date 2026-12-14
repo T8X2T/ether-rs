@@ -1,3 +1,4 @@
+use super::emv::EmvCardInfo;
 use heapless::Vec;
 
 #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
@@ -36,6 +37,8 @@ pub const CMD_SAMCONFIGURATION: u8 = 0x14;
 pub const CMD_POWERDOWN: u8 = 0x16;
 #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
 pub const CMD_INDATAEXCHANGE: u8 = 0x40;
+#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
+pub const CMD_INCOMMUNICATETHRU: u8 = 0x42;
 pub const CMD_INLISTPASSIVETARGET: u8 = 0x4A;
 #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
 pub const CMD_TGINITASTARGET: u8 = 0x8C;
@@ -54,6 +57,7 @@ pub struct Iso14443aTag {
     pub atqa: [u8; 2],
     pub sak: u8,
     pub uid: Vec<u8, 10>,
+    pub ats: Vec<u8, 24>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,11 +173,21 @@ pub fn parse_in_list_passive_target(payload: &[u8]) -> Result<Option<Iso14443aTa
     }
     let mut uid = Vec::new();
     let _ = uid.extend_from_slice(&payload[6..6 + uid_len]);
+    let mut ats: Vec<u8, 24> = Vec::new();
+    let ats_off = 6 + uid_len;
+    if ats_off < payload.len() {
+        let ats_len = payload[ats_off] as usize;
+        if ats_len > 1 && ats_off + ats_len <= payload.len() {
+            let take = (ats_len - 1).min(24);
+            let _ = ats.extend_from_slice(&payload[ats_off + 1..ats_off + 1 + take]);
+        }
+    }
     Ok(Some(Iso14443aTag {
         target_num,
         atqa,
         sak,
         uid,
+        ats,
     }))
 }
 
@@ -186,6 +200,8 @@ pub enum NfcDeviceType {
     Ntag216,
     Ultralight,
     Iso14443a,
+    EmvIsoDep,
+    Srix4k,
 }
 
 impl NfcDeviceType {
@@ -198,6 +214,8 @@ impl NfcDeviceType {
             Self::Ntag216 => "NTAG216",
             Self::Ultralight => "Mifare Ultralight",
             Self::Iso14443a => "ISO14443-3A",
+            Self::EmvIsoDep => "EMV ISO-DEP",
+            Self::Srix4k => "ST25TB",
         }
     }
 
@@ -209,6 +227,8 @@ impl NfcDeviceType {
             "NTAG215" => Self::Ntag215,
             "NTAG216" => Self::Ntag216,
             "Mifare Ultralight" | "NTAG/Ultralight" => Self::Ultralight,
+            "EMV ISO-DEP" | "Bank card" => Self::EmvIsoDep,
+            "ST25TB" | "SRIX4K" | "SRT512" => Self::Srix4k,
             _ => Self::Iso14443a,
         }
     }
@@ -220,6 +240,7 @@ impl NfcDeviceType {
             Self::Ntag215 => 135,
             Self::Ntag216 => 231,
             Self::Ultralight => 16,
+            Self::Srix4k => 128,
             _ => 0,
         }
     }
@@ -258,12 +279,91 @@ pub const fn is_writable_mifare_block(block: u8) -> bool {
 
 /// Returns `true` if `page` is a safe writable NTAG/Ultralight user page
 /// (skips pages 0..4 UID/lock/CC and the final 5 configuration/lock/password pages).
+/// For SRIX4K (ST25TB), blocks `7..128` are general EEPROM (`0..=6` are OTP/counters).
 pub const fn is_writable_ntag_page(dev_type: NfcDeviceType, page: u8) -> bool {
+    if matches!(dev_type, NfcDeviceType::Srix4k) {
+        return page >= 7 && page < 128;
+    }
     let total = dev_type.ntag_page_count();
     if total <= 9 {
         return false;
     }
     page >= 4 && page < total.saturating_sub(5)
+}
+
+/// Amiibo (NTAG215, 135 pages / 540 bytes) unencrypted header & character ID summary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AmiiboInfo {
+    pub uid: [u8; 7],
+    pub bcc0: u8,
+    pub bcc1: u8,
+    pub bcc_valid: bool,
+    pub cc: [u8; 4],
+    /// Pages 21..=22 (bytes 84..92): Character ID, variant, type, model, series, fixed `0x02`.
+    pub char_game_id: [u8; 8],
+    pub static_lock: [u8; 2],
+    pub dynamic_lock: [u8; 3],
+}
+
+impl AmiiboInfo {
+    /// Detects and parses a 135-page NTAG215 Amiibo dump (`CC == E1 10 3E 00`).
+    pub fn parse(pages: &[[u8; 4]]) -> Option<Self> {
+        if pages.len() != 135 {
+            return None;
+        }
+        let cc = pages[3];
+        if cc != [0xE1, 0x10, 0x3E, 0x00] {
+            return None;
+        }
+        let uid = [
+            pages[0][0],
+            pages[0][1],
+            pages[0][2],
+            pages[1][0],
+            pages[1][1],
+            pages[1][2],
+            pages[1][3],
+        ];
+        let bcc0 = pages[0][3];
+        let bcc1 = pages[2][0];
+        let expect_bcc0 = 0x88 ^ uid[0] ^ uid[1] ^ uid[2];
+        let expect_bcc1 = uid[3] ^ uid[4] ^ uid[5] ^ uid[6];
+        let bcc_valid = bcc0 == expect_bcc0 && bcc1 == expect_bcc1;
+        let char_game_id = [
+            pages[21][0],
+            pages[21][1],
+            pages[21][2],
+            pages[21][3],
+            pages[22][0],
+            pages[22][1],
+            pages[22][2],
+            pages[22][3],
+        ];
+        let static_lock = [pages[2][2], pages[2][3]];
+        let dynamic_lock = [pages[130][0], pages[130][1], pages[130][2]];
+        Some(Self {
+            uid,
+            bcc0,
+            bcc1,
+            bcc_valid,
+            cc,
+            char_game_id,
+            static_lock,
+            dynamic_lock,
+        })
+    }
+
+    pub const fn is_locked(&self) -> bool {
+        self.static_lock[0] != 0
+            || self.static_lock[1] != 0
+            || self.dynamic_lock[0] != 0
+            || self.dynamic_lock[1] != 0
+    }
+}
+
+#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
+pub const fn sak_supports_isodep(sak: u8) -> bool {
+    (sak & 0x20) != 0
 }
 
 #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
@@ -277,6 +377,7 @@ pub fn classify_iso14443a(atqa: [u8; 2], sak: u8, cc_size_byte: Option<u8>) -> N
             Some(0x6D) => NfcDeviceType::Ntag216,
             _ => NfcDeviceType::Ultralight,
         },
+        s if sak_supports_isodep(s) => NfcDeviceType::EmvIsoDep,
         _ => NfcDeviceType::Iso14443a,
     }
 }
@@ -287,8 +388,10 @@ pub struct NfcDump {
     pub uid: Vec<u8, 10>,
     pub atqa: [u8; 2],
     pub sak: u8,
+    pub ats: Vec<u8, 24>,
     pub blocks: Vec<[u8; 16], 256>,
     pub pages: Vec<[u8; 4], 231>,
+    pub emv: Option<EmvCardInfo>,
 }
 
 impl NfcDump {
@@ -298,8 +401,18 @@ impl NfcDump {
             uid,
             atqa,
             sak,
+            ats: Vec::new(),
             blocks: Vec::new(),
             pages: Vec::new(),
+            emv: None,
+        }
+    }
+
+    pub fn amiibo_info(&self) -> Option<AmiiboInfo> {
+        if self.device_type == NfcDeviceType::Ntag215 {
+            AmiiboInfo::parse(&self.pages)
+        } else {
+            None
         }
     }
 }
@@ -403,5 +516,40 @@ mod tests {
         assert!(is_writable_ntag_page(NfcDeviceType::Ntag215, 4));
         assert!(is_writable_ntag_page(NfcDeviceType::Ntag215, 129));
         assert!(!is_writable_ntag_page(NfcDeviceType::Ntag215, 130));
+
+        // SRIX4K protects OTP & resettable counter blocks 0..=6.
+        assert!(!is_writable_ntag_page(NfcDeviceType::Srix4k, 0));
+        assert!(!is_writable_ntag_page(NfcDeviceType::Srix4k, 6));
+        assert!(is_writable_ntag_page(NfcDeviceType::Srix4k, 7));
+        assert!(is_writable_ntag_page(NfcDeviceType::Srix4k, 127));
+        assert!(!is_writable_ntag_page(NfcDeviceType::Srix4k, 128));
+    }
+
+    #[test]
+    fn amiibo_ntag215_header_bcc_and_character_id_parsing() {
+        let mut pages = [[0u8; 4]; 135];
+        // UID = 04 12 34 56 78 9A BC
+        let uid = [0x04u8, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC];
+        let bcc0 = 0x88 ^ uid[0] ^ uid[1] ^ uid[2];
+        let bcc1 = uid[3] ^ uid[4] ^ uid[5] ^ uid[6];
+        pages[0] = [uid[0], uid[1], uid[2], bcc0];
+        pages[1] = [uid[3], uid[4], uid[5], uid[6]];
+        pages[2] = [bcc1, 0x48, 0x0F, 0xE0]; // Static lock set
+        pages[3] = [0xE1, 0x10, 0x3E, 0x00]; // NTAG215 CC
+        // Character/Game ID at pages 21..=22 (Mario SSB: 0000 0000 0000 0002)
+        pages[21] = [0x00, 0x00, 0x00, 0x00];
+        pages[22] = [0x00, 0x34, 0x00, 0x02];
+        pages[130] = [0x01, 0x00, 0x0F, 0xBD]; // Dynamic lock
+
+        let info = AmiiboInfo::parse(&pages).expect("valid NTAG215 Amiibo");
+        assert_eq!(info.uid, uid);
+        assert!(info.bcc_valid);
+        assert_eq!(info.cc, [0xE1, 0x10, 0x3E, 0x00]);
+        assert_eq!(info.char_game_id, [0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x00, 0x02]);
+        assert!(info.is_locked());
+
+        // Non-NTAG215 CC must be rejected
+        pages[3][2] = 0x12;
+        assert_eq!(AmiiboInfo::parse(&pages), None);
     }
 }
