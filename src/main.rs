@@ -30,6 +30,7 @@ use {
             rf::{cc1101::Cc1101, rmt_subghz::RmtSubGhz},
         },
         tasks::{
+            audio::audio_task,
             ble::ble_task,
             input::input_task,
             ir::ir_task,
@@ -125,6 +126,13 @@ async fn main(spawner: Spawner) {
         usb0: peripherals.USB0,
         usb_dp: peripherals.GPIO20,
         usb_dm: peripherals.GPIO19,
+        i2s0: peripherals.I2S0,
+        dma_ch1: peripherals.DMA_CH1,
+        i2s_bclk: peripherals.GPIO46,
+        i2s_ws_tft_rst: peripherals.GPIO40,
+        i2s_dout: peripherals.GPIO7,
+        i2s_mclk_mic_clk: peripherals.GPIO39,
+        pdm_mic_data: peripherals.GPIO42,
     })
     .await;
 
@@ -174,6 +182,9 @@ async fn main(spawner: Spawner) {
     spawner
         .spawn(usb_hid_task(board.usb))
         .expect("spawn usb_hid_task");
+    spawner
+        .spawn(audio_task(board.audio))
+        .expect("spawn audio_task");
 
     let strip_buf = DISPLAY_STRIP_BUF.init([0u8; STRIP_BUF_BYTES]);
     let dash_state = DASHBOARD_STATE.init(DashboardState::new());

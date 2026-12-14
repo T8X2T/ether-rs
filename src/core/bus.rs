@@ -15,7 +15,7 @@ use crate::{
         wifi::{attacks::BeaconSpamMode, scan::WifiApRecord},
     },
 };
-use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use embassy_sync::{
     blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel, mutex::Mutex, signal::Signal,
 };
@@ -160,6 +160,11 @@ pub enum WebUiSdRequest {
         path: String<128>,
         filename: String<64>,
     },
+    NextAudioSeq,
+    PatchWavHeader {
+        filename: String<16>,
+        header: [u8; 44],
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -167,6 +172,7 @@ pub enum WebUiSdResponse {
     DirListed { ok: bool },
     FileLength(Option<u32>),
     ChunkRead { len: u16, eof: bool, ok: bool },
+    Seq(u16),
     Ok(bool),
 }
 
@@ -220,6 +226,26 @@ pub enum UsbCommand {
     RunQuickTest,
     RunStream,
     Abort,
+}
+
+#[derive(Clone, Debug)]
+pub enum AudioCommand {
+    PlayBuiltinRtttl {
+        idx: u8,
+        sine: bool,
+    },
+    PlayRtttlFile {
+        path: String<128>,
+        filename: String<64>,
+        sine: bool,
+    },
+    PlayWav {
+        path: String<128>,
+        filename: String<64>,
+    },
+    StartMicRec,
+    SetVolume(u8),
+    Stop,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -352,6 +378,7 @@ pub enum AppEvent {
         reports: u32,
         running: bool,
     },
+    AudioStatus(&'static str),
 }
 
 pub struct SendCh0(pub ChannelCreator<Async, 0>);
@@ -377,6 +404,17 @@ pub static NFC_COMMANDS: Channel<CriticalSectionRawMutex, NfcCommand, 4> = Chann
 pub static WIFI_COMMANDS: Channel<CriticalSectionRawMutex, WifiCommand, 8> = Channel::new();
 pub static BLE_COMMANDS: Channel<CriticalSectionRawMutex, BleCommand, 8> = Channel::new();
 pub static USB_COMMANDS: Channel<CriticalSectionRawMutex, UsbCommand, 8> = Channel::new();
+pub static AUDIO_COMMANDS: Channel<CriticalSectionRawMutex, AudioCommand, 4> = Channel::new();
+
+/// Arbitrates shared `GPIO40` (`TFT_RST` active-LOW vs I2S Speaker `WS`/`LRCK`).
+/// While `AUDIO_SPEAKER_ACTIVE` is `true`, `ui_task` suspends ST7789 SPI flushes; once speaker
+/// playback ends and `GPIO40` is restored `HIGH`, `DISPLAY_REINIT_NEEDED` triggers ST7789 re-init.
+pub static AUDIO_GPIO40_LOCK: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
+pub static AUDIO_SPEAKER_ACTIVE: AtomicBool = AtomicBool::new(false);
+pub static DISPLAY_REINIT_NEEDED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+pub static AUDIO_BUSY: AtomicBool = AtomicBool::new(false);
+pub static AUDIO_VU_PCT: AtomicU8 = AtomicU8::new(0);
+pub static AUDIO_REC_SECS: AtomicU32 = AtomicU32::new(0);
 pub static DUCKY_STREAM: Channel<CriticalSectionRawMutex, DuckyStreamMsg, 32> = Channel::new();
 pub static DUCKY_ABORT: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 pub static STORAGE_COMMANDS: Channel<CriticalSectionRawMutex, StorageCommand, 8> = Channel::new();

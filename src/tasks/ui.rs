@@ -3,14 +3,15 @@
 use crate::{
     sys::{
         bus::{
-            APP_EVENTS, AppEvent, BATTERY_TELEMETRY, BLE_COMMANDS, BleCommand, INPUT_EVENTS,
-            INPUT_STOP, INPUT_STOPPED, IR_COMMANDS, IR_TELEMETRY, IrCommand, LED_COMMANDS,
-            LedCommand, NFC_COMMANDS, NFC_SLEEP_DONE, NfcCommand, POWER_COMMANDS, PowerCommand,
-            RF_COMMANDS, RF_SLEEP_DONE, RF_TELEMETRY, RfCommand, RfTelemetry, SD_STATUS,
-            SLEEP_READY, STORAGE_COMMANDS, StorageCommand, UI_CONFIG_READY, UI_FIRST_FRAME,
-            USB_COMMANDS, UsbCommand, WIFI_COMMANDS, WIFI_PCAP_ACTIVE_CHANNEL,
-            WIFI_PCAP_BEACON_COUNT, WIFI_PCAP_EAPOL_COUNT, WIFI_TX_BEACON_COUNT,
-            WIFI_TX_DEAUTH_COUNT, WifiCommand,
+            APP_EVENTS, AUDIO_BUSY, AUDIO_COMMANDS, AUDIO_GPIO40_LOCK, AUDIO_REC_SECS,
+            AUDIO_SPEAKER_ACTIVE, AUDIO_VU_PCT, AppEvent, AudioCommand, BATTERY_TELEMETRY,
+            BLE_COMMANDS, BleCommand, DISPLAY_REINIT_NEEDED, INPUT_EVENTS, INPUT_STOP,
+            INPUT_STOPPED, IR_COMMANDS, IR_TELEMETRY, IrCommand, LED_COMMANDS, LedCommand,
+            NFC_COMMANDS, NFC_SLEEP_DONE, NfcCommand, POWER_COMMANDS, PowerCommand, RF_COMMANDS,
+            RF_SLEEP_DONE, RF_TELEMETRY, RfCommand, RfTelemetry, SD_STATUS, SLEEP_READY,
+            STORAGE_COMMANDS, StorageCommand, UI_CONFIG_READY, UI_FIRST_FRAME, USB_COMMANDS,
+            UsbCommand, WIFI_COMMANDS, WIFI_PCAP_ACTIVE_CHANNEL, WIFI_PCAP_BEACON_COUNT,
+            WIFI_PCAP_EAPOL_COUNT, WIFI_TX_BEACON_COUNT, WIFI_TX_DEAUTH_COUNT, WifiCommand,
         },
         staging::{
             DEVICE_CONFIG_STAGING, DIR_PAGE_STAGING, FILE_PREVIEW_STAGING, FILE_VIEWER_STAGING,
@@ -23,21 +24,23 @@ use crate::{
         led::LedBrightness,
         power::ChargeState,
     },
-    modules::ir::protocols::TVBGONE_CODES,
-    modules::wifi::attacks::BeaconSpamMode,
+    modules::{
+        audio::rtttl::BUILTIN_RTTTLS,
+        ir::protocols::TVBGONE_CODES,
+        wifi::{attacks::BeaconSpamMode, webui},
+    },
     storage::{
-        flipper_fs::{BootApp, DeviceConfig, VIEWER_WINDOW_BYTES},
-        sd_browser::matches_ext,
+        flipper_fs::{ApConfig, BootApp, DeviceConfig, VIEWER_WINDOW_BYTES},
+        sd_browser::{EtherFolder, matches_ext},
     },
     ui::{
-        dashboard::{
-            ActiveView, ClipboardEntry, DashboardState, FileActionItem, TextInputMode, WifiOpMode,
-        },
+        dashboard::{ActiveView, ClipboardEntry, DashboardState, FileActionItem, WifiOpMode},
+        keyboard::{KeyboardPurpose, QwertyOutcome},
         menu::MenuAction,
     },
 };
 use core::sync::atomic::Ordering;
-use embassy_futures::select::{Either, Either6, select, select6};
+use embassy_futures::select::{Either3, Either6, select3, select6};
 use embassy_time::{Duration, Instant, Timer};
 use heapless::String;
 
@@ -56,6 +59,8 @@ async fn sync_and_save_config(dash: &DashboardState) {
         cfg.boot_app = dash.boot_app;
         cfg.keymap = dash.keymap;
         cfg.volume = dash.volume;
+        cfg.wifi_sta_ssid = dash.wifi_sta_ssid.clone();
+        cfg.wifi_sta_pass = dash.wifi_sta_pass.clone();
     }
     let _ = STORAGE_COMMANDS.try_send(StorageCommand::SaveConfig);
 }
@@ -72,6 +77,114 @@ fn apply_config_to_dashboard(dash: &mut DashboardState, cfg: &DeviceConfig) {
     dash.boot_app = cfg.boot_app;
     dash.keymap = cfg.keymap;
     dash.volume = cfg.volume;
+    dash.wifi_sta_ssid = cfg.wifi_sta_ssid.clone();
+    dash.wifi_sta_pass = cfg.wifi_sta_pass.clone();
+}
+
+async fn handle_qwerty_submit(purpose: KeyboardPurpose, dash: &mut DashboardState) {
+    match purpose {
+        KeyboardPurpose::Mkdir => {
+            let mut dirname: String<16> = String::new();
+            for ch in dash.qwerty.buf.chars().take(16) {
+                let _ = dirname.push(ch);
+            }
+            dash.close_qwerty();
+            dash.dir_loading = true;
+            let _ = STORAGE_COMMANDS.try_send(StorageCommand::MakeDir {
+                path: dash.dir_path.clone(),
+                dirname,
+                page: dash.dir_page.page,
+            });
+        }
+        KeyboardPurpose::RenameFile => {
+            let mut new_name: String<16> = String::new();
+            for ch in dash.qwerty.buf.chars().take(16) {
+                let _ = new_name.push(ch);
+            }
+            dash.close_qwerty();
+            dash.dir_loading = true;
+            let _ = STORAGE_COMMANDS.try_send(StorageCommand::RenameFile {
+                path: dash.dir_path.clone(),
+                old_name: dash.file_action_target.clone(),
+                new_name,
+                page: dash.dir_page.page,
+            });
+        }
+        KeyboardPurpose::SoftApSsid => {
+            dash.pending_ssid.clear();
+            for ch in dash.qwerty.buf.chars().take(32) {
+                let _ = dash.pending_ssid.push(ch);
+            }
+            let cur_ap = webui::get_ap_config();
+            let ret_v = dash.qwerty_return_view;
+            let ret_t = dash.qwerty_return_title;
+            dash.open_qwerty(KeyboardPurpose::SoftApPass, cur_ap.pass.as_str(), ret_v, ret_t);
+        }
+        KeyboardPurpose::SoftApPass => {
+            let mut pass: String<64> = String::new();
+            for ch in dash.qwerty.buf.chars().take(63) {
+                let _ = pass.push(ch);
+            }
+            let cfg = ApConfig {
+                ssid: dash.pending_ssid.clone(),
+                pass,
+            };
+            webui::set_ap_config(cfg.clone());
+            let saved_sd = webui::save_ap_config_to_sd(&cfg).await;
+            dash.close_qwerty();
+            let _ = APP_EVENTS.try_send(AppEvent::SavedFile(if saved_sd {
+                "AP CONFIG SAVED"
+            } else {
+                "AP SET (RAM ONLY)"
+            }));
+        }
+        KeyboardPurpose::WifiStaSsid => {
+            dash.pending_ssid.clear();
+            for ch in dash.qwerty.buf.chars().take(32) {
+                let _ = dash.pending_ssid.push(ch);
+            }
+            let init_pass = if dash.pending_ssid == dash.wifi_sta_ssid {
+                dash.wifi_sta_pass.clone()
+            } else {
+                String::new()
+            };
+            let ret_v = dash.qwerty_return_view;
+            let ret_t = dash.qwerty_return_title;
+            dash.open_qwerty(KeyboardPurpose::WifiStaPass, init_pass.as_str(), ret_v, ret_t);
+        }
+        KeyboardPurpose::WifiStaPass => {
+            let mut pass: String<64> = String::new();
+            for ch in dash.qwerty.buf.chars().take(63) {
+                let _ = pass.push(ch);
+            }
+            dash.wifi_sta_ssid = dash.pending_ssid.clone();
+            dash.wifi_sta_pass = pass.clone();
+            sync_and_save_config(dash).await;
+            dash.close_qwerty();
+            let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
+            let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
+            let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
+            let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
+            let _ = WIFI_COMMANDS.try_send(WifiCommand::StartSta {
+                ssid: dash.wifi_sta_ssid.clone(),
+                password: pass,
+            });
+            let _ = APP_EVENTS.try_send(AppEvent::SavedFile("WIFI STA CONNECT"));
+        }
+        KeyboardPurpose::SubGhzHex => {
+            if let Some(val) = dash.qwerty.parse_hex_u32() {
+                dash.custom_tx_payload = val & 0x00FF_FFFF;
+            }
+            dash.close_qwerty();
+        }
+        KeyboardPurpose::SubGhzLabel => {
+            dash.custom_tx_label.clear();
+            for ch in dash.qwerty.buf.chars().take(12) {
+                let _ = dash.custom_tx_label.push(ch);
+            }
+            dash.close_qwerty();
+        }
+    }
 }
 
 fn launch_boot_app(dash: &mut DashboardState, app: BootApp) {
@@ -230,10 +343,84 @@ async fn handle_input_event(
                 ActiveView::WifiScan => {
                     let _ = dash.open_wifi_detail();
                 }
+                ActiveView::WifiDetail => {
+                    let ap_opt = dash
+                        .wifi_aps
+                        .as_slice()
+                        .iter()
+                        .find(|a| a.bssid == dash.wifi_detail_bssid)
+                        .or_else(|| dash.wifi_aps.as_slice().get(dash.wifi_selected))
+                        .cloned();
+                    if let Some(ap) = ap_opt {
+                        if ap.hidden_ssid || ap.ssid.is_empty() {
+                            dash.open_qwerty(
+                                KeyboardPurpose::WifiStaSsid,
+                                "",
+                                ActiveView::WifiDetail,
+                                "AP Detail",
+                            );
+                        } else {
+                            dash.pending_ssid = ap.ssid.clone();
+                            let init_pass = if dash.wifi_sta_ssid == ap.ssid {
+                                dash.wifi_sta_pass.clone()
+                            } else {
+                                String::new()
+                            };
+                            dash.open_qwerty(
+                                KeyboardPurpose::WifiStaPass,
+                                init_pass.as_str(),
+                                ActiveView::WifiDetail,
+                                "AP Detail",
+                            );
+                        }
+                    }
+                }
+                ActiveView::WifiWebUi => {
+                    let ap = webui::get_ap_config();
+                    dash.open_qwerty(
+                        KeyboardPurpose::SoftApSsid,
+                        ap.ssid.as_str(),
+                        ActiveView::WifiWebUi,
+                        "Wi-Fi WebUI",
+                    );
+                }
                 ActiveView::WifiAttack => {
                     let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
                     dash.clear_wifi_op();
                     dash.back();
+                }
+                ActiveView::AudioPlayer => {
+                    if dash.audio_selected < BUILTIN_RTTTLS.len() {
+                        let _ = AUDIO_COMMANDS.try_send(AudioCommand::SetVolume(dash.volume));
+                        let _ = AUDIO_COMMANDS.try_send(AudioCommand::PlayBuiltinRtttl {
+                            idx: dash.audio_selected as u8,
+                            sine: dash.audio_sine_wave,
+                        });
+                    } else if dash.audio_selected == BUILTIN_RTTTLS.len() {
+                        dash.audio_sine_wave = !dash.audio_sine_wave;
+                        dash.dirty_body = true;
+                    } else {
+                        let _ = AUDIO_COMMANDS.try_send(AudioCommand::Stop);
+                        dash.enter_file_browser(
+                            EtherFolder::Audio,
+                            EtherFolder::Audio.full_path(),
+                            "Files /audio",
+                        );
+                        let _ = STORAGE_COMMANDS.try_send(StorageCommand::ListPath {
+                            path: dash.dir_path.clone(),
+                            page: 0,
+                        });
+                    }
+                }
+                ActiveView::AudioMic => {
+                    if AUDIO_BUSY.load(Ordering::Acquire) {
+                        let _ = AUDIO_COMMANDS.try_send(AudioCommand::Stop);
+                    } else {
+                        dash.audio_vu_pct = 0;
+                        dash.audio_rec_secs = 0;
+                        dash.dirty_body = true;
+                        let _ = AUDIO_COMMANDS.try_send(AudioCommand::StartMicRec);
+                    }
                 }
                 ActiveView::BleLive { advert_mode: false } => {
                     let _ = dash.open_ble_detail();
@@ -302,11 +489,23 @@ async fn handle_input_event(
                                 }
                             }
                             FileActionItem::Mkdir => {
-                                dash.open_text_input(TextInputMode::Mkdir, "");
+                                let folder = dash.dir_page.folder;
+                                dash.open_qwerty(
+                                    KeyboardPurpose::Mkdir,
+                                    "",
+                                    ActiveView::FileBrowser(folder),
+                                    "SD Explorer",
+                                );
                             }
                             FileActionItem::Rename => {
                                 let initial = dash.file_action_target.clone();
-                                dash.open_text_input(TextInputMode::Rename, initial.as_str());
+                                let folder = dash.dir_page.folder;
+                                dash.open_qwerty(
+                                    KeyboardPurpose::RenameFile,
+                                    initial.as_str(),
+                                    ActiveView::FileBrowser(folder),
+                                    "SD Explorer",
+                                );
                             }
                             FileActionItem::Delete => {
                                 dash.open_confirm_delete();
@@ -345,27 +544,17 @@ async fn handle_input_event(
                         dash.back();
                     }
                 }
-                ActiveView::TextInput => {
-                    if let Some(mode) = dash.text_input_press() {
-                        match mode {
-                            TextInputMode::Mkdir => {
-                                let _ = STORAGE_COMMANDS.try_send(StorageCommand::MakeDir {
-                                    path: dash.dir_path.clone(),
-                                    dirname: dash.text_input_buf.clone(),
-                                    page: dash.dir_page.page,
-                                });
-                            }
-                            TextInputMode::Rename => {
-                                let _ = STORAGE_COMMANDS.try_send(StorageCommand::RenameFile {
-                                    path: dash.dir_path.clone(),
-                                    old_name: dash.file_action_target.clone(),
-                                    new_name: dash.text_input_buf.clone(),
-                                    page: dash.dir_page.page,
-                                });
-                            }
-                        }
+                ActiveView::QwertyKeyboard => match dash.qwerty.press_select() {
+                    QwertyOutcome::Editing => {
+                        dash.dirty_body = true;
                     }
-                }
+                    QwertyOutcome::Cancelled(_) => {
+                        dash.close_qwerty();
+                    }
+                    QwertyOutcome::Submitted(purpose) => {
+                        handle_qwerty_submit(purpose, dash).await;
+                    }
+                },
                 ActiveView::FileBrowser(_) => {
                     if let Some(entry) = dash.selected_dir_entry().cloned() {
                         if entry.is_dir {
@@ -420,6 +609,32 @@ async fn handle_input_event(
                             filename: dash.file_preview.name.clone(),
                             emulate: false,
                         });
+                    } else if matches_ext(dash.file_preview.name.as_str(), "WAV") {
+                        if AUDIO_BUSY.load(Ordering::Acquire) {
+                            let _ = AUDIO_COMMANDS.try_send(AudioCommand::Stop);
+                        } else {
+                            dash.last_input_label = "PLAY WAV";
+                            let _ = AUDIO_COMMANDS.try_send(AudioCommand::SetVolume(dash.volume));
+                            let _ = AUDIO_COMMANDS.try_send(AudioCommand::PlayWav {
+                                path: dash.dir_path.clone(),
+                                filename: dash.file_preview.name.clone(),
+                            });
+                        }
+                    } else if matches_ext(dash.file_preview.name.as_str(), "RTTTL")
+                        || (matches_ext(dash.file_preview.name.as_str(), "TXT")
+                            && dash.dir_path.as_str().contains("audio"))
+                    {
+                        if AUDIO_BUSY.load(Ordering::Acquire) {
+                            let _ = AUDIO_COMMANDS.try_send(AudioCommand::Stop);
+                        } else {
+                            dash.last_input_label = "PLAY RTTTL";
+                            let _ = AUDIO_COMMANDS.try_send(AudioCommand::SetVolume(dash.volume));
+                            let _ = AUDIO_COMMANDS.try_send(AudioCommand::PlayRtttlFile {
+                                path: dash.dir_path.clone(),
+                                filename: dash.file_preview.name.clone(),
+                                sine: dash.audio_sine_wave,
+                            });
+                        }
                     } else if matches_ext(dash.file_preview.name.as_str(), "TXT")
                         && dash.dir_path.as_str().contains("scripts")
                     {
@@ -547,6 +762,16 @@ async fn handle_input_event(
                                 let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
                                 let _ = WIFI_COMMANDS.try_send(WifiCommand::StartWebUi);
                             }
+                            MenuAction::WifiEditApConfig => {
+                                let ap = webui::load_ap_config_from_sd().await;
+                                dash.open_qwerty(
+                                    KeyboardPurpose::SoftApSsid,
+                                    ap.ssid.as_str(),
+                                    ActiveView::Menu,
+                                    dash.nav.current.title(),
+                                );
+                            }
+                            MenuAction::WifiStaConnect => {}
                             MenuAction::WifiBeaconSpam => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                                 let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
@@ -624,7 +849,9 @@ async fn handle_input_event(
                                 let _ = USB_COMMANDS.try_send(UsbCommand::RunQuickTest);
                             }
                             MenuAction::ConfigDisplayBrightness => {
-                                display.set_brightness(dash.display_brightness);
+                                if !AUDIO_SPEAKER_ACTIVE.load(Ordering::Acquire) {
+                                    display.set_brightness(dash.display_brightness);
+                                }
                                 sync_and_save_config(dash).await;
                                 let _ = APP_EVENTS.try_send(AppEvent::SavedFile(
                                     dash.display_brightness.label(),
@@ -635,7 +862,9 @@ async fn handle_input_event(
                                 let _ = APP_EVENTS.try_send(AppEvent::SavedFile(dash.theme.label()));
                             }
                             MenuAction::ConfigRotation => {
-                                display.set_rotation(dash.rotation).await;
+                                if !AUDIO_SPEAKER_ACTIVE.load(Ordering::Acquire) {
+                                    display.set_rotation(dash.rotation).await;
+                                }
                                 dash.dirty_status = true;
                                 dash.dirty_body = true;
                                 sync_and_save_config(dash).await;
@@ -659,6 +888,7 @@ async fn handle_input_event(
                                     APP_EVENTS.try_send(AppEvent::SavedFile(dash.keymap.label()));
                             }
                             MenuAction::ConfigVolume => {
+                                let _ = AUDIO_COMMANDS.try_send(AudioCommand::SetVolume(dash.volume));
                                 sync_and_save_config(dash).await;
                                 let msg = match dash.volume {
                                     0 => "VOL: 0%",
@@ -685,6 +915,7 @@ async fn handle_input_event(
                             | MenuAction::FilesInfrared
                             | MenuAction::FilesNfc
                             | MenuAction::FilesScripts
+                            | MenuAction::FilesAudio
                             | MenuAction::SubGhzSaved
                             | MenuAction::IrSaved
                             | MenuAction::NfcSaved
@@ -693,6 +924,12 @@ async fn handle_input_event(
                                     path: dash.dir_path.clone(),
                                     page: 0,
                                 });
+                            }
+                            MenuAction::AudioRtttlPlayer => {
+                                let _ = AUDIO_COMMANDS.try_send(AudioCommand::SetVolume(dash.volume));
+                            }
+                            MenuAction::AudioMicRecorder => {
+                                let _ = AUDIO_COMMANDS.try_send(AudioCommand::StartMicRec);
                             }
                             MenuAction::FilesSdInfo => {
                                 let _ = STORAGE_COMMANDS.try_send(StorageCommand::MountRefresh);
@@ -774,34 +1011,44 @@ async fn handle_input_event(
                         dash.open_file_actions("", true);
                     }
                 }
-                ActiveView::TextInput => {
-                    if let Some(mode) = dash.text_input_submit() {
-                        match mode {
-                            TextInputMode::Mkdir => {
-                                let _ = STORAGE_COMMANDS.try_send(StorageCommand::MakeDir {
-                                    path: dash.dir_path.clone(),
-                                    dirname: dash.text_input_buf.clone(),
-                                    page: dash.dir_page.page,
-                                });
-                            }
-                            TextInputMode::Rename => {
-                                let _ = STORAGE_COMMANDS.try_send(StorageCommand::RenameFile {
-                                    path: dash.dir_path.clone(),
-                                    old_name: dash.file_action_target.clone(),
-                                    new_name: dash.text_input_buf.clone(),
-                                    page: dash.dir_page.page,
-                                });
-                            }
-                        }
+                ActiveView::QwertyKeyboard => match dash.qwerty.try_submit() {
+                    QwertyOutcome::Submitted(purpose) => {
+                        handle_qwerty_submit(purpose, dash).await;
                     }
-                }
+                    _ => {
+                        dash.dirty_body = true;
+                    }
+                },
                 _ => {}
             }
         }
         InputEvent::BackShort => {
             dash.record_input(0, "BACK");
             dash.sleep_countdown = None;
+            if dash.active_view == ActiveView::QwertyKeyboard {
+                match dash.qwerty.press_back() {
+                    QwertyOutcome::Editing => {
+                        dash.dirty_body = true;
+                    }
+                    QwertyOutcome::Cancelled(_) | QwertyOutcome::Submitted(_) => {
+                        dash.close_qwerty();
+                    }
+                }
+                return;
+            }
+            if AUDIO_BUSY.load(Ordering::Acquire) {
+                let _ = AUDIO_COMMANDS.try_send(AudioCommand::Stop);
+                if matches!(
+                    dash.active_view,
+                    ActiveView::AudioPlayer | ActiveView::FilePreview
+                ) {
+                    return;
+                }
+            }
             match dash.active_view {
+                ActiveView::AudioPlayer | ActiveView::AudioMic => {
+                    let _ = AUDIO_COMMANDS.try_send(AudioCommand::Stop);
+                }
                 ActiveView::SubGhzLive | ActiveView::SubGhzAnalyzer => {
                     let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                 }
@@ -862,6 +1109,7 @@ async fn handle_input_event(
             let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
             let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
             let _ = USB_COMMANDS.try_send(UsbCommand::Abort);
+            let _ = AUDIO_COMMANDS.try_send(AudioCommand::Stop);
             let _ = embassy_time::with_timeout(Duration::from_millis(250), INPUT_STOPPED.wait())
                 .await;
             let _ = embassy_time::with_timeout(Duration::from_millis(250), RF_SLEEP_DONE.wait())
@@ -920,21 +1168,24 @@ async fn handle_app_event(
             let cfg_opt = { DEVICE_CONFIG_STAGING.lock().await.clone() };
             if let Some(cfg) = cfg_opt {
                 apply_config_to_dashboard(dash, &cfg);
-                display.set_rotation(dash.rotation).await;
+                if !AUDIO_SPEAKER_ACTIVE.load(Ordering::Acquire) {
+                    display.set_rotation(dash.rotation).await;
+                    if idle_stage == 0 {
+                        display.set_brightness(dash.display_brightness);
+                    }
+                }
                 dash.dirty_status = true;
                 dash.dirty_body = true;
-                if idle_stage == 0 {
-                    display.set_brightness(dash.display_brightness);
-                }
                 let _ = LED_COMMANDS.try_send(LedCommand::SetUser {
                     color: dash.led_color,
                     brightness: dash.led_brightness,
                 });
                 let _ = RF_COMMANDS.try_send(RfCommand::SetFreq(dash.freq_mhz));
                 let _ = WIFI_COMMANDS.try_send(WifiCommand::SetHopMode(dash.wifi_hop_all));
+                let _ = AUDIO_COMMANDS.try_send(AudioCommand::SetVolume(dash.volume));
             }
         }
-        AppEvent::SavedFile(lbl) => {
+        AppEvent::SavedFile(lbl) | AppEvent::AudioStatus(lbl) => {
             dash.last_input_label = lbl;
             dash.show_toast(lbl);
             *toast_deadline = Some(Instant::now() + Duration::from_millis(1500));
@@ -1076,6 +1327,7 @@ pub async fn ui_task(
             display.set_rotation(dash.rotation).await;
             let _ = RF_COMMANDS.try_send(RfCommand::SetFreq(dash.freq_mhz));
             let _ = WIFI_COMMANDS.try_send(WifiCommand::SetHopMode(dash.wifi_hop_all));
+            let _ = AUDIO_COMMANDS.try_send(AudioCommand::SetVolume(dash.volume));
             launch_boot_app(dash, dash.boot_app);
         }
     }
@@ -1094,7 +1346,13 @@ pub async fn ui_task(
             && dash
                 .selected_dir_entry()
                 .is_some_and(|e| e.display_name().len() > 32);
-        let tick_dur = if dash.active_view == ActiveView::WifiAttack || toast_deadline.is_some() {
+        let audio_live = matches!(
+            dash.active_view,
+            ActiveView::AudioMic | ActiveView::AudioPlayer
+        );
+        let tick_dur = if audio_live {
+            Duration::from_millis(200)
+        } else if dash.active_view == ActiveView::WifiAttack || toast_deadline.is_some() {
             Duration::from_millis(250)
         } else if has_long_lfn {
             Duration::from_millis(450)
@@ -1109,8 +1367,9 @@ pub async fn ui_task(
             IR_TELEMETRY.receive(),
             APP_EVENTS.receive(),
         );
-        match select(events_fut, Timer::after(tick_dur)).await {
-            Either::First(Either6::First(ev)) => {
+        let mut need_display_reinit = false;
+        match select3(events_fut, DISPLAY_REINIT_NEEDED.wait(), Timer::after(tick_dur)).await {
+            Either3::First(Either6::First(ev)) => {
                 let is_user_input = matches!(
                     ev,
                     InputEvent::EncoderStep(_)
@@ -1122,7 +1381,9 @@ pub async fn ui_task(
                     last_activity = Instant::now();
                     if idle_stage > 0 {
                         // Wake screen immediately and consume the waking event to prevent accidental clicks.
-                        display.set_brightness(dash.display_brightness);
+                        if !AUDIO_SPEAKER_ACTIVE.load(Ordering::Acquire) {
+                            display.set_brightness(dash.display_brightness);
+                        }
                         idle_stage = 0;
                         while INPUT_EVENTS.try_receive().is_ok() {}
                         continue;
@@ -1142,7 +1403,7 @@ pub async fn ui_task(
                     handle_input_event(queued, dash, &mut display).await;
                 }
             }
-            Either::First(Either6::Second(telem)) => match telem {
+            Either3::First(Either6::Second(telem)) => match telem {
                 RfTelemetry::Sniffed {
                     rssi_dbm,
                     pulse_count,
@@ -1174,7 +1435,7 @@ pub async fn ui_task(
                     }
                 }
             },
-            Either::First(Either6::Third(bat)) => {
+            Either3::First(Either6::Third(bat)) => {
                 dash.battery_soc = bat.soc_pct;
                 dash.battery_mv = bat.voltage_mv;
                 dash.battery_ma = bat.current_ma;
@@ -1187,7 +1448,7 @@ pub async fn ui_task(
                     dash.dirty_body = true;
                 }
             }
-            Either::First(Either6::Fourth(mounted)) => {
+            Either3::First(Either6::Fourth(mounted)) => {
                 dash.sd_mounted = mounted;
                 dash.dirty_status = true;
                 if matches!(
@@ -1197,21 +1458,24 @@ pub async fn ui_task(
                     dash.dirty_body = true;
                 }
             }
-            Either::First(Either6::Fifth(ir_ev)) => {
+            Either3::First(Either6::Fifth(ir_ev)) => {
                 dash.last_ir = ir_ev.frame;
                 dash.ir_raw_pulses = ir_ev.raw_pulses;
                 if dash.active_view == ActiveView::IrLive {
                     dash.dirty_body = true;
                 }
             }
-            Either::First(Either6::Sixth(app_ev)) => {
+            Either3::First(Either6::Sixth(app_ev)) => {
                 handle_app_event(app_ev, dash, &mut display, idle_stage, &mut toast_deadline).await;
                 while let Ok(queued) = APP_EVENTS.try_receive() {
                     handle_app_event(queued, dash, &mut display, idle_stage, &mut toast_deadline)
                         .await;
                 }
             }
-            Either::Second(()) => {
+            Either3::Second(()) => {
+                need_display_reinit = true;
+            }
+            Either3::Third(()) => {
                 if has_long_lfn {
                     dash.lfn_marquee_tick = dash.lfn_marquee_tick.wrapping_add(1);
                     dash.dirty_body = true;
@@ -1224,6 +1488,43 @@ pub async fn ui_task(
         {
             toast_deadline = None;
             dash.clear_toast();
+        }
+
+        if audio_live {
+            let busy = AUDIO_BUSY.load(Ordering::Relaxed);
+            let vu = AUDIO_VU_PCT.load(Ordering::Relaxed);
+            let secs = AUDIO_REC_SECS.load(Ordering::Relaxed);
+            if busy != dash.audio_busy || vu != dash.audio_vu_pct || secs != dash.audio_rec_secs {
+                dash.audio_busy = busy;
+                dash.audio_vu_pct = vu;
+                dash.audio_rec_secs = secs;
+                dash.dirty_body = true;
+            }
+        }
+
+        // Suspend all ST7789 SPI transactions while I2S Speaker `WS` toggles `GPIO40` (`TFT_RST`).
+        if AUDIO_SPEAKER_ACTIVE.load(Ordering::Acquire) {
+            if need_display_reinit {
+                DISPLAY_REINIT_NEEDED.signal(());
+            }
+            continue;
+        }
+
+        if need_display_reinit || DISPLAY_REINIT_NEEDED.signaled() {
+            DISPLAY_REINIT_NEEDED.reset();
+            let _gpio40_guard = AUDIO_GPIO40_LOCK.lock().await;
+            if !AUDIO_SPEAKER_ACTIVE.load(Ordering::Acquire) {
+                display
+                    .reinit_after_gpio40(dash.rotation, dash.display_brightness)
+                    .await;
+                dash.dirty_status = true;
+                dash.dirty_body = true;
+                if idle_stage == 2 {
+                    display.set_backlight_off();
+                } else if idle_stage == 1 {
+                    display.set_backlight_dim();
+                }
+            }
         }
 
         // Dynamic idle screen dimmer (`timeout / 2`) and screen-off (`timeout`), disabled when `0` (`Never`).

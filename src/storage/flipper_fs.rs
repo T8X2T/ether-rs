@@ -639,6 +639,59 @@ pub fn build_preview_from_text(
                 }
             }
         }
+        EtherFolder::Audio => {
+            if super::sd_browser::matches_ext(filename, "WAV") {
+                preview.line_count = 4;
+                let mut l1: String<44> = String::new();
+                let _ = write!(l1, "Type : PCM RIFF/WAVE (.WAV)");
+                let mut l2: String<44> = String::new();
+                let _ = write!(l2, "Size : {} bytes", size_bytes);
+                let mut l3: String<44> = String::new();
+                let _ = write!(l3, "Bus  : I2S Speaker (GPIO7/46/40)");
+                let mut l4: String<44> = String::new();
+                let _ = write!(l4, "Play : Press SEL (LCD pauses)");
+                let _ = preview.lines.push(l1);
+                let _ = preview.lines.push(l2);
+                let _ = preview.lines.push(l3);
+                let _ = preview.lines.push(l4);
+            } else if let Some(iter) = crate::modules::audio::rtttl::RtttlIter::parse(content) {
+                preview.line_count = 4;
+                let mut l1: String<44> = String::new();
+                let _ = write!(l1, "Type : RTTTL Ringtone");
+                let mut l2: String<44> = String::new();
+                let _ = l2.push_str("Title: ");
+                for ch in iter.header.title.chars().take(35) {
+                    let _ = l2.push(ch);
+                }
+                let mut l3: String<44> = String::new();
+                let _ = write!(
+                    l3,
+                    "BPM  : {}  Oct: {}  1/{}",
+                    iter.header.bpm, iter.header.default_oct, iter.header.default_dur
+                );
+                let mut l4: String<44> = String::new();
+                let _ = write!(l4, "Play : Press SEL to synthesize");
+                let _ = preview.lines.push(l1);
+                let _ = preview.lines.push(l2);
+                let _ = preview.lines.push(l3);
+                let _ = preview.lines.push(l4);
+            } else {
+                for line in content.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    preview.line_count = preview.line_count.saturating_add(1);
+                    if preview.lines.len() < 4 {
+                        let mut s: String<44> = String::new();
+                        for ch in trimmed.chars().take(43) {
+                            let _ = s.push(ch);
+                        }
+                        let _ = preview.lines.push(s);
+                    }
+                }
+            }
+        }
     }
 
     preview
@@ -652,12 +705,16 @@ pub fn folder_for_path_and_name(path: &str, filename: &str) -> EtherFolder {
         EtherFolder::Infrared
     } else if super::sd_browser::matches_ext(filename, "NFC") {
         EtherFolder::Nfc
+    } else if super::sd_browser::matches_ext(filename, "WAV|RTTTL") {
+        EtherFolder::Audio
     } else if path.contains("subghz") {
         EtherFolder::SubGhz
     } else if path.contains("infrared") {
         EtherFolder::Infrared
     } else if path.contains("nfc") {
         EtherFolder::Nfc
+    } else if path.contains("audio") {
+        EtherFolder::Audio
     } else {
         EtherFolder::Scripts
     }
@@ -1379,6 +1436,7 @@ impl StorageManager {
         Self::ensure_dir(&ether, "infrared")?;
         Self::ensure_dir(&ether, "nfc")?;
         Self::ensure_dir(&ether, "scripts")?;
+        Self::ensure_dir(&ether, "audio")?;
         Ok(())
     }
 
@@ -1940,6 +1998,41 @@ impl StorageManager {
         if !data.is_empty() {
             file.write(data)?;
         }
+        file.flush()?;
+        Ok(())
+    }
+
+    /// Ensures `/ether/audio` exists and returns the next non-colliding `REC_XXXX.WAV` index.
+    pub fn ensure_audio_dir_and_next_seq(&mut self) -> Result<u16, StorageError> {
+        {
+            let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
+            let root = volume.open_root_dir()?;
+            Self::ensure_dir(&root, "ether")?;
+            let ether = root.open_dir("ether")?;
+            Self::ensure_dir(&ether, "audio")?;
+        }
+        self.next_capture_seq(EtherFolder::Audio, "REC", ".WAV")
+    }
+
+    /// Overwrites the leading header bytes at offset `0` of an existing file without truncating data.
+    pub fn patch_file_header_at_path(
+        &mut self,
+        path: &str,
+        filename: &str,
+        header: &[u8],
+    ) -> Result<(), StorageError> {
+        if !is_safe_sd_path(path) || !super::sd_browser::is_valid_fat_name(filename) {
+            return Err(SdmmcError::EndOfFile);
+        }
+        let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
+        let mut dir = volume.open_root_dir()?;
+        for seg in path.split('/').filter(|s| !s.is_empty()) {
+            let next = dir.open_dir(seg)?;
+            dir = next;
+        }
+        let file = dir.open_file_in_dir(filename, Mode::ReadWriteAppend)?;
+        file.seek_from_start(0)?;
+        file.write(header)?;
         file.flush()?;
         Ok(())
     }

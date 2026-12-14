@@ -19,6 +19,8 @@ pub const HAS_IR: bool = true;
 pub const HAS_SD: bool = true;
 #[allow(dead_code)]
 pub const HAS_USB_OTG: bool = true;
+#[allow(dead_code)]
+pub const HAS_AUDIO: bool = true;
 
 #[allow(dead_code)]
 pub const SCREEN_WIDTH: u16 = 320;
@@ -76,9 +78,10 @@ mod xtensa_impl {
             timer::{self as ledc_timer, TimerIFace as _},
         },
         peripherals::{
-            DMA_CH0, GPIO0, GPIO1, GPIO2, GPIO3, GPIO4, GPIO5, GPIO6, GPIO8, GPIO9, GPIO10, GPIO11,
-            GPIO12, GPIO13, GPIO14, GPIO15, GPIO16, GPIO17, GPIO18, GPIO19, GPIO20, GPIO21, GPIO38,
-            GPIO41, GPIO43, GPIO44, GPIO45, GPIO47, GPIO48, I2C0, LEDC, RMT, SPI2, USB0,
+            DMA_CH0, DMA_CH1, GPIO0, GPIO1, GPIO2, GPIO3, GPIO4, GPIO5, GPIO6, GPIO7, GPIO8, GPIO9,
+            GPIO10, GPIO11, GPIO12, GPIO13, GPIO14, GPIO15, GPIO16, GPIO17, GPIO18, GPIO19, GPIO20,
+            GPIO21, GPIO38, GPIO39, GPIO40, GPIO41, GPIO42, GPIO43, GPIO44, GPIO45, GPIO46, GPIO47,
+            GPIO48, I2C0, I2S0, LEDC, RMT, SPI2, USB0,
         },
         rmt::{ChannelCreator, Rmt},
         spi::{
@@ -167,6 +170,18 @@ mod xtensa_impl {
         pub dm: GPIO19<'static>,
     }
 
+    pub struct AudioResources {
+        pub i2s0: I2S0<'static>,
+        pub dma_ch1: DMA_CH1<'static>,
+        pub bclk: GPIO46<'static>,
+        /// Shared between ST7789 `TFT_RST` (active-LOW) and I2S Speaker `WS` (`LRCK`).
+        pub ws_tft_rst: GPIO40<'static>,
+        pub dout: GPIO7<'static>,
+        /// Shared between I2S Speaker `MCLK` and PDM Mic `CLK`.
+        pub mclk_mic_clk: GPIO39<'static>,
+        pub mic_data: GPIO42<'static>,
+    }
+
     pub struct BoardPeripherals {
         pub power: PowerHold,
         pub aux_pins: AuxPins,
@@ -178,6 +193,7 @@ mod xtensa_impl {
         pub encoder: EncoderInputs,
         pub rmt: RmtChannels,
         pub usb: UsbOtgResources,
+        pub audio: AudioResources,
     }
 
     pub struct BoardResources {
@@ -215,6 +231,13 @@ mod xtensa_impl {
         pub usb0: USB0<'static>,
         pub usb_dp: GPIO20<'static>,
         pub usb_dm: GPIO19<'static>,
+        pub i2s0: I2S0<'static>,
+        pub dma_ch1: DMA_CH1<'static>,
+        pub i2s_bclk: GPIO46<'static>,
+        pub i2s_ws_tft_rst: GPIO40<'static>,
+        pub i2s_dout: GPIO7<'static>,
+        pub i2s_mclk_mic_clk: GPIO39<'static>,
+        pub pdm_mic_data: GPIO42<'static>,
     }
 
     pub async fn init_board(mut res: BoardResources) -> BoardPeripherals {
@@ -338,6 +361,15 @@ mod xtensa_impl {
                 usb0: res.usb0,
                 dp: res.usb_dp,
                 dm: res.usb_dm,
+            },
+            audio: AudioResources {
+                i2s0: res.i2s0,
+                dma_ch1: res.dma_ch1,
+                bclk: res.i2s_bclk,
+                ws_tft_rst: res.i2s_ws_tft_rst,
+                dout: res.i2s_dout,
+                mclk_mic_clk: res.i2s_mclk_mic_clk,
+                mic_data: res.pdm_mic_data,
             },
         }
     }

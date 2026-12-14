@@ -11,6 +11,7 @@ pub enum EtherFolder {
     Infrared,
     Nfc,
     Scripts,
+    Audio,
 }
 
 impl EtherFolder {
@@ -21,6 +22,7 @@ impl EtherFolder {
             Self::Infrared => "infrared",
             Self::Nfc => "nfc",
             Self::Scripts => "scripts",
+            Self::Audio => "audio",
         }
     }
 
@@ -30,6 +32,7 @@ impl EtherFolder {
             Self::Infrared => "/ether/infrared",
             Self::Nfc => "/ether/nfc",
             Self::Scripts => "/ether/scripts",
+            Self::Audio => "/ether/audio",
         }
     }
 
@@ -39,6 +42,7 @@ impl EtherFolder {
             Self::Infrared => "IR",
             Self::Nfc => "NFC",
             Self::Scripts => "TXT",
+            Self::Audio => "WAV|RTTTL|TXT",
         }
     }
 }

@@ -11,6 +11,7 @@ pub enum MenuId {
     Ble,
     UsbHid,
     Files,
+    Audio,
     Config,
 }
 
@@ -25,6 +26,7 @@ impl MenuId {
             Self::Ble => "BLE",
             Self::UsbHid => "USB HID",
             Self::Files => "Files (SD)",
+            Self::Audio => "Audio (I2S / PDM)",
             Self::Config => "Config / Info",
         }
     }
@@ -50,6 +52,8 @@ pub enum MenuAction {
     WifiScanAps,
     WifiToggleHopMode,
     WifiWebUi,
+    WifiEditApConfig,
+    WifiStaConnect,
     WifiBeaconSpam,
     WifiPcapCapture,
     #[allow(dead_code)]
@@ -67,7 +71,10 @@ pub enum MenuAction {
     FilesInfrared,
     FilesNfc,
     FilesScripts,
+    FilesAudio,
     FilesSdInfo,
+    AudioRtttlPlayer,
+    AudioMicRecorder,
     ConfigBatteryPmic,
     ConfigDisplayBrightness,
     ConfigTheme,
@@ -131,6 +138,7 @@ pub fn build_menu(id: MenuId) -> OptionList<16> {
                 .push("Files (SD)", MenuAction::OpenSubmenu(MenuId::Files))
                 .push("LED Color", MenuAction::ConfigLedColor)
                 .push("LED Brightness", MenuAction::ConfigLedBrightness)
+                .push("Audio (I2S/PDM)", MenuAction::OpenSubmenu(MenuId::Audio))
                 .push("Config / Info", MenuAction::OpenSubmenu(MenuId::Config));
         }
         MenuId::SubGhz => {
@@ -158,7 +166,9 @@ pub fn build_menu(id: MenuId) -> OptionList<16> {
                 .push("Hop Mode: All / 1-6-11", MenuAction::WifiToggleHopMode)
                 .push("WebUI (SoftAP)", MenuAction::WifiWebUi)
                 .push("Beacon Spam", MenuAction::WifiBeaconSpam)
-                .push("PCAP Capture", MenuAction::WifiPcapCapture);
+                .push("PCAP Capture", MenuAction::WifiPcapCapture)
+                .push("Edit SoftAP Config", MenuAction::WifiEditApConfig)
+                .push("Wi-Fi STA Connect", MenuAction::WifiStaConnect);
         }
         MenuId::Ble => {
             list.push("BLE Scan", MenuAction::BleScan)
@@ -178,7 +188,13 @@ pub fn build_menu(id: MenuId) -> OptionList<16> {
                 .push("Browse /ether/infrared", MenuAction::FilesInfrared)
                 .push("Browse /ether/nfc", MenuAction::FilesNfc)
                 .push("Browse /ether/scripts", MenuAction::FilesScripts)
+                .push("Browse /ether/audio", MenuAction::FilesAudio)
                 .push("SD Card Info / Refresh", MenuAction::FilesSdInfo);
+        }
+        MenuId::Audio => {
+            list.push("RTTTL Synth Player", MenuAction::AudioRtttlPlayer)
+                .push("PDM Mic Recorder", MenuAction::AudioMicRecorder)
+                .push("Saved /ether/audio", MenuAction::FilesAudio);
         }
         MenuId::Config => {
             list.push("Battery & PMIC", MenuAction::ConfigBatteryPmic)
@@ -255,7 +271,7 @@ mod tests {
     fn option_list_builder_and_navigator() {
         let mut nav = MenuNavigator::new();
         assert_eq!(nav.current, MenuId::Root);
-        assert_eq!(nav.list.as_slice().len(), 10);
+        assert_eq!(nav.list.as_slice().len(), 11);
 
         nav.move_by(-1);
         assert_eq!(nav.selected_item().label, "Config / Info");
@@ -288,14 +304,21 @@ mod tests {
 
         assert!(nav.pop());
         assert_eq!(nav.current, MenuId::Root);
-        assert_eq!(nav.selected, 9);
+        assert_eq!(nav.selected, 10);
 
         let files = build_menu(MenuId::Files);
-        assert_eq!(files.as_slice().len(), 6);
+        assert_eq!(files.as_slice().len(), 7);
         assert_eq!(files.as_slice()[0].label, "Browse Root /");
         assert_eq!(files.as_slice()[0].action, MenuAction::FilesRoot);
-        assert_eq!(files.as_slice()[5].label, "SD Card Info / Refresh");
-        assert_eq!(files.as_slice()[5].action, MenuAction::FilesSdInfo);
+        assert_eq!(files.as_slice()[5].action, MenuAction::FilesAudio);
+        assert_eq!(files.as_slice()[6].label, "SD Card Info / Refresh");
+        assert_eq!(files.as_slice()[6].action, MenuAction::FilesSdInfo);
+
+        let audio = build_menu(MenuId::Audio);
+        assert_eq!(audio.as_slice().len(), 3);
+        assert_eq!(audio.as_slice()[0].action, MenuAction::AudioRtttlPlayer);
+        assert_eq!(audio.as_slice()[1].action, MenuAction::AudioMicRecorder);
+        assert_eq!(audio.as_slice()[2].action, MenuAction::FilesAudio);
 
         let rf = build_menu(MenuId::SubGhz);
         assert_eq!(rf.as_slice().len(), 6);
@@ -319,11 +342,13 @@ mod tests {
         assert_eq!(nfc.as_slice()[4].action, MenuAction::NfcSaved);
 
         let wifi = build_menu(MenuId::Wifi);
-        assert_eq!(wifi.as_slice().len(), 5);
+        assert_eq!(wifi.as_slice().len(), 7);
         assert_eq!(wifi.as_slice()[0].action, MenuAction::WifiScanAps);
         assert_eq!(wifi.as_slice()[1].action, MenuAction::WifiToggleHopMode);
         assert_eq!(wifi.as_slice()[3].action, MenuAction::WifiBeaconSpam);
         assert_eq!(wifi.as_slice()[4].action, MenuAction::WifiPcapCapture);
+        assert_eq!(wifi.as_slice()[5].action, MenuAction::WifiEditApConfig);
+        assert_eq!(wifi.as_slice()[6].action, MenuAction::WifiStaConnect);
 
         let ble = build_menu(MenuId::Ble);
         assert_eq!(ble.as_slice().len(), 6);

@@ -1,3 +1,4 @@
+pub mod audio;
 pub mod ble;
 pub mod input;
 pub mod ir;

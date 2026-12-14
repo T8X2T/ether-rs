@@ -1,3 +1,4 @@
+pub mod audio;
 pub mod ble;
 pub mod ir;
 pub mod nfc;

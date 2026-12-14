@@ -2,9 +2,9 @@ use crate::hal::{
     display::{DisplayBrightness, ScreenRotation},
     led::{LedBrightness, LedColor},
 };
-#[cfg(target_arch = "xtensa")]
 use core::fmt::Write;
 use crate::modules::{
+    audio::rtttl::BUILTIN_RTTTLS,
     ble::advert::BleScanTable,
     ir::protocols::IrFrame,
     nfc::protocols::NfcDeviceType,
@@ -22,8 +22,7 @@ use crate::storage::sd_browser::matches_ext;
 use crate::storage::{
     flipper_fs::{BootApp, FilePreview, KeymapLayout, ScreenTimeout, UiTheme},
     sd_browser::{
-        DirEntry, DirPage, EtherFolder, format_capacity_label, is_valid_dir_name,
-        is_valid_fat_name, pop_path_segment, push_path_segment,
+        DirEntry, DirPage, EtherFolder, format_capacity_label, pop_path_segment, push_path_segment,
     },
 };
 #[cfg(target_arch = "xtensa")]
@@ -43,7 +42,12 @@ use embedded_graphics::{
 };
 use heapless::{Deque, String, Vec};
 
-use super::menu::{MenuAction, MenuId, MenuNavigator};
+use super::{
+    keyboard::{KeyboardPurpose, QwertyState},
+    menu::{MenuAction, MenuId, MenuNavigator},
+};
+#[cfg(target_arch = "xtensa")]
+use super::keyboard::{KEY_BKSP, KEY_OK, KEY_SHIFT, KEY_SPACE, KEY_SYM, QwertyKey};
 
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,12 +68,14 @@ pub enum ActiveView {
     BleLive { advert_mode: bool },
     BleDetail,
     UsbDucky,
+    AudioPlayer,
+    AudioMic,
     FileBrowser(EtherFolder),
     FilePreview,
     FileViewer,
     FileActions,
     ConfirmDelete,
-    TextInput,
+    QwertyKeyboard,
     SdInfo,
     BatteryPmic,
     DeviceInfo,
@@ -177,12 +183,6 @@ pub enum WifiOpMode {
     PcapCapture,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TextInputMode {
-    Mkdir,
-    Rename,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClipboardEntry {
     pub src_path: String<128>,
@@ -218,11 +218,6 @@ impl FileActionItem {
         }
     }
 }
-
-pub const PICKER_CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.";
-pub const PICKER_DEL_IDX: usize = PICKER_CHARS.len();
-pub const PICKER_OK_IDX: usize = PICKER_CHARS.len() + 1;
-pub const PICKER_TOTAL: usize = PICKER_CHARS.len() + 2;
 
 fn wrap_index(idx: &mut usize, len: usize, delta: i8) {
     if len == 0 {
@@ -300,10 +295,18 @@ pub struct DashboardState {
     pub viewer_total_size: u32,
     pub lfn_marquee_tick: usize,
     pub confirm_delete_yes: bool,
-    pub text_input_mode: TextInputMode,
-    pub text_input_buf: String<16>,
-    pub text_input_cursor: usize,
-    pub text_input_err: &'static str,
+    pub qwerty: QwertyState,
+    pub qwerty_return_view: ActiveView,
+    pub qwerty_return_title: &'static str,
+    pub pending_ssid: String<32>,
+    pub wifi_sta_ssid: String<32>,
+    pub wifi_sta_pass: String<64>,
+    pub custom_tx_label: String<12>,
+    pub audio_selected: usize,
+    pub audio_sine_wave: bool,
+    pub audio_busy: bool,
+    pub audio_vu_pct: u8,
+    pub audio_rec_secs: u32,
     pub ir_signal_selected: usize,
     pub analyzer_rssi: [i16; 7],
     pub analyzer_peak_idx: usize,
@@ -431,10 +434,18 @@ impl DashboardState {
             viewer_total_size: 0,
             lfn_marquee_tick: 0,
             confirm_delete_yes: false,
-            text_input_mode: TextInputMode::Mkdir,
-            text_input_buf: String::new(),
-            text_input_cursor: 0,
-            text_input_err: "",
+            qwerty: QwertyState::new(),
+            qwerty_return_view: ActiveView::Menu,
+            qwerty_return_title: MenuId::Root.title(),
+            pending_ssid: String::new(),
+            wifi_sta_ssid: String::new(),
+            wifi_sta_pass: String::new(),
+            custom_tx_label: String::new(),
+            audio_selected: 0,
+            audio_sine_wave: false,
+            audio_busy: false,
+            audio_vu_pct: 0,
+            audio_rec_secs: 0,
             ir_signal_selected: 0,
             analyzer_rssi: [-120; 7],
             analyzer_peak_idx: 4,
@@ -602,9 +613,12 @@ impl DashboardState {
                     self.dirty_body = true;
                 }
             }
-            ActiveView::TextInput => {
-                wrap_index(&mut self.text_input_cursor, PICKER_TOTAL, delta);
-                self.text_input_err = "";
+            ActiveView::QwertyKeyboard => {
+                self.qwerty.rotate(delta as i16);
+                self.dirty_body = true;
+            }
+            ActiveView::AudioPlayer => {
+                wrap_index(&mut self.audio_selected, BUILTIN_RTTTLS.len() + 2, delta);
                 self.dirty_body = true;
             }
             ActiveView::FilePreview if self.file_preview.ir_signals.len() > 1 => {
@@ -831,6 +845,17 @@ impl DashboardState {
                 self.dirty_body = true;
                 Some(entry.action)
             }
+            MenuAction::WifiEditApConfig => Some(entry.action),
+            MenuAction::WifiStaConnect => {
+                let init = self.wifi_sta_ssid.clone();
+                self.open_qwerty(
+                    KeyboardPurpose::WifiStaSsid,
+                    init.as_str(),
+                    ActiveView::Menu,
+                    self.nav.current.title(),
+                );
+                Some(entry.action)
+            }
             MenuAction::WifiBeaconSpam => {
                 self.open_wifi_attack(WifiOpMode::BeaconSpam, [0; 6], 0);
                 Some(entry.action)
@@ -947,6 +972,31 @@ impl DashboardState {
                     EtherFolder::Scripts.full_path(),
                     "Files /scripts",
                 );
+                Some(entry.action)
+            }
+            MenuAction::FilesAudio => {
+                self.enter_file_browser(
+                    EtherFolder::Audio,
+                    EtherFolder::Audio.full_path(),
+                    "Files /audio",
+                );
+                Some(entry.action)
+            }
+            MenuAction::AudioRtttlPlayer => {
+                self.active_view = ActiveView::AudioPlayer;
+                self.active_title = "I2S RTTTL Synth";
+                self.audio_selected = 0;
+                self.dirty_status = true;
+                self.dirty_body = true;
+                Some(entry.action)
+            }
+            MenuAction::AudioMicRecorder => {
+                self.active_view = ActiveView::AudioMic;
+                self.active_title = "PDM Mic .WAV";
+                self.audio_vu_pct = 0;
+                self.audio_rec_secs = 0;
+                self.dirty_status = true;
+                self.dirty_body = true;
                 Some(entry.action)
             }
             MenuAction::FilesSdInfo => {
@@ -1198,75 +1248,50 @@ impl DashboardState {
         self.dirty_body = true;
     }
 
-    pub fn open_text_input(&mut self, mode: TextInputMode, initial: &str) {
-        self.text_input_mode = mode;
-        self.text_input_buf.clear();
-        let limit = match mode {
-            TextInputMode::Mkdir => 8,
-            TextInputMode::Rename => 12,
-        };
-        for ch in initial.chars().take(limit) {
-            let _ = self.text_input_buf.push(ch.to_ascii_uppercase());
-        }
-        self.text_input_cursor = 0;
-        self.text_input_err = "";
-        self.active_view = ActiveView::TextInput;
-        self.active_title = match mode {
-            TextInputMode::Mkdir => "New Folder",
-            TextInputMode::Rename => "Rename File",
-        };
+    pub fn open_qwerty(
+        &mut self,
+        purpose: KeyboardPurpose,
+        initial: &str,
+        return_view: ActiveView,
+        return_title: &'static str,
+    ) {
+        self.qwerty.open(purpose, initial);
+        self.qwerty_return_view = return_view;
+        self.qwerty_return_title = return_title;
+        self.active_view = ActiveView::QwertyKeyboard;
+        self.active_title = purpose.title();
         self.dirty_status = true;
         self.dirty_body = true;
     }
 
-    pub fn text_input_submit(&mut self) -> Option<TextInputMode> {
-        let valid = match self.text_input_mode {
-            TextInputMode::Mkdir => is_valid_dir_name(self.text_input_buf.as_str()),
-            TextInputMode::Rename => is_valid_fat_name(self.text_input_buf.as_str()),
-        };
-        if !valid {
-            self.text_input_err = match self.text_input_mode {
-                TextInputMode::Mkdir => "Need 1-8 A-Z/0-9/_/-",
-                TextInputMode::Rename => "Need valid 8.3 name",
-            };
-            self.dirty_body = true;
-            return None;
-        }
-        let mode = self.text_input_mode;
-        let folder = self.dir_page.folder;
-        self.active_view = ActiveView::FileBrowser(folder);
-        self.active_title = "SD Explorer";
-        self.dir_loading = true;
+    pub fn close_qwerty(&mut self) {
+        self.active_view = self.qwerty_return_view;
+        self.active_title = self.qwerty_return_title;
         self.dirty_status = true;
         self.dirty_body = true;
-        Some(mode)
     }
 
-    pub fn text_input_press(&mut self) -> Option<TextInputMode> {
-        self.text_input_err = "";
-        if self.text_input_cursor == PICKER_DEL_IDX {
-            let _ = self.text_input_buf.pop();
-            self.dirty_body = true;
-            None
-        } else if self.text_input_cursor == PICKER_OK_IDX {
-            self.text_input_submit()
-        } else if let Some(&ch) = PICKER_CHARS.get(self.text_input_cursor) {
-            let max_len = match self.text_input_mode {
-                TextInputMode::Mkdir => 8,
-                TextInputMode::Rename => 12,
-            };
-            if self.text_input_mode == TextInputMode::Mkdir && ch == b'.' {
-                self.text_input_err = "No '.' in folder name";
-            } else if self.text_input_buf.len() < max_len {
-                let _ = self.text_input_buf.push(ch as char);
-            } else {
-                self.text_input_err = "Max length reached";
-            }
-            self.dirty_body = true;
-            None
-        } else {
-            None
-        }
+    pub fn open_subghz_hex_qwerty(&mut self) {
+        let mut hex: String<8> = String::new();
+        let _ = write!(hex, "{:06X}", self.custom_tx_payload & 0x00FF_FFFF);
+        self.custom_tx_editing = false;
+        self.open_qwerty(
+            KeyboardPurpose::SubGhzHex,
+            hex.as_str(),
+            ActiveView::SubGhzCustomTx,
+            "Custom RF TX",
+        );
+    }
+
+    pub fn open_subghz_label_qwerty(&mut self) {
+        let init = self.custom_tx_label.clone();
+        self.custom_tx_editing = false;
+        self.open_qwerty(
+            KeyboardPurpose::SubGhzLabel,
+            init.as_str(),
+            ActiveView::SubGhzCustomTx,
+            "Custom RF TX",
+        );
     }
 
     pub fn waterfall_cursor_freq_mhz(&self) -> f64 {
@@ -1310,6 +1335,10 @@ impl DashboardState {
                 self.dirty_body = true;
                 false
             }
+            3 => {
+                self.open_subghz_hex_qwerty();
+                false
+            }
             6 => {
                 self.custom_tx_editing = false;
                 self.dirty_body = true;
@@ -1323,7 +1352,7 @@ impl DashboardState {
         }
     }
 
-    /// Handles `HOLD SEL` in `SubGhzCustomTx`: cycles ISM presets on Freq row or hex digit on Payload row.
+    /// Handles `HOLD SEL` in `SubGhzCustomTx`: cycles ISM presets on Freq row or opens TX Label QWERTY on Data row.
     pub fn custom_tx_hold_select(&mut self) {
         match self.custom_tx_row {
             0 => {
@@ -1339,8 +1368,7 @@ impl DashboardState {
                 self.dirty_body = true;
             }
             3 => {
-                self.custom_tx_digit = (self.custom_tx_digit + 1) % 6;
-                self.dirty_body = true;
+                self.open_subghz_label_qwerty();
             }
             _ => {}
         }
@@ -1425,12 +1453,15 @@ impl DashboardState {
             self.dirty_body = true;
             return true;
         }
+        if self.active_view == ActiveView::QwertyKeyboard {
+            self.close_qwerty();
+            return true;
+        }
         if matches!(
             self.active_view,
             ActiveView::FilePreview
                 | ActiveView::FileActions
                 | ActiveView::ConfirmDelete
-                | ActiveView::TextInput
         ) {
             let folder = self.dir_page.folder;
             self.active_view = ActiveView::FileBrowser(folder);
@@ -1878,12 +1909,20 @@ impl DashboardState {
                 let _ = write!(rows[0], "Freq:   {}.{:02} MHz (HOLD:Band)", f_i, f_f);
                 let _ = write!(rows[1], "Mod:    {}", self.custom_tx_mod.label());
                 let _ = write!(rows[2], "Proto:  {}", self.custom_tx_proto.label());
-                let _ = write!(
-                    rows[3],
-                    "Data:   0x{:06X} (dig:{})",
-                    self.custom_tx_payload & 0x00FF_FFFF,
-                    self.custom_tx_digit
-                );
+                if self.custom_tx_label.is_empty() {
+                    let _ = write!(
+                        rows[3],
+                        "Data:   0x{:06X} (SEL:Hex HOLD:Lbl)",
+                        self.custom_tx_payload & 0x00FF_FFFF
+                    );
+                } else {
+                    let _ = write!(
+                        rows[3],
+                        "Data:   0x{:06X} [{}]",
+                        self.custom_tx_payload & 0x00FF_FFFF,
+                        self.custom_tx_label.as_str()
+                    );
+                }
                 if self.custom_tx_proto == CustomTxProtocol::SomfyRts {
                     let _ = write!(
                         rows[4],
@@ -2318,7 +2357,7 @@ impl DashboardState {
                 let _ = Text::new(&l2, Point::new(14, 70), text_sec).draw(display);
                 let _ = Text::new(&l3, Point::new(14, 94), text_chg).draw(display);
                 let _ = Text::new(&l4, Point::new(14, 118), text_sec).draw(display);
-                let _ = Text::new("BACK: Stop SoftAP & WebUI", Point::new(14, 152), text_sec)
+                let _ = Text::new("[SEL: Edit AP  BACK: Stop SoftAP]", Point::new(14, 152), text_sec)
                     .draw(display);
             }
             ActiveView::WifiAttack => {
@@ -2415,8 +2454,12 @@ impl DashboardState {
                     let _ = Text::new("AP no longer in table", Point::new(12, 68), text_warn)
                         .draw(display);
                 }
-                let _ = Text::new("[SEL LONG: Deauth  BACK: Scan]", Point::new(12, 150), text_sec)
-                    .draw(display);
+                let _ = Text::new(
+                    "[SEL: Join STA  HOLD: Deauth  BACK: Scan]",
+                    Point::new(12, 150),
+                    text_sec,
+                )
+                .draw(display);
             }
             ActiveView::BleLive { advert_mode } => {
                 if advert_mode {
@@ -2765,36 +2808,145 @@ impl DashboardState {
                 let _ = Text::new("[ENC: Toggle  SEL: Confirm  BACK: Cancel]", Point::new(10, 150), text_sec)
                     .draw(display);
             }
-            ActiveView::TextInput => {
+            ActiveView::AudioPlayer => {
+                let wave_lbl = if self.audio_sine_wave { "Sine" } else { "Square" };
                 let mut hdr: String<48> = String::new();
-                match self.text_input_mode {
-                    TextInputMode::Mkdir => {
-                        let _ = write!(hdr, "Mkdir in {} (1-8 chars)", self.dir_path);
-                    }
-                    TextInputMode::Rename => {
-                        let _ = write!(hdr, "Rename {} (8.3)", self.file_action_target);
-                    }
-                }
-                let _ = Text::new(&hdr, Point::new(10, 36), text_pri).draw(display);
+                let _ = write!(
+                    hdr,
+                    "I2S Speaker (Vol:{}%  Wave:{})",
+                    self.volume, wave_lbl
+                );
+                let _ = Text::new(&hdr, Point::new(10, 35), text_pri).draw(display);
 
-                let _ = Rectangle::new(Point::new(10, 46), Size::new(300, 22))
-                    .into_styled(PrimitiveStyle::with_stroke(pri, 1))
-                    .draw(display);
-                let mut input_line: String<24> = String::new();
-                let _ = write!(input_line, "> {}_", self.text_input_buf);
-                let _ = Text::new(&input_line, Point::new(16, 61), text_sec).draw(display);
-
-                // Compact rotary character wheel centered on text_input_cursor (7 visible slots)
-                const SLOTS: isize = 7;
-                let half = SLOTS / 2;
-                for offset in -half..=half {
-                    let idx = (self.text_input_cursor as isize + offset)
-                        .rem_euclid(PICKER_TOTAL as isize) as usize;
-                    let slot_x = 16 + ((offset + half) as i32 * 42);
-                    let rect = Rectangle::new(Point::new(slot_x, 82), Size::new(36, 22));
-                    let st = if offset == 0 {
+                let total_items = BUILTIN_RTTTLS.len() + 2;
+                const ROWS: usize = 5;
+                let start = if self.audio_selected >= ROWS {
+                    self.audio_selected + 1 - ROWS
+                } else {
+                    0
+                };
+                for idx in start..(start + ROWS).min(total_items) {
+                    let y = 52 + ((idx - start) as i32) * 19;
+                    let rect = Rectangle::new(Point::new(8, y - 12), Size::new(304, 17));
+                    let st = if idx == self.audio_selected {
                         let _ = rect
                             .into_styled(PrimitiveStyle::with_fill(pri))
+                            .draw(display);
+                        text_sel
+                    } else {
+                        text_sec
+                    };
+                    let mut line: String<48> = String::new();
+                    if idx < BUILTIN_RTTTLS.len() {
+                        let (title, _) = BUILTIN_RTTTLS[idx];
+                        let _ = write!(line, "Play RTTTL: {}", title);
+                    } else if idx == BUILTIN_RTTTLS.len() {
+                        let _ = write!(line, "Waveform  : {} (SEL: Toggle)", wave_lbl);
+                    } else {
+                        let _ = write!(line, "Browse SD : /ether/audio (.WAV/.RTTTL)");
+                    }
+                    let _ = Text::new(&line, Point::new(14, y), st).draw(display);
+                }
+                let _ = Text::new(
+                    "[ENC:Select  SEL:Play/Open  BACK:Stop]",
+                    Point::new(10, 156),
+                    text_chg,
+                )
+                .draw(display);
+            }
+            ActiveView::AudioMic => {
+                let st_lbl = if self.audio_busy {
+                    "RECORDING -> /ether/audio/REC_*.WAV"
+                } else {
+                    "IDLE - Press SEL to Record .WAV"
+                };
+                let st_style = if self.audio_busy { text_warn } else { text_pri };
+                let _ = Text::new(st_lbl, Point::new(12, 42), st_style).draw(display);
+
+                let mut info: String<48> = String::new();
+                let _ = write!(
+                    info,
+                    "16kHz 16-bit Mono   Time: {:02}s / 60s   VU: {:>3}%",
+                    self.audio_rec_secs, self.audio_vu_pct
+                );
+                let _ = Text::new(&info, Point::new(12, 66), text_sec).draw(display);
+
+                // Live VU meter bar (GPIO40 stays HIGH during PDM RX so LCD refreshes live!)
+                let _ = Rectangle::new(Point::new(12, 86), Size::new(296, 18))
+                    .into_styled(PrimitiveStyle::with_stroke(dim, 1))
+                    .draw(display);
+                let fill_w = ((self.audio_vu_pct.min(100) as u32) * 292) / 100;
+                if fill_w > 0 {
+                    let normal_w = fill_w.min(220);
+                    let _ = Rectangle::new(Point::new(14, 88), Size::new(normal_w, 14))
+                        .into_styled(PrimitiveStyle::with_fill(pri))
+                        .draw(display);
+                    if fill_w > 220 {
+                        let _ = Rectangle::new(Point::new(14 + 220, 88), Size::new(fill_w - 220, 14))
+                            .into_styled(PrimitiveStyle::with_fill(warn))
+                            .draw(display);
+                    }
+                }
+                let _ = Text::new(
+                    "PDM Mic: CLK=GPIO39  DATA=GPIO42",
+                    Point::new(12, 124),
+                    text_chg,
+                )
+                .draw(display);
+                let _ = Text::new(
+                    "[SEL: Rec / Stop   BACK: Save & Exit]",
+                    Point::new(12, 152),
+                    text_sec,
+                )
+                .draw(display);
+            }
+            ActiveView::QwertyKeyboard => {
+                // Input field box (y = 22..40)
+                let _ = Rectangle::new(Point::new(6, 22), Size::new(308, 18))
+                    .into_styled(PrimitiveStyle::with_stroke(pri, 1))
+                    .draw(display);
+                if !self.qwerty.error_msg.is_empty() {
+                    let _ = Text::new(self.qwerty.error_msg, Point::new(10, 34), text_warn)
+                        .draw(display);
+                } else {
+                    let mut line: String<52> = String::new();
+                    let s = self.qwerty.buf.as_str();
+                    let char_cnt = s.chars().count();
+                    let skip = char_cnt.saturating_sub(36);
+                    let _ = line.push_str("> ");
+                    for ch in s.chars().skip(skip) {
+                        let _ = line.push(ch);
+                    }
+                    let _ = line.push('_');
+                    let _ = Text::new(&line, Point::new(10, 34), text_pri).draw(display);
+                }
+
+                // 5-row Full On-Screen QWERTY Keyboard (y = 43..160)
+                for idx in 0..super::keyboard::QWERTY_KEY_COUNT {
+                    let (kx, ky, kw): (i32, i32, u32) = match idx {
+                        0..=9 => (6 + (idx as i32) * 31, 43, 29),
+                        10..=19 => (6 + ((idx - 10) as i32) * 31, 67, 29),
+                        20..=28 => (21 + ((idx - 20) as i32) * 31, 91, 29),
+                        KEY_SHIFT => (6, 115, 40),
+                        30..=36 => (49 + ((idx - 30) as i32) * 31, 115, 29),
+                        KEY_BKSP => (268, 115, 46),
+                        KEY_SYM => (6, 139, 52),
+                        KEY_SPACE => (62, 139, 124),
+                        KEY_OK => (190, 139, 58),
+                        _ => (252, 139, 62), // KEY_CANCEL
+                    };
+                    let rect = Rectangle::new(Point::new(kx, ky), Size::new(kw, 21));
+                    let selected = idx == self.qwerty.cursor;
+                    let toggled = (idx == KEY_SHIFT && self.qwerty.shifted)
+                        || (idx == KEY_SYM && self.qwerty.sym_mode);
+                    let st = if selected {
+                        let _ = rect
+                            .into_styled(PrimitiveStyle::with_fill(pri))
+                            .draw(display);
+                        text_sel
+                    } else if toggled {
+                        let _ = rect
+                            .into_styled(PrimitiveStyle::with_fill(chg))
                             .draw(display);
                         text_sel
                     } else {
@@ -2803,31 +2955,35 @@ impl DashboardState {
                             .draw(display);
                         text_sec
                     };
-                    let mut tok: String<4> = String::new();
-                    if idx == PICKER_DEL_IDX {
-                        let _ = tok.push_str("DEL");
-                    } else if idx == PICKER_OK_IDX {
-                        let _ = tok.push_str("OK");
-                    } else if let Some(&c) = PICKER_CHARS.get(idx) {
-                        let _ = tok.push(c as char);
-                    }
-                    let tx = slot_x + if tok.len() == 1 { 15 } else { 8 };
-                    let _ = Text::new(&tok, Point::new(tx, 97), st).draw(display);
-                }
 
-                if !self.text_input_err.is_empty() {
-                    let _ = Text::new(self.text_input_err, Point::new(10, 126), text_warn)
-                        .draw(display);
-                } else {
-                    let _ = Text::new(
-                        "Pick char + SEL, or select OK / HOLD SEL",
-                        Point::new(10, 126),
-                        text_chg,
-                    )
-                    .draw(display);
+                    let mut lbl: String<6> = String::new();
+                    match self.qwerty.key_at(idx) {
+                        QwertyKey::Char(c) => {
+                            let _ = lbl.push(c);
+                        }
+                        QwertyKey::Shift => {
+                            let _ = lbl.push_str("SHF");
+                        }
+                        QwertyKey::Bksp => {
+                            let _ = lbl.push_str("DEL");
+                        }
+                        QwertyKey::Sym => {
+                            let _ = lbl.push_str("SYM");
+                        }
+                        QwertyKey::Space => {
+                            let _ = lbl.push_str("SPACE");
+                        }
+                        QwertyKey::Ok => {
+                            let _ = lbl.push_str("OK");
+                        }
+                        QwertyKey::Cancel => {
+                            let _ = lbl.push_str("ESC");
+                        }
+                    }
+                    let text_w = (lbl.len() as i32) * 6;
+                    let tx = kx + ((kw as i32 - text_w) / 2).max(2);
+                    let _ = Text::new(&lbl, Point::new(tx, ky + 14), st).draw(display);
                 }
-                let _ = Text::new("[ENC: Wheel  SEL: Pick  BACK: Cancel]", Point::new(10, 152), text_sec)
-                    .draw(display);
             }
             ActiveView::FilePreview => {
                 let mut hdr: String<52> = String::new();
@@ -2906,6 +3062,13 @@ impl DashboardState {
                         "[SEL: TX IR  HOLD: Actions  BACK: Dir]"
                     } else if matches_ext(self.file_preview.name.as_str(), "NFC") {
                         "[SEL: Write  HOLD: Emulate  BACK: Dir]"
+                    } else if matches_ext(self.file_preview.name.as_str(), "WAV") {
+                        "[SEL: Play WAV  HOLD: Actions  BACK: Stop]"
+                    } else if matches_ext(self.file_preview.name.as_str(), "RTTTL")
+                        || (matches_ext(self.file_preview.name.as_str(), "TXT")
+                            && self.dir_path.as_str().contains("audio"))
+                    {
+                        "[SEL: Play RTTTL  HOLD: Actions  BACK: Stop]"
                     } else if matches_ext(self.file_preview.name.as_str(), "TXT")
                         && self.dir_path.as_str().contains("scripts")
                     {
@@ -2998,7 +3161,7 @@ mod tests {
         assert_eq!(dash.nav.selected, 0);
 
         dash.move_selection(-1);
-        assert_eq!(dash.nav.selected, 9);
+        assert_eq!(dash.nav.selected, 10);
         assert_eq!(dash.nav.selected_item().label, "Config / Info");
 
         assert_eq!(dash.select(), None);
@@ -3014,7 +3177,7 @@ mod tests {
 
         assert!(dash.back());
         assert_eq!(dash.nav.current, MenuId::Root);
-        assert_eq!(dash.nav.selected, 9);
+        assert_eq!(dash.nav.selected, 10);
         assert!(!dash.back());
     }
 
@@ -3191,9 +3354,19 @@ mod tests {
         assert!(dash.back());
 
         dash.nav.enter_submenu(MenuId::Files);
-        dash.move_selection(5);
+        dash.move_selection(6);
         assert_eq!(dash.select(), Some(MenuAction::FilesSdInfo));
         assert_eq!(dash.active_view, ActiveView::SdInfo);
+        assert!(dash.back());
+        assert!(dash.back());
+
+        dash.nav.enter_submenu(MenuId::Audio);
+        assert_eq!(dash.select(), Some(MenuAction::AudioRtttlPlayer));
+        assert_eq!(dash.active_view, ActiveView::AudioPlayer);
+        assert!(dash.back());
+        dash.move_selection(1);
+        assert_eq!(dash.select(), Some(MenuAction::AudioMicRecorder));
+        assert_eq!(dash.active_view, ActiveView::AudioMic);
         assert!(dash.back());
         assert!(dash.back());
     }
@@ -3343,19 +3516,43 @@ mod tests {
         assert!(dash.back());
         assert_eq!(dash.active_view, ActiveView::FileBrowser(EtherFolder::SubGhz));
 
-        dash.open_text_input(TextInputMode::Mkdir, "");
-        assert_eq!(dash.active_view, ActiveView::TextInput);
-        // Cursor 0 is 'A', pick 'A', move +1 to 'B', pick 'B', then submit
-        assert_eq!(dash.text_input_press(), None);
+        dash.open_qwerty(
+            KeyboardPurpose::Mkdir,
+            "",
+            ActiveView::FileBrowser(EtherFolder::SubGhz),
+            "SD Explorer",
+        );
+        assert_eq!(dash.active_view, ActiveView::QwertyKeyboard);
+        // Cursor starts at 10 ('Q'); pick 'Q', move +1 to 'W', pick 'W', submit
+        assert_eq!(
+            dash.qwerty.press_select(),
+            super::super::keyboard::QwertyOutcome::Editing
+        );
         dash.move_selection(1);
-        assert_eq!(dash.text_input_press(), None);
-        assert_eq!(dash.text_input_buf.as_str(), "AB");
-        assert_eq!(dash.text_input_submit(), Some(TextInputMode::Mkdir));
+        assert_eq!(
+            dash.qwerty.press_select(),
+            super::super::keyboard::QwertyOutcome::Editing
+        );
+        assert_eq!(dash.qwerty.buf.as_str(), "QW");
+        assert_eq!(
+            dash.qwerty.try_submit(),
+            super::super::keyboard::QwertyOutcome::Submitted(KeyboardPurpose::Mkdir)
+        );
+        dash.close_qwerty();
         assert_eq!(dash.active_view, ActiveView::FileBrowser(EtherFolder::SubGhz));
 
-        dash.open_text_input(TextInputMode::Rename, "CAP001.SUB");
-        assert_eq!(dash.text_input_buf.as_str(), "CAP001.SUB");
-        assert_eq!(dash.text_input_submit(), Some(TextInputMode::Rename));
+        dash.open_qwerty(
+            KeyboardPurpose::RenameFile,
+            "CAP001.SUB",
+            ActiveView::FileBrowser(EtherFolder::SubGhz),
+            "SD Explorer",
+        );
+        assert_eq!(dash.qwerty.buf.as_str(), "CAP001.SUB");
+        assert_eq!(
+            dash.qwerty.try_submit(),
+            super::super::keyboard::QwertyOutcome::Submitted(KeyboardPurpose::RenameFile)
+        );
+        dash.close_qwerty();
         assert_eq!(dash.active_view, ActiveView::FileBrowser(EtherFolder::SubGhz));
 
         // Status-bar toast lifecycle

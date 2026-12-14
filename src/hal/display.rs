@@ -229,6 +229,42 @@ impl St7789 {
         Timer::after(Duration::from_millis(120)).await;
     }
 
+    /// Re-initializes ST7789 registers and orientation after I2S Speaker `WS` toggled `GPIO40` (`TFT_RST`).
+    pub async fn reinit_after_gpio40(
+        &mut self,
+        rotation: ScreenRotation,
+        brightness: DisplayBrightness,
+    ) {
+        self.write_cmd(cmd::SWRESET).await;
+        Timer::after(Duration::from_millis(120)).await;
+
+        self.write_cmd(cmd::SLPOUT).await;
+        Timer::after(Duration::from_millis(120)).await;
+
+        {
+            let _gate = SPI_TRANSACTION_GATE.lock().await;
+            set_spi_freq_khz(self.spi_bus, SPI_FREQ_DISPLAY_KHZ).await;
+            self.write_cmd_locked(cmd::NORON).await;
+            self.write_cmd_data_locked(cmd::MADCTL, &[rotation.madctl_byte()])
+                .await;
+            self.write_cmd_data_locked(cmd::COLMOD, &[0x55]).await;
+        }
+        Timer::after(Duration::from_millis(10)).await;
+
+        {
+            let _gate = SPI_TRANSACTION_GATE.lock().await;
+            set_spi_freq_khz(self.spi_bus, SPI_FREQ_DISPLAY_KHZ).await;
+            self.write_cmd_locked(cmd::INVON).await;
+            self.set_window_locked(0, 0, SCREEN_WIDTH - 1, SCREEN_HEIGHT - 1)
+                .await;
+        }
+        Timer::after(Duration::from_millis(60)).await;
+
+        self.write_cmd(cmd::DISPON).await;
+        Timer::after(Duration::from_millis(60)).await;
+        self.set_brightness(brightness);
+    }
+
     pub async fn sleep(&mut self) {
         self.set_backlight_off();
         self.write_cmd(cmd::SLPIN).await;

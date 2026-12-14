@@ -1569,6 +1569,33 @@ async fn handle_webui_sd_req(
             }
             WebUiSdResponse::Ok(res.is_ok())
         }
+        WebUiSdRequest::NextAudioSeq => {
+            let res = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+                storage.ensure_audio_dir_and_next_seq()
+            })
+            .await;
+            match res {
+                Ok(seq) => WebUiSdResponse::Seq(seq),
+                Err(ref e) => {
+                    if is_sd_device_error(e) {
+                        mark_sd_unmounted(storage).await;
+                    }
+                    WebUiSdResponse::Seq(0)
+                }
+            }
+        }
+        WebUiSdRequest::PatchWavHeader { filename, header } => {
+            let res = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+                storage.patch_file_header_at_path("/ether/audio", filename.as_str(), &header)
+            })
+            .await;
+            if let Err(ref e) = res
+                && is_sd_device_error(e)
+            {
+                mark_sd_unmounted(storage).await;
+            }
+            WebUiSdResponse::Ok(res.is_ok())
+        }
     };
     WEBUI_SD_RESP.signal(TaggedWebUiSdResponse { req_id, resp });
 }
