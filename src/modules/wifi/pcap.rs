@@ -500,6 +500,7 @@ pub async fn flush_pending(force: bool) -> Result<u32, ()> {
         let rec_len = REC_HDR_LEN + incl_usize;
         if chunk_len + rec_len > SD_CHUNK_BYTES {
             if !write_chunk(&chunk[..chunk_len], &filename, !state.header_written).await {
+                DROPPED_COUNT.fetch_add(pending_pkts + 1, Ordering::Relaxed);
                 if force {
                     state.file_started = false;
                     state.header_written = false;
@@ -529,6 +530,7 @@ pub async fn flush_pending(force: bool) -> Result<u32, ()> {
     }
     if chunk_len > 0 {
         if !write_chunk(&chunk[..chunk_len], &filename, !state.header_written).await {
+            DROPPED_COUNT.fetch_add(pending_pkts, Ordering::Relaxed);
             if force {
                 state.file_started = false;
                 state.header_written = false;
