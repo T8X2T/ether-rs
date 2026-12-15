@@ -472,7 +472,7 @@ pub enum RmtBorrowState {
     Granted,
 }
 
-pub static INPUT_EVENTS: Channel<CriticalSectionRawMutex, InputEvent, 16> = Channel::new();
+pub static INPUT_EVENTS: Channel<CriticalSectionRawMutex, InputEvent, 32> = Channel::new();
 pub static BATTERY_TELEMETRY: Channel<CriticalSectionRawMutex, BatteryTelemetry, 4> =
     Channel::new();
 pub static POWER_COMMANDS: Channel<CriticalSectionRawMutex, PowerCommand, 4> = Channel::new();

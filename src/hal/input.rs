@@ -109,11 +109,14 @@ impl QuadratureDecoder {
             let raw_steps = self.pos_internal / 2;
             self.pos_internal = 0;
             if raw_steps != 0 {
+                let was_rotated = self.has_rotated;
                 let dt = now_ms.saturating_sub(self.last_detent_ms);
                 self.last_detent_ms = now_ms;
                 self.has_rotated = true;
 
-                let mult: i8 = if dt < 18 {
+                let mult: i8 = if !was_rotated {
+                    1
+                } else if dt < 18 {
                     3
                 } else if dt < 35 {
                     2

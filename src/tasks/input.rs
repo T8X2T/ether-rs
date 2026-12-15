@@ -169,16 +169,20 @@ pub async fn input_task(mut enc: EncoderInputs) {
                 if !sel_suppressed
                     && !sel_long_sent
                     && now_ms.saturating_sub(down) >= 600
+                    && INPUT_EVENTS.try_send(InputEvent::SelectLong).is_ok()
                 {
                     sel_long_sent = true;
-                    let _ = INPUT_EVENTS.try_send(InputEvent::SelectLong);
                 }
-            } else if let Some(down) = sel_down_ms.take() {
-                if !sel_suppressed && !sel_long_sent && now_ms.saturating_sub(down) >= 12 {
-                    let _ = INPUT_EVENTS.try_send(InputEvent::SelectShort);
+            } else if let Some(down) = sel_down_ms {
+                let sent_or_ignored = sel_suppressed
+                    || sel_long_sent
+                    || now_ms.saturating_sub(down) < 12
+                    || INPUT_EVENTS.try_send(InputEvent::SelectShort).is_ok();
+                if sent_or_ignored {
+                    sel_down_ms = None;
+                    sel_long_sent = false;
+                    sel_suppressed = false;
                 }
-                sel_long_sent = false;
-                sel_suppressed = false;
             }
         }
     }
