@@ -162,7 +162,10 @@ pub async fn ir_task(mut ir: IrTransceiver) {
             match mode {
                 IrMode::Rx => match select(IR_COMMANDS.receive(), ir.capture_raw(&mut ir_buf)).await
                 {
-                    Either::First(c) => c,
+                    Either::First(c) => {
+                        ir.reset_rx();
+                        c
+                    }
                     Either::Second(count) => {
                         if count > 0 {
                             let frame = IrTransceiver::decode(&ir_buf);
@@ -175,6 +178,8 @@ pub async fn ir_task(mut ir: IrTransceiver) {
                                 frame,
                                 raw_pulses: count as u16,
                             });
+                        } else {
+                            Timer::after(Duration::from_millis(5)).await;
                         }
                         continue;
                     }

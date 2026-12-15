@@ -140,6 +140,15 @@ impl IrTransceiver {
         if self.pin_mode == mode && self.rx.is_some() {
             return;
         }
+        self.reattach_rx(mode);
+    }
+
+    /// Drops and re-attaches RMT RX (`CH4`) on the active pin mode after a cancelled receive.
+    pub fn reset_rx(&mut self) {
+        self.reattach_rx(self.pin_mode);
+    }
+
+    fn reattach_rx(&mut self, mode: IrPinMode) {
         // Drop existing RX channel first so CH4 returns to Unconfigured before re-attaching.
         drop(self.rx.take());
 
@@ -254,10 +263,12 @@ impl IrTransceiver {
     pub async fn capture_raw(&mut self, out: &mut Vec<i32, MAX_IR_TIMINGS>) -> usize {
         out.clear();
         let Some(rx) = self.rx.as_mut() else {
+            embassy_time::Timer::after(embassy_time::Duration::from_millis(10)).await;
             return 0;
         };
         let mut raw: [u32; RMT_IR_CODES] = [PulseCode::empty(); RMT_IR_CODES];
         if rx.receive(&mut raw).await.is_err() {
+            embassy_time::Timer::after(embassy_time::Duration::from_millis(5)).await;
             return 0;
         }
 
