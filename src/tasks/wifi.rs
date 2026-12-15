@@ -240,8 +240,28 @@ pub async fn wifi_task(
                         }));
 
                         let connect_and_run = async {
-                            let _ = session.controller.connect_async().await;
-                            session.runner.run().await
+                            match embassy_time::with_timeout(
+                                embassy_time::Duration::from_secs(15),
+                                session.controller.connect_async(),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => {
+                                    let _ = APP_EVENTS
+                                        .try_send(AppEvent::SavedFile("WIFI STA CONNECTED"));
+                                    session.runner.run().await;
+                                }
+                                Ok(Err(e)) => {
+                                    println!("[wifi] STA connect error: {:?}", e);
+                                    let _ = APP_EVENTS
+                                        .try_send(AppEvent::WifiOpError("STA CONNECT FAIL"));
+                                }
+                                Err(_) => {
+                                    println!("[wifi] STA connect timeout");
+                                    let _ = APP_EVENTS
+                                        .try_send(AppEvent::WifiOpError("STA TIMEOUT"));
+                                }
+                            }
                         };
                         match select(connect_and_run, WIFI_COMMANDS.receive()).await {
                             Either::First(_) => {}
@@ -257,6 +277,7 @@ pub async fn wifi_task(
                     }
                     Err(e) => {
                         println!("[wifi] STA start error: {:?}", e);
+                        let _ = APP_EVENTS.try_send(AppEvent::WifiOpError("STA START FAIL"));
                     }
                 }
             }

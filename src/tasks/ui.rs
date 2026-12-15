@@ -182,7 +182,7 @@ async fn handle_qwerty_submit(purpose: KeyboardPurpose, dash: &mut DashboardStat
                 ssid: dash.wifi_sta_ssid.clone(),
                 password: pass,
             });
-            let _ = APP_EVENTS.try_send(AppEvent::SavedFile("WIFI STA CONNECT"));
+            let _ = APP_EVENTS.try_send(AppEvent::SavedFile("CONNECTING..."));
         }
         KeyboardPurpose::SubGhzHex => {
             if let Some(val) = dash.qwerty.parse_hex_u32() {
