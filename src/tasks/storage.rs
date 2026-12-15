@@ -1369,9 +1369,13 @@ pub async fn storage_task(dev: SdCardDevice) {
                 if !has_raw && decoded.is_none() {
                     continue;
                 }
+                let Some(next_seq) = sub_seq.checked_add(1) else {
+                    let _ = APP_EVENTS.try_send(AppEvent::SavedFile("SUB SEQ FULL"));
+                    continue;
+                };
                 let mut fname: String<16> = String::new();
-                let _ = write!(fname, "CAP{:03}.SUB", sub_seq);
-                sub_seq = sub_seq.saturating_add(1);
+                let _ = write!(fname, "CAP{:04X}.SUB", sub_seq);
+                sub_seq = next_seq;
                 let saved = if let Some(dec) = decoded {
                     sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
                         storage.save_sub_decoded(fname.as_str(), freq_hz, &dec)
@@ -1407,9 +1411,13 @@ pub async fn storage_task(dev: SdCardDevice) {
                 if frame.is_none() && !has_raw {
                     continue;
                 }
+                let Some(next_seq) = ir_seq.checked_add(1) else {
+                    let _ = APP_EVENTS.try_send(AppEvent::SavedFile("IR SEQ FULL"));
+                    continue;
+                };
                 let mut fname: String<16> = String::new();
-                let _ = write!(fname, "IR{:03}.IR", ir_seq);
-                ir_seq = ir_seq.saturating_add(1);
+                let _ = write!(fname, "IR{:04X}.IR", ir_seq);
+                ir_seq = next_seq;
                 let saved = if let Some(f) = frame {
                     sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
                         storage.save_ir_parsed(fname.as_str(), "Captured", &f)
@@ -1434,9 +1442,13 @@ pub async fn storage_task(dev: SdCardDevice) {
                 if NFC_SAVE_STAGING.lock().await.is_none() {
                     continue;
                 }
+                let Some(next_seq) = nfc_seq.checked_add(1) else {
+                    let _ = APP_EVENTS.try_send(AppEvent::SavedFile("NFC SEQ FULL"));
+                    continue;
+                };
                 let mut fname: String<16> = String::new();
-                let _ = write!(fname, "NFC{:03}.NFC", nfc_seq);
-                nfc_seq = nfc_seq.saturating_add(1);
+                let _ = write!(fname, "NFC{:04X}.NFC", nfc_seq);
+                nfc_seq = next_seq;
                 let saved = save_nfc_dump_chunked(&mut storage, spi_bus, fname.as_str()).await;
                 if saved.is_ok() {
                     println!("[sd] saved {}", fname.as_str());
