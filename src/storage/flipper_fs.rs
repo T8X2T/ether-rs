@@ -1293,7 +1293,6 @@ pub fn parse_seq_filename(name: &str, prefix: &str, ext: &str) -> Option<u16> {
 }
 
 pub const DEFAULT_AP_SSID: &str = "ETHER-AP";
-pub const DEFAULT_AP_PASS: &str = "ether1234";
 pub const AP_CFG_FILENAME: &str = "AP_CFG.TXT";
 
 /// Persistent SoftAP credentials stored in `/ether/AP_CFG.TXT`.
@@ -1301,16 +1300,6 @@ pub const AP_CFG_FILENAME: &str = "AP_CFG.TXT";
 pub struct ApConfig {
     pub ssid: String<32>,
     pub pass: String<64>,
-}
-
-impl Default for ApConfig {
-    fn default() -> Self {
-        let mut ssid = String::new();
-        let _ = ssid.push_str(DEFAULT_AP_SSID);
-        let mut pass = String::new();
-        let _ = pass.push_str(DEFAULT_AP_PASS);
-        Self { ssid, pass }
-    }
 }
 
 pub fn is_valid_ap_ssid(s: &str) -> bool {
@@ -1334,8 +1323,8 @@ pub fn format_ap_config(cfg: &ApConfig, out: &mut String<128>) {
     let _ = writeln!(out, "pass={}", cfg.pass.as_str());
 }
 
-pub fn parse_ap_config(text: &str) -> ApConfig {
-    let mut cfg = ApConfig::default();
+pub fn parse_ap_config(text: &str, fallback: &ApConfig) -> ApConfig {
+    let mut cfg = fallback.clone();
     for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -2976,25 +2965,27 @@ A0A1A2A3A4A5
 
     #[test]
     fn ap_config_roundtrip_and_validation() {
-        let def = ApConfig::default();
+        let def = ApConfig {
+            ssid: String::try_from(DEFAULT_AP_SSID).unwrap(),
+            pass: String::try_from("test-pass-1234").unwrap(),
+        };
         assert_eq!(def.ssid.as_str(), "ETHER-AP");
-        assert_eq!(def.pass.as_str(), "ether1234");
         assert!(is_valid_ap_ssid(def.ssid.as_str()));
         assert!(is_valid_ap_pass(def.pass.as_str()));
 
-        let mut custom = ApConfig::default();
+        let mut custom = def.clone();
         custom.ssid.clear();
         let _ = custom.ssid.push_str("Lab-AP_01");
         custom.pass.clear();
         let _ = custom.pass.push_str("MyPass2026!");
         let mut buf: String<128> = String::new();
         format_ap_config(&custom, &mut buf);
-        assert_eq!(parse_ap_config(buf.as_str()), custom);
+        assert_eq!(parse_ap_config(buf.as_str(), &def), custom);
 
-        // Short password (<8) falls back to default password
-        let bad = parse_ap_config("ssid=GoodAP\npass=short\n");
+        // Short password (<8) falls back to the per-boot password.
+        let bad = parse_ap_config("ssid=GoodAP\npass=short\n", &def);
         assert_eq!(bad.ssid.as_str(), "GoodAP");
-        assert_eq!(bad.pass.as_str(), DEFAULT_AP_PASS);
+        assert_eq!(bad.pass.as_str(), def.pass.as_str());
     }
 
     #[test]

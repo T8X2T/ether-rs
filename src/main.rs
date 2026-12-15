@@ -94,6 +94,12 @@ async fn main(spawner: Spawner) {
     let timg1 = TimerGroup::new(peripherals.TIMG1);
     let mut rng = Rng::new(peripherals.RNG);
     crate::modules::wifi::webui::init_auth_token(rng.random());
+    crate::modules::wifi::webui::init_default_ap_config([
+        rng.random(),
+        rng.random(),
+        rng.random(),
+        rng.random(),
+    ]);
     let wifi_net_seed = ((rng.random() as u64) << 32) | (rng.random() as u64);
     let wifi_ctrl: &'static EspWifiController<'static> =
         ESP_WIFI_CTRL.init(esp_wifi::init(timg1.timer0, rng).expect("esp-wifi init"));

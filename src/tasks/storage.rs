@@ -137,7 +137,7 @@ async fn next_capture_seq_chunked(
     folder: EtherFolder,
     prefix: &str,
     ext: &str,
-) -> Option<u16> {
+) -> Result<u16, StorageError> {
     const CHUNK_ENTRIES: usize = 32;
     let mut skip = 0usize;
     let mut max_seq = 0u16;
@@ -145,12 +145,37 @@ async fn next_capture_seq_chunked(
         let more = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
             storage.next_capture_seq_chunk(folder, prefix, ext, skip, CHUNK_ENTRIES, &mut max_seq)
         })
-        .await
-        .ok()?;
+        .await?;
         if !more {
-            return Some(max_seq.saturating_add(1).max(1));
+            return Ok(max_seq.saturating_add(1).max(1));
         }
         skip = skip.saturating_add(CHUNK_ENTRIES);
+    }
+}
+
+async fn ensure_capture_seq(
+    storage: &mut StorageManager,
+    spi_bus: &'static SharedSpiBus,
+    seq: &mut Option<u16>,
+    folder: EtherFolder,
+    prefix: &str,
+    ext: &str,
+    error_toast: &'static str,
+) -> Option<u16> {
+    if let Some(current) = *seq {
+        return Some(current);
+    }
+
+    match next_capture_seq_chunked(storage, spi_bus, folder, prefix, ext).await {
+        Ok(next) => {
+            *seq = Some(next);
+            Some(next)
+        }
+        Err(_) => {
+            println!("[sd] {} capture sequence discovery failed", prefix);
+            let _ = APP_EVENTS.try_send(AppEvent::SavedFile(error_toast));
+            None
+        }
     }
 }
 
@@ -158,13 +183,18 @@ async fn next_capture_seq_chunked(
 async fn mount_and_init_chunked(
     storage: &mut StorageManager,
     spi_bus: &'static SharedSpiBus,
-    sub_seq: &mut u16,
-    ir_seq: &mut u16,
-    nfc_seq: &mut u16,
+    sub_seq: &mut Option<u16>,
+    ir_seq: &mut Option<u16>,
+    nfc_seq: &mut Option<u16>,
 ) -> Option<(u64, DeviceConfig)> {
-    sd_step(spi_bus, SPI_FREQ_SD_INIT_KHZ, || storage.ensure_ether_root())
-        .await
-        .ok()?;
+    *sub_seq = None;
+    *ir_seq = None;
+    *nfc_seq = None;
+    sd_step(spi_bus, SPI_FREQ_SD_INIT_KHZ, || {
+        storage.ensure_ether_root()
+    })
+    .await
+    .ok()?;
     for dir in ["subghz", "infrared", "nfc", "scripts", "audio"] {
         sd_step(spi_bus, SPI_FREQ_SD_INIT_KHZ, || {
             storage.ensure_ether_subdir(dir)
@@ -179,21 +209,36 @@ async fn mount_and_init_chunked(
     .await
     .unwrap_or(0);
 
-    if let Some(seq) =
-        next_capture_seq_chunked(storage, spi_bus, EtherFolder::SubGhz, "CAP", ".SUB").await
-    {
-        *sub_seq = seq;
-    }
-    if let Some(seq) =
-        next_capture_seq_chunked(storage, spi_bus, EtherFolder::Infrared, "IR", ".IR").await
-    {
-        *ir_seq = seq;
-    }
-    if let Some(seq) =
-        next_capture_seq_chunked(storage, spi_bus, EtherFolder::Nfc, "NFC", ".NFC").await
-    {
-        *nfc_seq = seq;
-    }
+    let _ = ensure_capture_seq(
+        storage,
+        spi_bus,
+        sub_seq,
+        EtherFolder::SubGhz,
+        "CAP",
+        ".SUB",
+        "SUB SEQ ERR",
+    )
+    .await;
+    let _ = ensure_capture_seq(
+        storage,
+        spi_bus,
+        ir_seq,
+        EtherFolder::Infrared,
+        "IR",
+        ".IR",
+        "IR SEQ ERR",
+    )
+    .await;
+    let _ = ensure_capture_seq(
+        storage,
+        spi_bus,
+        nfc_seq,
+        EtherFolder::Nfc,
+        "NFC",
+        ".NFC",
+        "NFC SEQ ERR",
+    )
+    .await;
 
     let cfg = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || storage.load_config())
         .await
@@ -954,12 +999,18 @@ pub async fn storage_task(dev: SdCardDevice) {
     Timer::after(Duration::from_millis(200)).await;
     let spi_bus = dev.spi_bus;
     let mut storage = StorageManager::new(dev);
-    let mut sub_seq: u16 = 1;
-    let mut ir_seq: u16 = 1;
-    let mut nfc_seq: u16 = 1;
+    let mut sub_seq: Option<u16> = None;
+    let mut ir_seq: Option<u16> = None;
+    let mut nfc_seq: Option<u16> = None;
 
-    if let Some((cap, cfg)) =
-        mount_and_init_chunked(&mut storage, spi_bus, &mut sub_seq, &mut ir_seq, &mut nfc_seq).await
+    if let Some((cap, cfg)) = mount_and_init_chunked(
+        &mut storage,
+        spi_bus,
+        &mut sub_seq,
+        &mut ir_seq,
+        &mut nfc_seq,
+    )
+    .await
     {
         println!("[sd] mounted ok cap={}B", cap);
         {
@@ -1369,13 +1420,26 @@ pub async fn storage_task(dev: SdCardDevice) {
                 if !has_raw && decoded.is_none() {
                     continue;
                 }
-                let Some(next_seq) = sub_seq.checked_add(1) else {
+                let Some(current_seq) = ensure_capture_seq(
+                    &mut storage,
+                    spi_bus,
+                    &mut sub_seq,
+                    EtherFolder::SubGhz,
+                    "CAP",
+                    ".SUB",
+                    "SUB SEQ ERR",
+                )
+                .await
+                else {
+                    continue;
+                };
+                let Some(next_seq) = current_seq.checked_add(1) else {
                     let _ = APP_EVENTS.try_send(AppEvent::SavedFile("SUB SEQ FULL"));
                     continue;
                 };
                 let mut fname: String<16> = String::new();
-                let _ = write!(fname, "CAP{:04X}.SUB", sub_seq);
-                sub_seq = next_seq;
+                let _ = write!(fname, "CAP{:04X}.SUB", current_seq);
+                sub_seq = Some(next_seq);
                 let saved = if let Some(dec) = decoded {
                     sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
                         storage.save_sub_decoded(fname.as_str(), freq_hz, &dec)
@@ -1411,13 +1475,26 @@ pub async fn storage_task(dev: SdCardDevice) {
                 if frame.is_none() && !has_raw {
                     continue;
                 }
-                let Some(next_seq) = ir_seq.checked_add(1) else {
+                let Some(current_seq) = ensure_capture_seq(
+                    &mut storage,
+                    spi_bus,
+                    &mut ir_seq,
+                    EtherFolder::Infrared,
+                    "IR",
+                    ".IR",
+                    "IR SEQ ERR",
+                )
+                .await
+                else {
+                    continue;
+                };
+                let Some(next_seq) = current_seq.checked_add(1) else {
                     let _ = APP_EVENTS.try_send(AppEvent::SavedFile("IR SEQ FULL"));
                     continue;
                 };
                 let mut fname: String<16> = String::new();
-                let _ = write!(fname, "IR{:04X}.IR", ir_seq);
-                ir_seq = next_seq;
+                let _ = write!(fname, "IR{:04X}.IR", current_seq);
+                ir_seq = Some(next_seq);
                 let saved = if let Some(f) = frame {
                     sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
                         storage.save_ir_parsed(fname.as_str(), "Captured", &f)
@@ -1442,13 +1519,26 @@ pub async fn storage_task(dev: SdCardDevice) {
                 if NFC_SAVE_STAGING.lock().await.is_none() {
                     continue;
                 }
-                let Some(next_seq) = nfc_seq.checked_add(1) else {
+                let Some(current_seq) = ensure_capture_seq(
+                    &mut storage,
+                    spi_bus,
+                    &mut nfc_seq,
+                    EtherFolder::Nfc,
+                    "NFC",
+                    ".NFC",
+                    "NFC SEQ ERR",
+                )
+                .await
+                else {
+                    continue;
+                };
+                let Some(next_seq) = current_seq.checked_add(1) else {
                     let _ = APP_EVENTS.try_send(AppEvent::SavedFile("NFC SEQ FULL"));
                     continue;
                 };
                 let mut fname: String<16> = String::new();
-                let _ = write!(fname, "NFC{:04X}.NFC", nfc_seq);
-                nfc_seq = next_seq;
+                let _ = write!(fname, "NFC{:04X}.NFC", current_seq);
+                nfc_seq = Some(next_seq);
                 let saved = save_nfc_dump_chunked(&mut storage, spi_bus, fname.as_str()).await;
                 if saved.is_ok() {
                     println!("[sd] saved {}", fname.as_str());

@@ -154,20 +154,8 @@ pub async fn rgb_led_task(pin: GPIO14<'static>, tx_creator: ChannelCreator<Async
                     }
                 };
                 if released {
-                    match embassy_time::with_timeout(
-                        Duration::from_secs(10),
-                        LED_RMT_RETURN.wait(),
-                    )
-                    .await
-                    {
-                        Ok(SendCh0(ch0)) => ring.reattach(ch0),
-                        Err(_) => {
-                            let mut st = RMT_BORROW_STATE.lock().await;
-                            *st = RmtBorrowState::Idle;
-                            // SAFETY: Return timed out after 10 s; reclaim CH0 for LED ownership.
-                            ring.reattach(unsafe { ChannelCreator::<Async, 0>::steal() });
-                        }
-                    }
+                    let SendCh0(ch0) = LED_RMT_RETURN.wait().await;
+                    ring.reattach(ch0);
                 }
                 if let Some(ov) = override_rgb {
                     let _ = ring.set_rgb(ov, user_brightness).await;
