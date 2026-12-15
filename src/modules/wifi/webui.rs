@@ -36,6 +36,7 @@ use embassy_net::{Stack, tcp::TcpSocket};
 use embassy_sync::blocking_mutex::{Mutex as BlockingMutex, raw::CriticalSectionRawMutex};
 use embassy_time::{Duration, Instant, with_timeout};
 use esp_alloc::MemoryCapability;
+use esp_println::println;
 use heapless::String;
 
 pub const WEBUI_CHANNEL: u8 = 6;
@@ -568,9 +569,25 @@ async fn handle_download(socket: &mut TcpSocket<'_>, target: &str) {
     }
 }
 
-async fn cleanup_partial_upload(wrote_any: bool, path: String<128>, filename: String<64>) {
-    if wrote_any {
-        let _ = webui_sd_rpc(WebUiSdRequest::DeleteEntry { path, filename }).await;
+async fn cleanup_partial_upload(
+    may_have_been_modified: bool,
+    path: String<128>,
+    filename: String<64>,
+) {
+    if may_have_been_modified
+        && !matches!(
+            webui_sd_rpc(WebUiSdRequest::DeleteEntry {
+                path,
+                filename: filename.clone(),
+            })
+            .await,
+            Some(WebUiSdResponse::Ok(true))
+        )
+    {
+        println!(
+            "[webui] partial upload cleanup failed: {}",
+            filename.as_str()
+        );
     }
 }
 
@@ -587,6 +604,7 @@ async fn handle_upload(
 
     let mut remaining = content_len;
     let mut first = true;
+    let mut may_have_been_modified = false;
 
     // Write any body bytes already read alongside headers.
     let mut init_pos = 0;
@@ -594,6 +612,9 @@ async fn handle_upload(
         let take = (initial_body.len() - init_pos)
             .min(remaining)
             .min(SD_XFER_CHUNK);
+        if first {
+            may_have_been_modified = true;
+        }
         let ok = matches!(
             webui_sd_rpc_write(
                 &initial_body[init_pos..init_pos + take],
@@ -608,7 +629,7 @@ async fn handle_upload(
             Some(WebUiSdResponse::Ok(true))
         );
         if !ok {
-            cleanup_partial_upload(!first, parent, name).await;
+            cleanup_partial_upload(may_have_been_modified, parent, name).await;
             send_simple(socket, "500 Internal Server Error", "text/plain", b"write err").await;
             return;
         }
@@ -631,14 +652,17 @@ async fn handle_upload(
         )
         .await
         else {
-            cleanup_partial_upload(!first, parent, name).await;
+            cleanup_partial_upload(may_have_been_modified, parent, name).await;
             send_simple(socket, "408 Request Timeout", "text/plain", b"timeout").await;
             return;
         };
         if n == 0 {
-            cleanup_partial_upload(!first, parent, name).await;
+            cleanup_partial_upload(may_have_been_modified, parent, name).await;
             send_simple(socket, "400 Bad Request", "text/plain", b"truncated upload").await;
             return;
+        }
+        if first {
+            may_have_been_modified = true;
         }
         let ok = matches!(
             webui_sd_rpc_write(
@@ -654,7 +678,7 @@ async fn handle_upload(
             Some(WebUiSdResponse::Ok(true))
         );
         if !ok {
-            cleanup_partial_upload(!first, parent, name).await;
+            cleanup_partial_upload(may_have_been_modified, parent, name).await;
             send_simple(socket, "500 Internal Server Error", "text/plain", b"write err").await;
             return;
         }
@@ -665,12 +689,13 @@ async fn handle_upload(
 
     // Handle 0-byte file creation cleanly.
     if first {
+        may_have_been_modified = true;
         let ok = matches!(
             webui_sd_rpc_write(
                 &[],
                 WebUiSdRequest::WriteChunk {
-                    path: parent,
-                    filename: name,
+                    path: parent.clone(),
+                    filename: name.clone(),
                     len: 0,
                     truncate: true,
                 },
@@ -679,6 +704,7 @@ async fn handle_upload(
             Some(WebUiSdResponse::Ok(true))
         );
         if !ok {
+            cleanup_partial_upload(may_have_been_modified, parent, name).await;
             send_simple(socket, "500 Internal Server Error", "text/plain", b"write err").await;
             return;
         }

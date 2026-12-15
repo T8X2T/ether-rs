@@ -131,26 +131,39 @@ async fn load_custom_mifare_keys_chunked(
     *slot = keys;
 }
 
-async fn next_capture_seq_chunked(
+const CAPTURE_SEQ_SCAN_LIMIT: usize = 512;
+
+enum CaptureSeqScanError {
+    SdReadFailed,
+    DirectoryTooLarge,
+}
+
+async fn next_capture_seq_bounded(
     storage: &mut StorageManager,
     spi_bus: &'static SharedSpiBus,
     folder: EtherFolder,
     prefix: &str,
     ext: &str,
-) -> Result<u16, StorageError> {
-    const CHUNK_ENTRIES: usize = 32;
-    let mut skip = 0usize;
+) -> Result<u16, CaptureSeqScanError> {
+    // embedded-sdmmc 0.10 iterate_dir always starts at the beginning and exposes no cursor.
+    // Scan once with a hard entry cap instead of rescanning every prefix across SPI yields.
     let mut max_seq = 0u16;
-    loop {
-        let more = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
-            storage.next_capture_seq_chunk(folder, prefix, ext, skip, CHUNK_ENTRIES, &mut max_seq)
-        })
-        .await?;
-        if !more {
-            return Ok(max_seq.saturating_add(1).max(1));
-        }
-        skip = skip.saturating_add(CHUNK_ENTRIES);
+    let more = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+        storage.next_capture_seq_chunk(
+            folder,
+            prefix,
+            ext,
+            0,
+            CAPTURE_SEQ_SCAN_LIMIT,
+            &mut max_seq,
+        )
+    })
+    .await
+    .map_err(|_| CaptureSeqScanError::SdReadFailed)?;
+    if more {
+        return Err(CaptureSeqScanError::DirectoryTooLarge);
     }
+    Ok(max_seq.saturating_add(1).max(1))
 }
 
 async fn ensure_capture_seq(
@@ -166,12 +179,20 @@ async fn ensure_capture_seq(
         return Some(current);
     }
 
-    match next_capture_seq_chunked(storage, spi_bus, folder, prefix, ext).await {
+    match next_capture_seq_bounded(storage, spi_bus, folder, prefix, ext).await {
         Ok(next) => {
             *seq = Some(next);
             Some(next)
         }
-        Err(_) => {
+        Err(CaptureSeqScanError::DirectoryTooLarge) => {
+            println!(
+                "[sd] {} capture sequence scan exceeds {} entries",
+                prefix, CAPTURE_SEQ_SCAN_LIMIT
+            );
+            let _ = APP_EVENTS.try_send(AppEvent::SavedFile(error_toast));
+            None
+        }
+        Err(CaptureSeqScanError::SdReadFailed) => {
             println!("[sd] {} capture sequence discovery failed", prefix);
             let _ = APP_EVENTS.try_send(AppEvent::SavedFile(error_toast));
             None

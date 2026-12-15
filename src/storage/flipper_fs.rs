@@ -26,7 +26,7 @@ use embedded_hal_async::spi::SpiDevice as AsyncSpiDevice;
 #[cfg(target_arch = "xtensa")]
 use embedded_sdmmc::{
     Block, BlockDevice, BlockIdx, Error as SdmmcError, LfnBuffer, Mode, SdCard, SdCardError,
-    TimeSource, Timestamp, VolumeIdx, VolumeManager,
+    ShortFileName, TimeSource, Timestamp, VolumeIdx, VolumeManager,
 };
 use heapless::{String, Vec};
 
@@ -1984,14 +1984,17 @@ impl StorageManager {
 
     /// Lists up to 32 raw `(short_83_name, is_dir)` child entries starting at `skip`.
     /// Returns `Ok(true)` if more entries remain beyond this page, `Ok(false)` otherwise.
+    /// `embedded-sdmmc` restarts `iterate_dir` at the beginning, so this bounds rescans to
+    /// directories of at most 512 children; skipped entries are counted without formatting.
     pub fn list_raw_children_page(
         &mut self,
         path: &str,
         skip: usize,
         out: &mut Vec<(String<16>, bool), 32>,
     ) -> Result<bool, StorageError> {
+        const MAX_CHILDREN: usize = 512;
         out.clear();
-        if !is_safe_sd_path(path) {
+        if !is_safe_sd_path(path) || skip >= MAX_CHILDREN {
             return Err(SdmmcError::EndOfFile);
         }
         let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
@@ -2003,18 +2006,27 @@ impl StorageManager {
         let mut seen = 0usize;
         let mut more = false;
         dir.iterate_dir(|entry| {
+            if entry.name == ShortFileName::this_dir()
+                || entry.name == ShortFileName::parent_dir()
+            {
+                return core::ops::ControlFlow::Continue(());
+            }
+            if seen < skip {
+                seen += 1;
+                return core::ops::ControlFlow::Continue(());
+            }
             let mut nm: String<16> = String::new();
             let _ = write!(nm, "{}", entry.name);
-            if nm.as_str() != "." && nm.as_str() != ".." {
-                if seen < skip {
-                    seen += 1;
-                } else if out.push((nm, entry.attributes.is_directory())).is_err() {
-                    more = true;
-                    return core::ops::ControlFlow::Break(());
-                }
+            if out.push((nm, entry.attributes.is_directory())).is_err() {
+                more = true;
+                return core::ops::ControlFlow::Break(());
             }
             core::ops::ControlFlow::Continue(())
         })?;
+        let page_end = skip.saturating_add(out.len());
+        if page_end > MAX_CHILDREN || (more && page_end >= MAX_CHILDREN) {
+            return Err(SdmmcError::EndOfFile);
+        }
         Ok(more)
     }
 

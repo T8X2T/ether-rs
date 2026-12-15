@@ -455,10 +455,14 @@ mod xtensa_impl {
                         }
                         let expected_bytes = (blocks as u32).saturating_mul(SECTOR_SIZE);
                         let end_lba = lba.checked_add(blocks as u32);
-                        if end_lba.is_none_or(|end| end > self.cached_blocks)
-                            || cbw.data_transfer_len < expected_bytes
-                        {
+                        if end_lba.is_none_or(|end| end > self.cached_blocks) {
                             self.sense = (0x05, 0x21, 0x00); // Illegal Request - LBA Out of Range
+                            let residue = self.drain_out_if_needed(&cbw).await;
+                            self.send_csw(cbw.tag, residue, CSW_STATUS_FAILED).await;
+                            continue;
+                        }
+                        if cbw.data_transfer_len != expected_bytes {
+                            self.sense = (0x05, 0x24, 0x00); // Illegal Request - Invalid Field in CDB
                             let residue = self.drain_out_if_needed(&cbw).await;
                             self.send_csw(cbw.tag, residue, CSW_STATUS_FAILED).await;
                             continue;
