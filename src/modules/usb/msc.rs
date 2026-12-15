@@ -252,6 +252,27 @@ mod xtensa_impl {
             let _ = self.ep_in.write(&csw).await;
         }
 
+        async fn drain_out_bytes(&mut self, total: u32) -> u32 {
+            let mut rem = total;
+            let mut discard = [0u8; 64];
+            while rem > 0 {
+                let want = (rem as usize).min(discard.len());
+                match self.ep_out.read(&mut discard[..want]).await {
+                    Ok(n) if n > 0 => rem = rem.saturating_sub(n as u32),
+                    _ => break,
+                }
+            }
+            rem
+        }
+
+        async fn drain_out_if_needed(&mut self, cbw: &Cbw) -> u32 {
+            if cbw.data_transfer_len > 0 && (cbw.flags & 0x80) == 0 {
+                self.drain_out_bytes(cbw.data_transfer_len).await
+            } else {
+                cbw.data_transfer_len
+            }
+        }
+
         /// Runs the Bulk-Only Transport SCSI command loop forever.
         pub async fn run(&mut self) -> ! {
             let mut cbw_buf = [0u8; 64];
@@ -278,6 +299,13 @@ mod xtensa_impl {
                     self.was_mounted = false;
                     self.unit_attention = false;
                     self.cached_blocks = 0;
+                }
+
+                if cbw.lun != 0 {
+                    self.sense = (0x05, 0x25, 0x00); // Illegal Request - Logical Unit Not Supported
+                    let residue = self.drain_out_if_needed(&cbw).await;
+                    self.send_csw(cbw.tag, residue, CSW_STATUS_FAILED).await;
+                    continue;
                 }
 
                 match cbw.opcode() {
@@ -383,10 +411,20 @@ mod xtensa_impl {
                                 .await;
                             continue;
                         }
+                        let expected_bytes = (blocks as u32).saturating_mul(SECTOR_SIZE);
+                        let end_lba = lba.checked_add(blocks as u32);
+                        if end_lba.is_none_or(|end| end > self.cached_blocks)
+                            || cbw.data_transfer_len < expected_bytes
+                        {
+                            self.sense = (0x05, 0x21, 0x00); // Illegal Request - LBA Out of Range
+                            self.send_csw(cbw.tag, cbw.data_transfer_len, CSW_STATUS_FAILED)
+                                .await;
+                            continue;
+                        }
                         let mut ok = true;
                         let mut sent_bytes: u32 = 0;
                         for b in 0..blocks {
-                            let cur_lba = lba.saturating_add(b as u32);
+                            let cur_lba = lba + b as u32;
                             if !msc_sd_read_sector(cur_lba, &mut sector).await {
                                 ok = false;
                                 self.sense = (0x03, 0x11, 0x00); // Medium Error - Unrecovered Read
@@ -411,8 +449,18 @@ mod xtensa_impl {
                         let (lba, blocks) = cbw.rw10_params();
                         if !mounted || self.cached_blocks == 0 {
                             self.sense = (0x02, 0x3A, 0x00);
-                            self.send_csw(cbw.tag, cbw.data_transfer_len, CSW_STATUS_FAILED)
-                                .await;
+                            let residue = self.drain_out_if_needed(&cbw).await;
+                            self.send_csw(cbw.tag, residue, CSW_STATUS_FAILED).await;
+                            continue;
+                        }
+                        let expected_bytes = (blocks as u32).saturating_mul(SECTOR_SIZE);
+                        let end_lba = lba.checked_add(blocks as u32);
+                        if end_lba.is_none_or(|end| end > self.cached_blocks)
+                            || cbw.data_transfer_len < expected_bytes
+                        {
+                            self.sense = (0x05, 0x21, 0x00); // Illegal Request - LBA Out of Range
+                            let residue = self.drain_out_if_needed(&cbw).await;
+                            self.send_csw(cbw.tag, residue, CSW_STATUS_FAILED).await;
                             continue;
                         }
                         let mut ok = true;
@@ -423,7 +471,7 @@ mod xtensa_impl {
                                 break;
                             }
                             recv_bytes = recv_bytes.saturating_add(SECTOR_SIZE);
-                            let cur_lba = lba.saturating_add(b as u32);
+                            let cur_lba = lba + b as u32;
                             if !msc_sd_write_sector(cur_lba, &sector).await {
                                 ok = false;
                                 self.sense = (0x03, 0x0C, 0x00); // Medium Error - Write Error
@@ -431,7 +479,12 @@ mod xtensa_impl {
                             }
                             USB_MSC_WRITE_SECTORS.fetch_add(1, Ordering::Relaxed);
                         }
-                        let residue = cbw.data_transfer_len.saturating_sub(recv_bytes);
+                        let rem_out = cbw.data_transfer_len.saturating_sub(recv_bytes);
+                        let residue = if !ok && rem_out > 0 && (cbw.flags & 0x80) == 0 {
+                            self.drain_out_bytes(rem_out).await
+                        } else {
+                            rem_out
+                        };
                         self.send_csw(
                             cbw.tag,
                             residue,
@@ -441,8 +494,8 @@ mod xtensa_impl {
                     }
                     _ => {
                         self.sense = (0x05, 0x20, 0x00); // Illegal Request - Invalid Opcode
-                        self.send_csw(cbw.tag, cbw.data_transfer_len, CSW_STATUS_FAILED)
-                            .await;
+                        let residue = self.drain_out_if_needed(&cbw).await;
+                        self.send_csw(cbw.tag, residue, CSW_STATUS_FAILED).await;
                     }
                 }
             }
