@@ -90,20 +90,16 @@ async fn run_nrf24_scanner(dev: &mut ExtDevices) -> Option<AnyCmd> {
     }
 
     let ret = loop {
-        match select(next_cmd(), radio.sweep_once(&mut local_spec)).await {
-            Either::First(cmd) => break Some(cmd),
-            Either::Second(()) => {
-                {
-                    let mut st = NRF24_SPECTRUM_STAGING.lock().await;
-                    *st = local_spec.clone();
-                }
-                let _ = APP_EVENTS.try_send(AppEvent::Nrf24SpectrumReady);
-                if let Either::First(cmd) =
-                    select(next_cmd(), Timer::after(Duration::from_millis(25))).await
-                {
-                    break Some(cmd);
-                }
-            }
+        radio.sweep_once(&mut local_spec).await;
+        {
+            let mut st = NRF24_SPECTRUM_STAGING.lock().await;
+            *st = local_spec.clone();
+        }
+        let _ = APP_EVENTS.try_send(AppEvent::Nrf24SpectrumReady);
+        if let Either::First(cmd) =
+            select(next_cmd(), Timer::after(Duration::from_millis(25))).await
+        {
+            break Some(cmd);
         }
     };
 

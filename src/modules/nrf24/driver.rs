@@ -335,6 +335,13 @@ mod xtensa_impl {
         }
 
         async fn spi_transfer(&mut self, tx: &[u8], rx: &mut [u8]) -> bool {
+            struct CsGuard<'a>(&'a mut Output<'static>);
+            impl Drop for CsGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.set_high();
+                }
+            }
+
             let _gate = SPI_TRANSACTION_GATE.lock().await;
             if set_spi_freq_khz(self.spi_bus, SPI_FREQ_NRF24_KHZ)
                 .await
@@ -343,9 +350,10 @@ mod xtensa_impl {
                 return false;
             }
             let mut bus = self.spi_bus.lock().await;
-            self.cs.set_low();
+            let cs = CsGuard(&mut self.cs);
+            cs.0.set_low();
             let res = SpiBus::transfer(&mut *bus, rx, tx).await;
-            self.cs.set_high();
+            drop(cs);
             res.is_ok()
         }
 
@@ -475,6 +483,7 @@ mod xtensa_impl {
         /// Powers down nRF24 (if present) and parks `CE=LOW, CS=HIGH` for SPI2 safety.
         pub async fn park_idle(&mut self) {
             self.ce.set_low();
+            self.cs.set_high();
             let _ = self.write_reg(REG_CONFIG, 0x00).await;
             self.cs.set_high();
         }
