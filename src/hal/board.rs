@@ -4,10 +4,13 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use embassy_embedded_hal::shared_bus::asynch::{i2c::I2cDevice, spi::SpiDevice};
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, mutex::Mutex};
 use embassy_time::Timer;
+use embedded_hal_async::i2c::{Error as I2cError, ErrorKind, ErrorType, I2c as AsyncI2c, Operation};
 use esp_hal::{
     Async,
     gpio::{DriveMode, Flex, Output, OutputConfig},
-    i2c::master::{BusTimeout, Config as I2cConfig, FsmTimeout, I2c, SoftwareTimeout},
+    i2c::master::{
+        BusTimeout, Config as I2cConfig, Error as EspI2cError, FsmTimeout, I2c, SoftwareTimeout,
+    },
     peripherals::{GPIO8, GPIO18, I2C0},
     spi::{
         Mode as SpiMode,
@@ -19,12 +22,54 @@ use static_cell::StaticCell;
 
 pub use crate::boards::active::*;
 
+#[derive(Clone, Copy, Debug)]
+pub enum RecoverableI2cError {
+    NotInitialized,
+    Bus(EspI2cError),
+}
+
+impl I2cError for RecoverableI2cError {
+    fn kind(&self) -> ErrorKind {
+        match self {
+            Self::NotInitialized => ErrorKind::Other,
+            Self::Bus(err) => err.kind(),
+        }
+    }
+}
+
+pub struct RecoverableI2c(Option<I2c<'static, Async>>);
+
+impl RecoverableI2c {
+    pub const fn new(i2c: I2c<'static, Async>) -> Self {
+        Self(Some(i2c))
+    }
+}
+
+impl ErrorType for RecoverableI2c {
+    type Error = RecoverableI2cError;
+}
+
+impl AsyncI2c for RecoverableI2c {
+    async fn transaction(
+        &mut self,
+        address: u8,
+        operations: &mut [Operation<'_>],
+    ) -> Result<(), Self::Error> {
+        match self.0.as_mut() {
+            Some(bus) => AsyncI2c::transaction(bus, address, operations)
+                .await
+                .map_err(RecoverableI2cError::Bus),
+            None => Err(RecoverableI2cError::NotInitialized),
+        }
+    }
+}
+
 pub type SharedSpiBus = Mutex<CriticalSectionRawMutex, SpiDmaBus<'static, Async>>;
 pub type SharedSpiDevice =
     SpiDevice<'static, CriticalSectionRawMutex, SpiDmaBus<'static, Async>, Output<'static>>;
 
-pub type SharedI2cBus = Mutex<CriticalSectionRawMutex, I2c<'static, Async>>;
-pub type SharedI2cDevice = I2cDevice<'static, CriticalSectionRawMutex, I2c<'static, Async>>;
+pub type SharedI2cBus = Mutex<CriticalSectionRawMutex, RecoverableI2c>;
+pub type SharedI2cDevice = I2cDevice<'static, CriticalSectionRawMutex, RecoverableI2c>;
 
 pub static SPI_BUS: StaticCell<SharedSpiBus> = StaticCell::new();
 static CURRENT_SPI_KHZ: AtomicU32 = AtomicU32::new(0);
@@ -100,33 +145,24 @@ pub async fn recover_i2c_bus(sda_pin: &mut GPIO8<'static>, scl_pin: &mut GPIO18<
 }
 
 /// Runtime I2C0 stuck-bus recovery matching Bruce's `checkAndRecoverSysI2CBus()`.
-/// Locks `i2c_bus`, drops the old driver first, clocks 9 SCL pulses + STOP on GPIO8/GPIO18,
-/// and re-initializes I2C0 in-place via a cancel-safe drop guard.
+/// Locks `i2c_bus`, drops the old driver (`None`), clocks 9 SCL pulses + STOP on GPIO8/GPIO18,
+/// and re-initializes I2C0 via a cancel-safe drop guard (leaving `None` cleanly on failure).
 pub async fn recover_i2c0_runtime(i2c_bus: &'static SharedI2cBus) {
-    struct ReinitGuard(*mut I2c<'static, Async>);
-    impl Drop for ReinitGuard {
+    struct ReinitGuard<'a>(&'a mut Option<I2c<'static, Async>>);
+    impl Drop for ReinitGuard<'_> {
         fn drop(&mut self) {
-            // SAFETY: `self.0` was dropped in-place before recovery while holding `I2C_BUS`;
-            // `write` initializes the slot without invoking `Drop` on the uninitialized target,
-            // guaranteeing `*guard` is valid even if the recovery future were cancelled.
             let sda = unsafe { GPIO8::steal() };
             let scl = unsafe { GPIO18::steal() };
             if let Ok(reinit) = I2c::new(unsafe { I2C0::steal() }, default_i2c_config()) {
-                unsafe {
-                    self.0.write(reinit.with_sda(sda).with_scl(scl).into_async());
-                }
+                *self.0 = Some(reinit.with_sda(sda).with_scl(scl).into_async());
             }
         }
     }
 
     let mut guard = i2c_bus.lock().await;
-    let slot: *mut I2c<'static, Async> = &mut *guard;
-    // SAFETY: Exclusive `I2C_BUS` lock is held; drop old `I2c` BEFORE bit-banging GPIO8/GPIO18
-    // and re-creating `I2C0` so `I2c::drop` cannot clobber the freshly configured peripheral.
-    unsafe {
-        slot.drop_in_place();
-    }
-    let _reinit = ReinitGuard(slot);
+    // Drop old `I2c` BEFORE bit-banging GPIO8/GPIO18 so `I2c::drop` cannot clobber recovery.
+    guard.0 = None;
+    let _reinit = ReinitGuard(&mut guard.0);
     let mut sda = unsafe { GPIO8::steal() };
     let mut scl = unsafe { GPIO18::steal() };
     recover_i2c_bus(&mut sda, &mut scl).await;

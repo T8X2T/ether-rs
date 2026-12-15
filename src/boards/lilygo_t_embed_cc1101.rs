@@ -60,7 +60,7 @@ pub const SPI_FREQ_CC1101_KHZ: u32 = 4_000;
 mod xtensa_impl {
     use super::*;
     use crate::hal::board::{
-        I2C_BUS, SPI_BUS, SharedI2cBus, SharedI2cDevice, SharedSpiBus, SharedSpiDevice,
+        I2C_BUS, RecoverableI2c, SPI_BUS, SharedI2cBus, SharedI2cDevice, SharedSpiBus, SharedSpiDevice,
         default_i2c_config, init_spi_freq_cache, recover_i2c_bus,
     };
     use embassy_embedded_hal::shared_bus::asynch::{i2c::I2cDevice, spi::SpiDevice};
@@ -311,7 +311,7 @@ mod xtensa_impl {
             .with_scl(res.scl)
             .into_async();
 
-        let i2c_mutex = I2C_BUS.init(Mutex::new(i2c_bus));
+        let i2c_mutex = I2C_BUS.init(Mutex::new(RecoverableI2c::new(i2c_bus)));
 
         let rmt = Rmt::new(res.rmt, Rate::from_mhz(80))
             .expect("RMT init")
