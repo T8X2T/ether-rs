@@ -52,13 +52,23 @@ pub async fn ble_task(
     mut bt: BT<'static>,
     mut rng: Rng,
 ) {
+    let mut pending_cmd: Option<BleCommand> = None;
     loop {
-        match BLE_COMMANDS.receive().await {
+        let cmd = match pending_cmd.take() {
+            Some(c) => c,
+            None => BLE_COMMANDS.receive().await,
+        };
+        match cmd {
             BleCommand::StartScan => {
                 // Allow ui_task to render BLE view and wifi_task to finish stop_async() before BT init.
                 Timer::after(Duration::from_millis(80)).await;
-                if matches!(BLE_COMMANDS.try_receive(), Ok(BleCommand::Stop)) {
-                    continue;
+                match BLE_COMMANDS.try_receive() {
+                    Ok(BleCommand::Stop) => continue,
+                    Ok(other) => {
+                        pending_cmd = Some(other);
+                        continue;
+                    }
+                    Err(_) => {}
                 }
                 let mut radio = BleRadio::new(wifi_ctrl, bt.reborrow());
                 yield_now().await;
@@ -133,8 +143,13 @@ pub async fn ble_task(
             | BleCommand::StartAdvertFastPair
             | BleCommand::StartAdvertSamsung) => {
                 Timer::after(Duration::from_millis(80)).await;
-                if matches!(BLE_COMMANDS.try_receive(), Ok(BleCommand::Stop)) {
-                    continue;
+                match BLE_COMMANDS.try_receive() {
+                    Ok(BleCommand::Stop) => continue,
+                    Ok(other) => {
+                        pending_cmd = Some(other);
+                        continue;
+                    }
+                    Err(_) => {}
                 }
                 let mut step: usize = 0;
                 let init_mac = next_random_mac_le(&mut rng);
@@ -156,6 +171,7 @@ pub async fn ble_task(
                         b: 220,
                     }));
                     let _ = APP_EVENTS.try_send(AppEvent::BleAdvertTick);
+                    let mut adv_err_streak: u8 = 0;
                     'adv: loop {
                         match select(
                             Timer::after(Duration::from_millis(250)),
@@ -168,26 +184,40 @@ pub async fn ble_task(
                                 // Rotate random MAC and cycling payload between bursts (timeout-protected HCI)
                                 let next_mac = next_random_mac_le(&mut rng);
                                 let next_adv = build_advert_payload(cmd, step, &mut rng);
-                                let _ = with_timeout(
-                                    Duration::from_millis(400),
-                                    radio.stop_advertising(),
-                                )
-                                .await;
-                                if matches!(
-                                    with_timeout(Duration::from_millis(600), async {
-                                        radio.set_random_address(next_mac).await?;
-                                        radio.start_advertising(&next_adv).await
-                                    })
+                                let stop_ok = matches!(
+                                    with_timeout(
+                                        Duration::from_millis(400),
+                                        radio.stop_advertising(),
+                                    )
                                     .await,
                                     Ok(Ok(()))
-                                ) {
+                                );
+                                let start_ok = stop_ok
+                                    && matches!(
+                                        with_timeout(Duration::from_millis(600), async {
+                                            radio.set_random_address(next_mac).await?;
+                                            radio.start_advertising(&next_adv).await
+                                        })
+                                        .await,
+                                        Ok(Ok(()))
+                                    );
+                                if start_ok {
+                                    adv_err_streak = 0;
                                     let _ = APP_EVENTS.try_send(AppEvent::BleAdvertTick);
+                                } else {
+                                    adv_err_streak = adv_err_streak.saturating_add(1);
+                                    if adv_err_streak >= 3 {
+                                        println!("[ble] advert rotation failed; aborting");
+                                        let _ = APP_EVENTS
+                                            .try_send(AppEvent::BleOpError("BLE ADV ERR"));
+                                        break 'adv;
+                                    }
                                 }
                             }
                             Either::Second(next_cmd) => match next_cmd {
                                 BleCommand::Stop => break 'adv,
                                 other => {
-                                    let _ = BLE_COMMANDS.try_send(other);
+                                    pending_cmd = Some(other);
                                     break 'adv;
                                 }
                             },
@@ -198,6 +228,7 @@ pub async fn ble_task(
                         .is_err()
                     {
                         println!("[ble] stop_advertising failed");
+                        let _ = APP_EVENTS.try_send(AppEvent::BleOpError("BLE STOP ERR"));
                     }
                     let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
                 } else {
