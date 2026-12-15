@@ -253,6 +253,26 @@ async fn handle_input_event(
             {
                 dash.open_nfc_inspector(true);
             } else if dash.active_view == ActiveView::FileViewer {
+                const VIEWER_VISIBLE_ROWS: usize = 6;
+                let total_rows = {
+                    let vw = crate::sys::staging::FILE_VIEWER_STAGING.lock().await;
+                    if let Some(win) = vw.as_ref() {
+                        if dash.viewer_hex_mode {
+                            win.slice().len().div_ceil(8).max(1)
+                        } else {
+                            crate::storage::flipper_fs::format_viewer_text_page(
+                                win.slice(),
+                                0,
+                                48,
+                                VIEWER_VISIBLE_ROWS,
+                            )
+                            .1
+                        }
+                    } else {
+                        1
+                    }
+                };
+                let max_scroll = total_rows.saturating_sub(VIEWER_VISIBLE_ROWS);
                 if step < 0 && dash.viewer_scroll == 0 && dash.viewer_window_offset > 0 {
                     let new_off = dash.viewer_window_offset.saturating_sub(1024);
                     dash.viewer_window_offset = new_off;
@@ -269,15 +289,19 @@ async fn handle_input_event(
                     });
                 } else {
                     dash.move_selection(step);
-                    let max_win_rows = (VIEWER_WINDOW_BYTES / 8).saturating_sub(6);
+                    dash.viewer_scroll = dash.viewer_scroll.min(max_scroll);
                     if step > 0
-                        && dash.viewer_scroll >= max_win_rows
+                        && dash.viewer_scroll >= max_scroll
                         && dash.viewer_window_offset.saturating_add(VIEWER_WINDOW_BYTES as u32)
                             < dash.viewer_total_size
                     {
                         let new_off = dash.viewer_window_offset.saturating_add(1024);
                         dash.viewer_window_offset = new_off;
-                        dash.viewer_scroll = dash.viewer_scroll.saturating_sub(128);
+                        dash.viewer_scroll = if dash.viewer_hex_mode {
+                            dash.viewer_scroll.saturating_sub(128)
+                        } else {
+                            dash.viewer_scroll.saturating_sub(16)
+                        };
                         let fname = if dash.file_action_target.is_empty() {
                             dash.file_preview.name.clone()
                         } else {
