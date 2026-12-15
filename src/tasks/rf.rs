@@ -16,7 +16,7 @@ use crate::{
         waterfall::{WATERFALL_BANDS, WATERFALL_BINS, WATERFALL_STATE},
     },
 };
-use embassy_futures::select::{Either, select};
+use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_time::{Duration, Timer};
 use esp_println::println;
 use heapless::Vec;
@@ -43,37 +43,69 @@ pub async fn rf_task(mut radio: Cc1101, mut rmt_rf: RmtSubGhz) {
 
     loop {
         match mode {
-            RfMode::Rx => match select(RF_COMMANDS.receive(), rmt_rf.capture_pulses(&mut pulse_buf)).await {
-                Either::First(cmd) => {
-                    rmt_rf.reset_rx();
-                    mode = handle_rf_cmd(&mut radio, &mut rmt_rf, &mut active_freq_mhz, cmd, mode)
+            RfMode::Rx => {
+                let mut peak_rssi: i16 = -120;
+                let ev = {
+                    let rssi_sampler = async {
+                        loop {
+                            if let Ok(r) = radio.rssi_dbm().await
+                                && r > peak_rssi
+                            {
+                                peak_rssi = r;
+                            }
+                            Timer::after(Duration::from_millis(5)).await;
+                        }
+                    };
+                    select3(
+                        RF_COMMANDS.receive(),
+                        rmt_rf.capture_pulses(&mut pulse_buf),
+                        rssi_sampler,
+                    )
+                    .await
+                };
+                match ev {
+                    Either3::First(cmd) => {
+                        rmt_rf.reset_rx();
+                        mode = handle_rf_cmd(
+                            &mut radio,
+                            &mut rmt_rf,
+                            &mut active_freq_mhz,
+                            cmd,
+                            mode,
+                        )
                         .await;
-                }
-                Either::Second(count) => {
-                    if count > 0 {
-                        total_pulses = total_pulses.saturating_add(count as u32);
-                        let rssi_dbm = radio.rssi_dbm().await.unwrap_or(-120);
-                        let decoded = decode_ook(&pulse_buf);
-                        {
-                            let mut tx_buf = RF_TX_STAGING.lock().await;
-                            tx_buf.clear();
-                            let _ = tx_buf.extend_from_slice(&pulse_buf);
-                        }
-                        {
-                            let mut save_buf = SUB_SAVE_STAGING.lock().await;
-                            save_buf.clear();
-                            let _ = save_buf.extend_from_slice(&pulse_buf);
-                        }
-                        let _ = RF_TELEMETRY.try_send(RfTelemetry::Sniffed {
-                            rssi_dbm,
-                            pulse_count: total_pulses,
-                            decoded,
-                        });
-                    } else {
-                        Timer::after(Duration::from_millis(5)).await;
                     }
+                    Either3::Second(count) => {
+                        if count > 0 {
+                            total_pulses = total_pulses.saturating_add(count as u32);
+                            let rssi_dbm = if peak_rssi > -120 {
+                                peak_rssi
+                            } else {
+                                radio.rssi_dbm().await.unwrap_or(-120)
+                            };
+                            let decoded = decode_ook(&pulse_buf);
+                            {
+                                let mut tx_buf = RF_TX_STAGING.lock().await;
+                                tx_buf.clear();
+                                let _ = tx_buf.extend_from_slice(&pulse_buf);
+                            }
+                            {
+                                let mut save_buf = SUB_SAVE_STAGING.lock().await;
+                                save_buf.clear();
+                                let _ = save_buf.extend_from_slice(&pulse_buf);
+                            }
+                            let _ = RF_TELEMETRY.try_send(RfTelemetry::Sniffed {
+                                rssi_dbm,
+                                pulse_count: total_pulses,
+                                decoded,
+                            });
+                        } else {
+                            Timer::after(Duration::from_millis(5)).await;
+                        }
+                    }
+                    Either3::Third(()) => {}
                 }
-            },
+            }
             RfMode::Analyzer => {
                 match select(
                     RF_COMMANDS.receive(),
