@@ -1465,16 +1465,24 @@ impl StorageManager {
             .map_err(SdmmcError::DeviceError)
     }
 
-    pub fn init_dirs(&mut self) -> Result<(), StorageError> {
+    pub fn ensure_ether_root(&mut self) -> Result<(), StorageError> {
         let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
         let root = volume.open_root_dir()?;
-        Self::ensure_dir(&root, "ether")?;
+        Self::ensure_dir(&root, "ether")
+    }
+
+    pub fn ensure_ether_subdir(&mut self, name: &str) -> Result<(), StorageError> {
+        let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
+        let root = volume.open_root_dir()?;
         let ether = root.open_dir("ether")?;
-        Self::ensure_dir(&ether, "subghz")?;
-        Self::ensure_dir(&ether, "infrared")?;
-        Self::ensure_dir(&ether, "nfc")?;
-        Self::ensure_dir(&ether, "scripts")?;
-        Self::ensure_dir(&ether, "audio")?;
+        Self::ensure_dir(&ether, name)
+    }
+
+    pub fn init_dirs(&mut self) -> Result<(), StorageError> {
+        self.ensure_ether_root()?;
+        for dir in ["subghz", "infrared", "nfc", "scripts", "audio"] {
+            self.ensure_ether_subdir(dir)?;
+        }
         Ok(())
     }
 
@@ -2194,26 +2202,53 @@ impl StorageManager {
         prefix: &str,
         ext: &str,
     ) -> Result<u16, StorageError> {
+        let mut max_seq: u16 = 0;
+        let _ = self.next_capture_seq_chunk(folder, prefix, ext, 0, usize::MAX, &mut max_seq)?;
+        Ok(max_seq.saturating_add(1).max(1))
+    }
+
+    /// Scans up to `limit` directory entries starting at `skip`, updating `max_seq`.
+    /// Returns `Ok(true)` if more entries remain, `Ok(false)` when the directory is exhausted.
+    pub fn next_capture_seq_chunk(
+        &mut self,
+        folder: EtherFolder,
+        prefix: &str,
+        ext: &str,
+        skip: usize,
+        limit: usize,
+        max_seq: &mut u16,
+    ) -> Result<bool, StorageError> {
         let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
         let root = volume.open_root_dir()?;
         let ether = root.open_dir("ether")?;
         let dir = ether.open_dir(folder.dir_name())?;
 
-        let mut max_seq: u16 = 0;
+        let mut seen = 0usize;
+        let mut taken = 0usize;
+        let mut more = false;
         let mut name_buf: String<64> = String::new();
         dir.iterate_dir(|entry| {
+            if seen < skip {
+                seen += 1;
+                return core::ops::ControlFlow::Continue(());
+            }
+            if taken >= limit {
+                more = true;
+                return core::ops::ControlFlow::Break(());
+            }
+            taken += 1;
             if !entry.attributes.is_directory() {
                 name_buf.clear();
                 let _ = write!(name_buf, "{}", entry.name);
-                if let Some(n) = parse_seq_filename(name_buf.as_str(), prefix, ext) {
-                    if n > max_seq {
-                        max_seq = n;
-                    }
+                if let Some(n) = parse_seq_filename(name_buf.as_str(), prefix, ext)
+                    && n > *max_seq
+                {
+                    *max_seq = n;
                 }
             }
             core::ops::ControlFlow::Continue(())
         })?;
-        Ok(max_seq.saturating_add(1).max(1))
+        Ok(more)
     }
 
     pub fn ensure_gps_dir_and_next_seq(&mut self) -> Result<u16, StorageError> {

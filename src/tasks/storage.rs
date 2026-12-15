@@ -131,6 +131,29 @@ async fn load_custom_mifare_keys_chunked(
     *slot = keys;
 }
 
+async fn next_capture_seq_chunked(
+    storage: &mut StorageManager,
+    spi_bus: &'static SharedSpiBus,
+    folder: EtherFolder,
+    prefix: &str,
+    ext: &str,
+) -> Option<u16> {
+    const CHUNK_ENTRIES: usize = 32;
+    let mut skip = 0usize;
+    let mut max_seq = 0u16;
+    loop {
+        let more = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+            storage.next_capture_seq_chunk(folder, prefix, ext, skip, CHUNK_ENTRIES, &mut max_seq)
+        })
+        .await
+        .ok()?;
+        if !more {
+            return Some(max_seq.saturating_add(1).max(1));
+        }
+        skip = skip.saturating_add(CHUNK_ENTRIES);
+    }
+}
+
 /// Performs mount/init sequence across separate SPI-gated steps with cooperative yields.
 async fn mount_and_init_chunked(
     storage: &mut StorageManager,
@@ -139,9 +162,16 @@ async fn mount_and_init_chunked(
     ir_seq: &mut u16,
     nfc_seq: &mut u16,
 ) -> Option<(u64, DeviceConfig)> {
-    sd_step(spi_bus, SPI_FREQ_SD_INIT_KHZ, || storage.init_dirs())
+    sd_step(spi_bus, SPI_FREQ_SD_INIT_KHZ, || storage.ensure_ether_root())
         .await
         .ok()?;
+    for dir in ["subghz", "infrared", "nfc", "scripts", "audio"] {
+        sd_step(spi_bus, SPI_FREQ_SD_INIT_KHZ, || {
+            storage.ensure_ether_subdir(dir)
+        })
+        .await
+        .ok()?;
+    }
 
     let cap = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
         storage.query_capacity_bytes()
@@ -149,24 +179,18 @@ async fn mount_and_init_chunked(
     .await
     .unwrap_or(0);
 
-    if let Ok(seq) = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
-        storage.next_capture_seq(EtherFolder::SubGhz, "CAP", ".SUB")
-    })
-    .await
+    if let Some(seq) =
+        next_capture_seq_chunked(storage, spi_bus, EtherFolder::SubGhz, "CAP", ".SUB").await
     {
         *sub_seq = seq;
     }
-    if let Ok(seq) = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
-        storage.next_capture_seq(EtherFolder::Infrared, "IR", ".IR")
-    })
-    .await
+    if let Some(seq) =
+        next_capture_seq_chunked(storage, spi_bus, EtherFolder::Infrared, "IR", ".IR").await
     {
         *ir_seq = seq;
     }
-    if let Ok(seq) = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
-        storage.next_capture_seq(EtherFolder::Nfc, "NFC", ".NFC")
-    })
-    .await
+    if let Some(seq) =
+        next_capture_seq_chunked(storage, spi_bus, EtherFolder::Nfc, "NFC", ".NFC").await
     {
         *nfc_seq = seq;
     }
