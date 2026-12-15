@@ -12,6 +12,7 @@ use crate::{
     modules::ir::{
         protocols::{TVBGONE_CODES, encode_ir},
         rmt_ir::{IrTransceiver, MAX_IR_TIMINGS},
+        universal::IrUniversalCategory,
     },
 };
 use embassy_futures::select::{Either, select};
@@ -87,6 +88,65 @@ async fn run_tvbgone(ir: &mut IrTransceiver) -> Option<IrCommand> {
     None
 }
 
+async fn run_universal_sweep(
+    ir: &mut IrTransceiver,
+    category: IrUniversalCategory,
+) -> Option<IrCommand> {
+    let table = category.codes();
+    let total = table.len() as u8;
+    let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb { r: 220, g: 80, b: 0 }));
+
+    for (idx, entry) in table.iter().enumerate() {
+        if let Ok(cmd) = IR_COMMANDS.try_receive() {
+            let _ = APP_EVENTS.try_send(AppEvent::IrUniversalProgress {
+                sent: idx as u8,
+                total,
+                brand: "Aborted",
+                action: "",
+                done: true,
+            });
+            let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
+            return Some(cmd);
+        }
+
+        let encoded = encode_ir(&entry.frame);
+        transmit_ir_borrowed(ir, entry.frame.protocol.carrier_hz(), &encoded).await;
+
+        let _ = APP_EVENTS.try_send(AppEvent::IrUniversalProgress {
+            sent: (idx + 1) as u8,
+            total,
+            brand: entry.brand,
+            action: entry.action,
+            done: false,
+        });
+
+        match select(IR_COMMANDS.receive(), Timer::after(Duration::from_millis(65))).await {
+            Either::First(cmd) => {
+                let _ = APP_EVENTS.try_send(AppEvent::IrUniversalProgress {
+                    sent: (idx + 1) as u8,
+                    total,
+                    brand: "Aborted",
+                    action: "",
+                    done: true,
+                });
+                let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
+                return Some(cmd);
+            }
+            Either::Second(()) => {}
+        }
+    }
+
+    let _ = APP_EVENTS.try_send(AppEvent::IrUniversalProgress {
+        sent: total,
+        total,
+        brand: "Complete",
+        action: "Done",
+        done: true,
+    });
+    let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
+    None
+}
+
 #[embassy_executor::task]
 pub async fn ir_task(mut ir: IrTransceiver) {
     let mut mode = IrMode::Idle;
@@ -139,6 +199,13 @@ pub async fn ir_task(mut ir: IrTransceiver) {
             IrCommand::StartTvBGone => {
                 mode = IrMode::Idle;
                 pending_cmd = run_tvbgone(&mut ir).await;
+            }
+            IrCommand::StartUniversalSweep { category } => {
+                mode = IrMode::Idle;
+                pending_cmd = run_universal_sweep(&mut ir, category).await;
+            }
+            IrCommand::SetPinMode(pin_mode) => {
+                ir.set_pin_mode(pin_mode);
             }
             IrCommand::SendFrame(frame) => {
                 let encoded = encode_ir(&frame);

@@ -43,6 +43,8 @@ pub enum MenuAction {
     SubGhzSaved,
     IrRead,
     IrTvBGone,
+    IrUniversal,
+    IrCyclePins,
     IrSaved,
     NfcReadTag,
     NfcMifareDump,
@@ -66,6 +68,8 @@ pub enum MenuAction {
     BleAdvertSamsung,
     UsbRunScript,
     UsbQuickTest,
+    UsbRemote,
+    UsbMsc,
     FilesRoot,
     FilesSubghz,
     FilesInfrared,
@@ -152,6 +156,8 @@ pub fn build_menu(id: MenuId) -> OptionList<16> {
         MenuId::Infrared => {
             list.push("Read IR", MenuAction::IrRead)
                 .push("TV-B-Gone", MenuAction::IrTvBGone)
+                .push("Universal Remotes", MenuAction::IrUniversal)
+                .push("IR Pins (Grove)", MenuAction::IrCyclePins)
                 .push("Saved .ir Files", MenuAction::IrSaved);
         }
         MenuId::Nfc => {
@@ -180,7 +186,10 @@ pub fn build_menu(id: MenuId) -> OptionList<16> {
         }
         MenuId::UsbHid => {
             list.push("Run /scripts/*.txt", MenuAction::UsbRunScript)
-                .push("Quick Test Payload", MenuAction::UsbQuickTest);
+                .push("Quick Test Payload", MenuAction::UsbQuickTest)
+                .push("Jiggler / Media", MenuAction::UsbRemote)
+                .push("USB SD Reader (MSC)", MenuAction::UsbMsc)
+                .push("Keymap Layout", MenuAction::ConfigKeymap);
         }
         MenuId::Files => {
             list.push("Browse Root /", MenuAction::FilesRoot)
@@ -328,10 +337,12 @@ mod tests {
         assert_eq!(rf.as_slice()[5].action, MenuAction::SubGhzSaved);
 
         let ir = build_menu(MenuId::Infrared);
-        assert_eq!(ir.as_slice().len(), 3);
+        assert_eq!(ir.as_slice().len(), 5);
         assert_eq!(ir.as_slice()[0].action, MenuAction::IrRead);
         assert_eq!(ir.as_slice()[1].action, MenuAction::IrTvBGone);
-        assert_eq!(ir.as_slice()[2].action, MenuAction::IrSaved);
+        assert_eq!(ir.as_slice()[2].action, MenuAction::IrUniversal);
+        assert_eq!(ir.as_slice()[3].action, MenuAction::IrCyclePins);
+        assert_eq!(ir.as_slice()[4].action, MenuAction::IrSaved);
 
         let nfc = build_menu(MenuId::Nfc);
         assert_eq!(nfc.as_slice().len(), 5);
@@ -360,9 +371,12 @@ mod tests {
         assert_eq!(ble.as_slice()[5].action, MenuAction::BleAdvertSamsung);
 
         let usb = build_menu(MenuId::UsbHid);
-        assert_eq!(usb.as_slice().len(), 2);
+        assert_eq!(usb.as_slice().len(), 5);
         assert_eq!(usb.as_slice()[0].action, MenuAction::UsbRunScript);
         assert_eq!(usb.as_slice()[1].action, MenuAction::UsbQuickTest);
+        assert_eq!(usb.as_slice()[2].action, MenuAction::UsbRemote);
+        assert_eq!(usb.as_slice()[3].action, MenuAction::UsbMsc);
+        assert_eq!(usb.as_slice()[4].action, MenuAction::ConfigKeymap);
 
         assert!(!nav.pop());
     }

@@ -1,0 +1,488 @@
+//! USB Mass Storage Class (MSC) Bulk-Only Transport (BOT) + SCSI Transparent Command Set.
+//!
+//! Exposes the SD card's raw 512-byte sectors over USB Full-Speed Bulk IN/OUT (64-byte packets).
+//! Sector I/O is dispatched per-sector through `storage_task` under `SPI_TRANSACTION_GATE`
+//! so ST7789 display refreshes and encoder input remain responsive while mounted by a host PC.
+
+pub const USB_CLASS_MSC: u8 = 0x08;
+pub const USB_SUBCLASS_SCSI: u8 = 0x06;
+pub const USB_PROTOCOL_BOT: u8 = 0x50;
+
+pub const CBW_SIGNATURE: u32 = 0x4342_5355; // "USBC"
+pub const CSW_SIGNATURE: u32 = 0x5342_5355; // "USBS"
+pub const CBW_LEN: usize = 31;
+pub const CSW_LEN: usize = 13;
+
+pub const CSW_STATUS_PASSED: u8 = 0x00;
+pub const CSW_STATUS_FAILED: u8 = 0x01;
+
+pub const SCSI_TEST_UNIT_READY: u8 = 0x00;
+pub const SCSI_REQUEST_SENSE: u8 = 0x03;
+pub const SCSI_INQUIRY: u8 = 0x12;
+pub const SCSI_MODE_SENSE_6: u8 = 0x1A;
+pub const SCSI_START_STOP_UNIT: u8 = 0x1B;
+pub const SCSI_PREVENT_ALLOW_MEDIUM_REMOVAL: u8 = 0x1E;
+pub const SCSI_READ_FORMAT_CAPACITIES: u8 = 0x23;
+pub const SCSI_READ_CAPACITY_10: u8 = 0x25;
+pub const SCSI_READ_10: u8 = 0x28;
+pub const SCSI_WRITE_10: u8 = 0x2A;
+pub const SCSI_SYNCHRONIZE_CACHE_10: u8 = 0x35;
+
+pub const SECTOR_SIZE: u32 = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cbw {
+    pub tag: u32,
+    pub data_transfer_len: u32,
+    pub flags: u8,
+    pub lun: u8,
+    pub cb_len: u8,
+    pub cb: [u8; 16],
+}
+
+impl Cbw {
+    pub fn parse(raw: &[u8]) -> Option<Self> {
+        if raw.len() < CBW_LEN {
+            return None;
+        }
+        let sig = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        if sig != CBW_SIGNATURE {
+            return None;
+        }
+        let tag = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+        let data_transfer_len = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+        let flags = raw[12];
+        let lun = raw[13] & 0x0F;
+        let cb_len = raw[14] & 0x1F;
+        if cb_len == 0 || cb_len > 16 {
+            return None;
+        }
+        let mut cb = [0u8; 16];
+        cb.copy_from_slice(&raw[15..31]);
+        Some(Self {
+            tag,
+            data_transfer_len,
+            flags,
+            lun,
+            cb_len,
+            cb,
+        })
+    }
+
+    pub const fn opcode(&self) -> u8 {
+        self.cb[0]
+    }
+
+    /// Extracts `(lba, transfer_blocks)` for `READ(10)` / `WRITE(10)`.
+    pub const fn rw10_params(&self) -> (u32, u16) {
+        let lba = u32::from_be_bytes([self.cb[2], self.cb[3], self.cb[4], self.cb[5]]);
+        let blocks = u16::from_be_bytes([self.cb[7], self.cb[8]]);
+        (lba, blocks)
+    }
+}
+
+pub fn build_csw(tag: u32, data_residue: u32, status: u8) -> [u8; CSW_LEN] {
+    let mut out = [0u8; CSW_LEN];
+    out[0..4].copy_from_slice(&CSW_SIGNATURE.to_le_bytes());
+    out[4..8].copy_from_slice(&tag.to_le_bytes());
+    out[8..12].copy_from_slice(&data_residue.to_le_bytes());
+    out[12] = status;
+    out
+}
+
+pub fn build_inquiry_response() -> [u8; 36] {
+    let mut r = [0u8; 36];
+    r[0] = 0x00; // Direct-access block device
+    r[1] = 0x80; // Removable media (RMB=1)
+    r[2] = 0x04; // SPC-2
+    r[3] = 0x02; // Response data format = 2
+    r[4] = 31; // Additional length
+    r[8..16].copy_from_slice(b"ETHER-RS");
+    r[16..32].copy_from_slice(b"T-Embed SD Card ");
+    r[32..36].copy_from_slice(b"1.0 ");
+    r
+}
+
+pub fn build_read_capacity_10(block_count: u32) -> [u8; 8] {
+    let last_lba = block_count.saturating_sub(1);
+    let mut out = [0u8; 8];
+    out[0..4].copy_from_slice(&last_lba.to_be_bytes());
+    out[4..8].copy_from_slice(&SECTOR_SIZE.to_be_bytes());
+    out
+}
+
+pub fn build_read_format_capacities(block_count: u32) -> [u8; 12] {
+    let mut out = [0u8; 12];
+    out[3] = 8; // Capacity list length
+    out[4..8].copy_from_slice(&block_count.to_be_bytes());
+    out[8] = 0x02; // Formatted media descriptor
+    out[9..12].copy_from_slice(&[0x00, 0x02, 0x00]); // 512 bytes/block
+    out
+}
+
+pub fn build_request_sense(sense_key: u8, asc: u8, ascq: u8) -> [u8; 18] {
+    let mut out = [0u8; 18];
+    out[0] = 0x70; // Fixed format, current errors
+    out[2] = sense_key & 0x0F;
+    out[7] = 10; // Additional sense length
+    out[12] = asc;
+    out[13] = ascq;
+    out
+}
+
+#[cfg(target_arch = "xtensa")]
+mod xtensa_impl {
+    use super::*;
+    use crate::sys::bus::{
+        USB_MSC_ACTIVE, USB_MSC_READ_SECTORS, USB_MSC_WRITE_SECTORS, msc_sd_block_count,
+        msc_sd_read_sector, msc_sd_write_sector,
+    };
+    use core::mem::MaybeUninit;
+    use core::sync::atomic::Ordering;
+    use embassy_usb::{
+        Builder, Handler,
+        control::{InResponse, OutResponse, Recipient, Request, RequestType},
+        driver::{Driver, Endpoint, EndpointIn, EndpointOut},
+        types::InterfaceNumber,
+    };
+
+    const MSC_REQ_GET_MAX_LUN: u8 = 0xFE;
+    const MSC_REQ_BOMSR: u8 = 0xFF;
+
+    pub struct MscState {
+        control: MaybeUninit<MscControl>,
+    }
+
+    impl MscState {
+        pub const fn new() -> Self {
+            Self {
+                control: MaybeUninit::uninit(),
+            }
+        }
+    }
+
+    struct MscControl {
+        if_num: InterfaceNumber,
+    }
+
+    impl Handler for MscControl {
+        fn control_in<'a>(&'a mut self, req: Request, buf: &'a mut [u8]) -> Option<InResponse<'a>> {
+            if (req.request_type, req.recipient, req.index)
+                != (RequestType::Class, Recipient::Interface, self.if_num.0 as u16)
+            {
+                return None;
+            }
+            if req.request == MSC_REQ_GET_MAX_LUN && !buf.is_empty() {
+                buf[0] = 0; // Single LUN (LUN 0)
+                Some(InResponse::Accepted(&buf[..1]))
+            } else {
+                Some(InResponse::Rejected)
+            }
+        }
+
+        fn control_out(&mut self, req: Request, _data: &[u8]) -> Option<OutResponse> {
+            if (req.request_type, req.recipient, req.index)
+                != (RequestType::Class, Recipient::Interface, self.if_num.0 as u16)
+            {
+                return None;
+            }
+            if req.request == MSC_REQ_BOMSR {
+                Some(OutResponse::Accepted)
+            } else {
+                Some(OutResponse::Rejected)
+            }
+        }
+    }
+
+    pub struct MscClass<'d, D: Driver<'d>> {
+        ep_in: D::EndpointIn,
+        ep_out: D::EndpointOut,
+        sense: (u8, u8, u8),
+        was_mounted: bool,
+        unit_attention: bool,
+        cached_blocks: u32,
+    }
+
+    impl<'d, D: Driver<'d>> MscClass<'d, D> {
+        pub fn new(builder: &mut Builder<'d, D>, state: &'d mut MscState) -> Self {
+            let mut func = builder.function(USB_CLASS_MSC, USB_SUBCLASS_SCSI, USB_PROTOCOL_BOT);
+            let mut iface = func.interface();
+            let if_num = iface.interface_number();
+            let mut alt = iface.alt_setting(USB_CLASS_MSC, USB_SUBCLASS_SCSI, USB_PROTOCOL_BOT, None);
+            let ep_in = alt.endpoint_bulk_in(64);
+            let ep_out = alt.endpoint_bulk_out(64);
+            drop(func);
+
+            let control = state.control.write(MscControl { if_num });
+            builder.handler(control);
+
+            Self {
+                ep_in,
+                ep_out,
+                sense: (0, 0, 0),
+                was_mounted: false,
+                unit_attention: false,
+                cached_blocks: 0,
+            }
+        }
+
+        async fn write_bulk_all(&mut self, data: &[u8]) -> bool {
+            for chunk in data.chunks(64) {
+                if self.ep_in.write(chunk).await.is_err() {
+                    return false;
+                }
+            }
+            true
+        }
+
+        async fn read_bulk_exact(&mut self, out: &mut [u8]) -> bool {
+            let mut off = 0usize;
+            while off < out.len() {
+                let end = (off + 64).min(out.len());
+                match self.ep_out.read(&mut out[off..end]).await {
+                    Ok(n) if n > 0 => off += n,
+                    _ => return false,
+                }
+            }
+            true
+        }
+
+        async fn send_csw(&mut self, tag: u32, residue: u32, status: u8) {
+            let csw = build_csw(tag, residue, status);
+            let _ = self.ep_in.write(&csw).await;
+        }
+
+        /// Runs the Bulk-Only Transport SCSI command loop forever.
+        pub async fn run(&mut self) -> ! {
+            let mut cbw_buf = [0u8; 64];
+            let mut sector = [0u8; 512];
+
+            loop {
+                self.ep_out.wait_enabled().await;
+                self.ep_in.wait_enabled().await;
+
+                let n = match self.ep_out.read(&mut cbw_buf).await {
+                    Ok(n) => n,
+                    Err(_) => continue,
+                };
+                let Some(cbw) = Cbw::parse(&cbw_buf[..n]) else {
+                    continue;
+                };
+
+                let mounted = USB_MSC_ACTIVE.load(Ordering::Acquire);
+                if mounted && !self.was_mounted {
+                    self.was_mounted = true;
+                    self.unit_attention = true;
+                    self.cached_blocks = msc_sd_block_count().await;
+                } else if !mounted && self.was_mounted {
+                    self.was_mounted = false;
+                    self.unit_attention = false;
+                    self.cached_blocks = 0;
+                }
+
+                match cbw.opcode() {
+                    SCSI_INQUIRY => {
+                        let resp = build_inquiry_response();
+                        let len = (cbw.data_transfer_len as usize).min(resp.len());
+                        let _ = self.write_bulk_all(&resp[..len]).await;
+                        self.send_csw(
+                            cbw.tag,
+                            cbw.data_transfer_len.saturating_sub(len as u32),
+                            CSW_STATUS_PASSED,
+                        )
+                        .await;
+                    }
+                    SCSI_REQUEST_SENSE => {
+                        let (sk, asc, ascq) = self.sense;
+                        self.sense = (0, 0, 0);
+                        let resp = build_request_sense(sk, asc, ascq);
+                        let len = (cbw.data_transfer_len as usize).min(resp.len());
+                        let _ = self.write_bulk_all(&resp[..len]).await;
+                        self.send_csw(
+                            cbw.tag,
+                            cbw.data_transfer_len.saturating_sub(len as u32),
+                            CSW_STATUS_PASSED,
+                        )
+                        .await;
+                    }
+                    SCSI_TEST_UNIT_READY => {
+                        if !mounted || self.cached_blocks == 0 {
+                            self.sense = (0x02, 0x3A, 0x00); // Not Ready - Medium Not Present
+                            self.send_csw(cbw.tag, 0, CSW_STATUS_FAILED).await;
+                        } else if self.unit_attention {
+                            self.unit_attention = false;
+                            self.sense = (0x06, 0x28, 0x00); // Unit Attention - Medium Changed
+                            self.send_csw(cbw.tag, 0, CSW_STATUS_FAILED).await;
+                        } else {
+                            self.send_csw(cbw.tag, 0, CSW_STATUS_PASSED).await;
+                        }
+                    }
+                    SCSI_PREVENT_ALLOW_MEDIUM_REMOVAL | SCSI_SYNCHRONIZE_CACHE_10 => {
+                        self.send_csw(cbw.tag, 0, CSW_STATUS_PASSED).await;
+                    }
+                    SCSI_START_STOP_UNIT => {
+                        let loej = (cbw.cb[4] & 0x02) != 0;
+                        let start = (cbw.cb[4] & 0x01) != 0;
+                        if loej && !start {
+                            // Host safely ejected the drive
+                            USB_MSC_ACTIVE.store(false, Ordering::Release);
+                            self.was_mounted = false;
+                        }
+                        self.send_csw(cbw.tag, 0, CSW_STATUS_PASSED).await;
+                    }
+                    SCSI_MODE_SENSE_6 => {
+                        let resp = [0x03u8, 0x00, 0x00, 0x00];
+                        let len = (cbw.data_transfer_len as usize).min(resp.len());
+                        let _ = self.write_bulk_all(&resp[..len]).await;
+                        self.send_csw(
+                            cbw.tag,
+                            cbw.data_transfer_len.saturating_sub(len as u32),
+                            CSW_STATUS_PASSED,
+                        )
+                        .await;
+                    }
+                    SCSI_READ_FORMAT_CAPACITIES => {
+                        if !mounted || self.cached_blocks == 0 {
+                            self.sense = (0x02, 0x3A, 0x00);
+                            self.send_csw(cbw.tag, cbw.data_transfer_len, CSW_STATUS_FAILED)
+                                .await;
+                        } else {
+                            let resp = build_read_format_capacities(self.cached_blocks);
+                            let len = (cbw.data_transfer_len as usize).min(resp.len());
+                            let _ = self.write_bulk_all(&resp[..len]).await;
+                            self.send_csw(
+                                cbw.tag,
+                                cbw.data_transfer_len.saturating_sub(len as u32),
+                                CSW_STATUS_PASSED,
+                            )
+                            .await;
+                        }
+                    }
+                    SCSI_READ_CAPACITY_10 => {
+                        if !mounted || self.cached_blocks == 0 {
+                            self.sense = (0x02, 0x3A, 0x00);
+                            self.send_csw(cbw.tag, cbw.data_transfer_len, CSW_STATUS_FAILED)
+                                .await;
+                        } else {
+                            let resp = build_read_capacity_10(self.cached_blocks);
+                            let len = (cbw.data_transfer_len as usize).min(resp.len());
+                            let _ = self.write_bulk_all(&resp[..len]).await;
+                            self.send_csw(
+                                cbw.tag,
+                                cbw.data_transfer_len.saturating_sub(len as u32),
+                                CSW_STATUS_PASSED,
+                            )
+                            .await;
+                        }
+                    }
+                    SCSI_READ_10 => {
+                        let (lba, blocks) = cbw.rw10_params();
+                        if !mounted || self.cached_blocks == 0 {
+                            self.sense = (0x02, 0x3A, 0x00);
+                            self.send_csw(cbw.tag, cbw.data_transfer_len, CSW_STATUS_FAILED)
+                                .await;
+                            continue;
+                        }
+                        let mut ok = true;
+                        let mut sent_bytes: u32 = 0;
+                        for b in 0..blocks {
+                            let cur_lba = lba.saturating_add(b as u32);
+                            if !msc_sd_read_sector(cur_lba, &mut sector).await {
+                                ok = false;
+                                self.sense = (0x03, 0x11, 0x00); // Medium Error - Unrecovered Read
+                                break;
+                            }
+                            if !self.write_bulk_all(&sector).await {
+                                ok = false;
+                                break;
+                            }
+                            sent_bytes = sent_bytes.saturating_add(SECTOR_SIZE);
+                            USB_MSC_READ_SECTORS.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let residue = cbw.data_transfer_len.saturating_sub(sent_bytes);
+                        self.send_csw(
+                            cbw.tag,
+                            residue,
+                            if ok { CSW_STATUS_PASSED } else { CSW_STATUS_FAILED },
+                        )
+                        .await;
+                    }
+                    SCSI_WRITE_10 => {
+                        let (lba, blocks) = cbw.rw10_params();
+                        if !mounted || self.cached_blocks == 0 {
+                            self.sense = (0x02, 0x3A, 0x00);
+                            self.send_csw(cbw.tag, cbw.data_transfer_len, CSW_STATUS_FAILED)
+                                .await;
+                            continue;
+                        }
+                        let mut ok = true;
+                        let mut recv_bytes: u32 = 0;
+                        for b in 0..blocks {
+                            if !self.read_bulk_exact(&mut sector).await {
+                                ok = false;
+                                break;
+                            }
+                            recv_bytes = recv_bytes.saturating_add(SECTOR_SIZE);
+                            let cur_lba = lba.saturating_add(b as u32);
+                            if !msc_sd_write_sector(cur_lba, &sector).await {
+                                ok = false;
+                                self.sense = (0x03, 0x0C, 0x00); // Medium Error - Write Error
+                                break;
+                            }
+                            USB_MSC_WRITE_SECTORS.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let residue = cbw.data_transfer_len.saturating_sub(recv_bytes);
+                        self.send_csw(
+                            cbw.tag,
+                            residue,
+                            if ok { CSW_STATUS_PASSED } else { CSW_STATUS_FAILED },
+                        )
+                        .await;
+                    }
+                    _ => {
+                        self.sense = (0x05, 0x20, 0x00); // Illegal Request - Invalid Opcode
+                        self.send_csw(cbw.tag, cbw.data_transfer_len, CSW_STATUS_FAILED)
+                            .await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+pub use xtensa_impl::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cbw_parse_and_csw_format_roundtrip() {
+        let mut raw = [0u8; CBW_LEN];
+        raw[0..4].copy_from_slice(&CBW_SIGNATURE.to_le_bytes());
+        raw[4..8].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+        raw[8..12].copy_from_slice(&1024u32.to_le_bytes());
+        raw[12] = 0x80; // IN
+        raw[13] = 0;
+        raw[14] = 10; // READ(10)
+        raw[15] = SCSI_READ_10;
+        raw[17..21].copy_from_slice(&0x0000_0040u32.to_be_bytes()); // LBA 64
+        raw[22..24].copy_from_slice(&2u16.to_be_bytes()); // 2 blocks
+
+        let cbw = Cbw::parse(&raw).expect("valid CBW");
+        assert_eq!(cbw.tag, 0x1122_3344);
+        assert_eq!(cbw.data_transfer_len, 1024);
+        assert_eq!(cbw.opcode(), SCSI_READ_10);
+        assert_eq!(cbw.rw10_params(), (64, 2));
+
+        let csw = build_csw(cbw.tag, 0, CSW_STATUS_PASSED);
+        assert_eq!(&csw[0..4], &CSW_SIGNATURE.to_le_bytes());
+        assert_eq!(&csw[4..8], &0x1122_3344u32.to_le_bytes());
+        assert_eq!(csw[12], CSW_STATUS_PASSED);
+
+        let cap = build_read_capacity_10(62_333_952);
+        assert_eq!(u32::from_be_bytes([cap[0], cap[1], cap[2], cap[3]]), 62_333_951);
+        assert_eq!(u32::from_be_bytes([cap[4], cap[5], cap[6], cap[7]]), 512);
+    }
+}

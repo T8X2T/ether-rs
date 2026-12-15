@@ -1,18 +1,24 @@
-//! USB OTG FS HID keyboard task with unbounded streaming DuckyScript playback.
+//! Composite USB OTG FS task: HID (Keyboard + Mouse + Consumer Control) & USB Mass Storage (MSC).
 
 use crate::{
-    sys::bus::{
-        APP_EVENTS, AppEvent, DUCKY_ABORT, DUCKY_STREAM, DuckyStreamMsg, LED_COMMANDS, LedCommand,
-        UI_FIRST_FRAME, USB_COMMANDS, UsbCommand,
-    },
     hal::{board::UsbOtgResources, led::Rgb},
     modules::usb::{
-        ducky::{DuckyEvent, DuckyParser, RELEASE_REPORT},
-        hid::{UsbHidKeyboard, init_usb_hid},
+        ducky::{
+            DuckyEvent, DuckyParser, HidConsumerReport, HidMouseReport, RELEASE_REPORT,
+            keyboard_report_to_wire,
+        },
+        hid::{UsbCompositeDevice, init_usb_composite},
+    },
+    sys::bus::{
+        APP_EVENTS, AppEvent, DUCKY_ABORT, DUCKY_STREAM, DuckyStreamMsg, LED_COMMANDS, LedCommand,
+        STORAGE_COMMANDS, StorageCommand, UI_FIRST_FRAME, USB_COMMANDS, USB_JIGGLER_ACTIVE,
+        USB_MSC_ACTIVE, USB_MSC_READ_SECTORS, USB_MSC_WRITE_SECTORS, UsbCommand, active_keymap,
+        set_active_keymap,
     },
 };
+use core::sync::atomic::Ordering;
 use embassy_futures::{
-    join::join,
+    join::join3,
     select::{Either, select},
 };
 use embassy_time::{Duration, Timer};
@@ -20,16 +26,80 @@ use embassy_usb::class::hid::HidWriter;
 use esp_hal::otg_fs::asynch::Driver as OtgDriver;
 use heapless::Vec;
 
+async fn write_hid_wire<'d>(
+    writer: &mut HidWriter<'d, OtgDriver<'d>, 16>,
+    wire: &[u8],
+) -> bool {
+    let io = async {
+        writer.ready().await;
+        let _ = writer.write(wire).await;
+    };
+    embassy_time::with_timeout(Duration::from_millis(250), io)
+        .await
+        .is_ok()
+}
+
 async fn send_ducky_event<'d>(
-    writer: &mut HidWriter<'d, OtgDriver<'d>, 8>,
+    writer: &mut HidWriter<'d, OtgDriver<'d>, 16>,
     ev: DuckyEvent,
     reports_sent: &mut u32,
 ) -> bool {
     match ev {
         DuckyEvent::Report(rep) => {
+            let wire = keyboard_report_to_wire(&rep);
             let io = async {
                 writer.ready().await;
-                let _ = writer.write(&rep).await;
+                let _ = writer.write(&wire).await;
+            };
+            match select(
+                embassy_time::with_timeout(Duration::from_millis(250), io),
+                USB_COMMANDS.receive(),
+            )
+            .await
+            {
+                Either::First(_) => {
+                    *reports_sent = reports_sent.saturating_add(1);
+                    Timer::after(Duration::from_millis(5)).await;
+                    false
+                }
+                Either::Second(cmd) => {
+                    if !matches!(cmd, UsbCommand::Abort) {
+                        let _ = USB_COMMANDS.try_send(cmd);
+                    }
+                    true
+                }
+            }
+        }
+        DuckyEvent::Mouse(rep) => {
+            let wire = rep.to_wire();
+            let io = async {
+                writer.ready().await;
+                let _ = writer.write(&wire).await;
+            };
+            match select(
+                embassy_time::with_timeout(Duration::from_millis(250), io),
+                USB_COMMANDS.receive(),
+            )
+            .await
+            {
+                Either::First(_) => {
+                    *reports_sent = reports_sent.saturating_add(1);
+                    Timer::after(Duration::from_millis(5)).await;
+                    false
+                }
+                Either::Second(cmd) => {
+                    if !matches!(cmd, UsbCommand::Abort) {
+                        let _ = USB_COMMANDS.try_send(cmd);
+                    }
+                    true
+                }
+            }
+        }
+        DuckyEvent::Consumer(rep) => {
+            let wire = rep.to_wire();
+            let io = async {
+                writer.ready().await;
+                let _ = writer.write(&wire).await;
             };
             match select(
                 embassy_time::with_timeout(Duration::from_millis(250), io),
@@ -75,31 +145,127 @@ pub async fn usb_hid_task(usb_res: UsbOtgResources) {
 
     let first_cmd = loop {
         match USB_COMMANDS.receive().await {
-            UsbCommand::Abort => continue,
+            UsbCommand::Abort | UsbCommand::StopJiggler | UsbCommand::StopMsc => continue,
+            UsbCommand::SetKeymap(km) => {
+                set_active_keymap(km);
+                continue;
+            }
             cmd => break cmd,
         }
     };
 
-    let UsbHidKeyboard {
+    let UsbCompositeDevice {
         mut device,
-        mut writer,
-    } = init_usb_hid(usb_res);
+        mut hid_writer,
+        mut msc,
+    } = init_usb_composite(usb_res);
 
     let hid_fut = async move {
-        // Give host OS time to enumerate and bind the HID boot keyboard driver.
-        let _ = embassy_time::with_timeout(Duration::from_millis(2500), writer.ready()).await;
+        // Give host OS time to enumerate and bind the Composite HID + MSC drivers.
+        let _ = embassy_time::with_timeout(Duration::from_millis(2500), hid_writer.ready()).await;
         Timer::after(Duration::from_millis(150)).await;
 
         let mut pending = Some(first_cmd);
+        let mut jiggler_dir: i8 = 1;
+
         loop {
             let cmd = match pending.take() {
                 Some(c) => c,
-                None => USB_COMMANDS.receive().await,
+                None => {
+                    if USB_JIGGLER_ACTIVE.load(Ordering::Acquire) {
+                        match select(USB_COMMANDS.receive(), Timer::after(Duration::from_secs(4)))
+                            .await
+                        {
+                            Either::First(c) => c,
+                            Either::Second(()) => {
+                                let rep = HidMouseReport {
+                                    buttons: 0,
+                                    x: jiggler_dir * 4,
+                                    y: 0,
+                                    wheel: 0,
+                                };
+                                jiggler_dir = -jiggler_dir;
+                                let _ = write_hid_wire(&mut hid_writer, &rep.to_wire()).await;
+                                continue;
+                            }
+                        }
+                    } else {
+                        USB_COMMANDS.receive().await
+                    }
+                }
             };
-            if matches!(cmd, UsbCommand::Abort) {
-                DUCKY_ABORT.signal(());
-                while DUCKY_STREAM.try_receive().is_ok() {}
-                continue;
+
+            match cmd {
+                UsbCommand::Abort => {
+                    DUCKY_ABORT.signal(());
+                    while DUCKY_STREAM.try_receive().is_ok() {}
+                    USB_JIGGLER_ACTIVE.store(false, Ordering::Release);
+                    if USB_MSC_ACTIVE.swap(false, Ordering::AcqRel) {
+                        let _ = STORAGE_COMMANDS.try_send(StorageCommand::MountRefresh);
+                        let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
+                    }
+                    continue;
+                }
+                UsbCommand::SetKeymap(km) => {
+                    set_active_keymap(km);
+                    continue;
+                }
+                UsbCommand::SendMouse(rep) => {
+                    let _ = write_hid_wire(&mut hid_writer, &rep.to_wire()).await;
+                    if rep.buttons != 0 {
+                        Timer::after(Duration::from_millis(25)).await;
+                        let _ =
+                            write_hid_wire(&mut hid_writer, &HidMouseReport::RELEASE.to_wire())
+                                .await;
+                    }
+                    continue;
+                }
+                UsbCommand::SendConsumer(rep) => {
+                    let _ = write_hid_wire(&mut hid_writer, &rep.to_wire()).await;
+                    if rep.usage != 0 {
+                        Timer::after(Duration::from_millis(25)).await;
+                        let _ = write_hid_wire(
+                            &mut hid_writer,
+                            &HidConsumerReport::RELEASE.to_wire(),
+                        )
+                        .await;
+                    }
+                    continue;
+                }
+                UsbCommand::StartJiggler => {
+                    USB_JIGGLER_ACTIVE.store(true, Ordering::Release);
+                    let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
+                        r: 0,
+                        g: 160,
+                        b: 220,
+                    }));
+                    continue;
+                }
+                UsbCommand::StopJiggler => {
+                    USB_JIGGLER_ACTIVE.store(false, Ordering::Release);
+                    let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
+                    continue;
+                }
+                UsbCommand::StartMsc => {
+                    USB_MSC_READ_SECTORS.store(0, Ordering::Relaxed);
+                    USB_MSC_WRITE_SECTORS.store(0, Ordering::Relaxed);
+                    USB_MSC_ACTIVE.store(true, Ordering::Release);
+                    let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
+                        r: 220,
+                        g: 140,
+                        b: 0,
+                    }));
+                    continue;
+                }
+                UsbCommand::StopMsc => {
+                    let was = USB_MSC_ACTIVE.swap(false, Ordering::AcqRel);
+                    let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
+                    if was {
+                        let _ = STORAGE_COMMANDS.try_send(StorageCommand::MountRefresh);
+                    }
+                    continue;
+                }
+                UsbCommand::RunQuickTest | UsbCommand::RunStream => {}
             }
 
             let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
@@ -121,17 +287,17 @@ pub async fn usb_hid_task(usb_res: UsbOtgResources) {
                 UsbCommand::RunQuickTest => {
                     const QUICK_LINES: [&str; 3] = [
                         "DELAY 300",
-                        "STRING Ether-RS T-Embed HID OK",
+                        "STRING Ether-RS HID OK @123/:",
                         "ENTER",
                     ];
-                    let mut parser = DuckyParser::new();
+                    let mut parser = DuckyParser::with_layout(active_keymap());
                     let mut line_evs: Vec<DuckyEvent, 64> = Vec::new();
                     'quick: for line in QUICK_LINES {
                         line_evs.clear();
                         if parser.parse_line(line, &mut line_evs).is_ok() {
                             lines = lines.saturating_add(1);
                             for &ev in &line_evs {
-                                if send_ducky_event(&mut writer, ev, &mut reports).await {
+                                if send_ducky_event(&mut hid_writer, ev, &mut reports).await {
                                     aborted = true;
                                     break 'quick;
                                 }
@@ -144,7 +310,7 @@ pub async fn usb_hid_task(usb_res: UsbOtgResources) {
                     loop {
                         match select(DUCKY_STREAM.receive(), USB_COMMANDS.receive()).await {
                             Either::First(DuckyStreamMsg::Event(ev)) => {
-                                if send_ducky_event(&mut writer, ev, &mut reports).await {
+                                if send_ducky_event(&mut hid_writer, ev, &mut reports).await {
                                     aborted = true;
                                     break;
                                 }
@@ -177,15 +343,15 @@ pub async fn usb_hid_task(usb_res: UsbOtgResources) {
                         while DUCKY_STREAM.try_receive().is_ok() {}
                     }
                 }
-                UsbCommand::Abort => {}
+                _ => {}
             }
 
             if aborted {
-                let release = async {
-                    writer.ready().await;
-                    let _ = writer.write(&RELEASE_REPORT).await;
-                };
-                let _ = embassy_time::with_timeout(Duration::from_millis(100), release).await;
+                let rel_kb = keyboard_report_to_wire(&RELEASE_REPORT);
+                let _ = write_hid_wire(&mut hid_writer, &rel_kb).await;
+                let _ = write_hid_wire(&mut hid_writer, &HidMouseReport::RELEASE.to_wire()).await;
+                let _ =
+                    write_hid_wire(&mut hid_writer, &HidConsumerReport::RELEASE.to_wire()).await;
             }
 
             let _ = APP_EVENTS.try_send(AppEvent::UsbProgress {
@@ -197,5 +363,5 @@ pub async fn usb_hid_task(usb_res: UsbOtgResources) {
         }
     };
 
-    let _ = join(device.run(), hid_fut).await;
+    let _ = join3(device.run(), hid_fut, msc.run()).await;
 }

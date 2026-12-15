@@ -8,12 +8,13 @@ use crate::{
     },
     modules::{
         ble::advert::BleScanRecord,
-        ir::protocols::IrFrame,
+        ir::{protocols::IrFrame, rmt_ir::IrPinMode, universal::IrUniversalCategory},
         nfc::protocols::NfcDeviceType,
         rf::{cc1101::ModulationProfile, protocols::DecodedSubGhz},
-        usb::ducky::DuckyEvent,
+        usb::ducky::{DuckyEvent, HidConsumerReport, HidMouseReport},
         wifi::{attacks::BeaconSpamMode, scan::WifiApRecord},
     },
+    storage::flipper_fs::KeymapLayout,
 };
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use embassy_sync::{
@@ -82,6 +83,8 @@ pub enum IrCommand {
     StartRx,
     StopRx,
     StartTvBGone,
+    StartUniversalSweep { category: IrUniversalCategory },
+    SetPinMode(IrPinMode),
     SendFrame(IrFrame),
     SendRaw { freq_hz: u32 },
 }
@@ -225,7 +228,27 @@ pub enum BleCommand {
 pub enum UsbCommand {
     RunQuickTest,
     RunStream,
+    SetKeymap(KeymapLayout),
+    SendMouse(HidMouseReport),
+    SendConsumer(HidConsumerReport),
+    StartJiggler,
+    StopJiggler,
+    StartMsc,
+    StopMsc,
     Abort,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum MscSdRequest {
+    QueryBlocks,
+    ReadSector { lba: u32 },
+    WriteSector { lba: u32 },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum MscSdResponse {
+    Blocks(u32),
+    Ok(bool),
 }
 
 #[derive(Clone, Debug)]
@@ -349,6 +372,13 @@ pub enum AppEvent {
         proto: &'static str,
         done: bool,
     },
+    IrUniversalProgress {
+        sent: u8,
+        total: u8,
+        brand: &'static str,
+        action: &'static str,
+        done: bool,
+    },
     NfcStatus {
         ok: bool,
         ver: u8,
@@ -417,6 +447,89 @@ pub static AUDIO_VU_PCT: AtomicU8 = AtomicU8::new(0);
 pub static AUDIO_REC_SECS: AtomicU32 = AtomicU32::new(0);
 pub static DUCKY_STREAM: Channel<CriticalSectionRawMutex, DuckyStreamMsg, 32> = Channel::new();
 pub static DUCKY_ABORT: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+pub static ACTIVE_KEYMAP: AtomicU8 = AtomicU8::new(0);
+pub static USB_MSC_ACTIVE: AtomicBool = AtomicBool::new(false);
+pub static USB_MSC_READ_SECTORS: AtomicU32 = AtomicU32::new(0);
+pub static USB_MSC_WRITE_SECTORS: AtomicU32 = AtomicU32::new(0);
+pub static USB_JIGGLER_ACTIVE: AtomicBool = AtomicBool::new(false);
+pub static MSC_SD_REQ: Channel<CriticalSectionRawMutex, MscSdRequest, 1> = Channel::new();
+pub static MSC_SD_RESP: Signal<CriticalSectionRawMutex, MscSdResponse> = Signal::new();
+
+pub fn set_active_keymap(km: KeymapLayout) {
+    let code = match km {
+        KeymapLayout::Us => 0,
+        KeymapLayout::Tr => 1,
+        KeymapLayout::De => 2,
+        KeymapLayout::Uk => 3,
+    };
+    ACTIVE_KEYMAP.store(code, Ordering::Relaxed);
+}
+
+pub fn active_keymap() -> KeymapLayout {
+    match ACTIVE_KEYMAP.load(Ordering::Relaxed) {
+        1 => KeymapLayout::Tr,
+        2 => KeymapLayout::De,
+        3 => KeymapLayout::Uk,
+        _ => KeymapLayout::Us,
+    }
+}
+
+pub async fn msc_sd_block_count() -> u32 {
+    while MSC_SD_REQ.try_receive().is_ok() {}
+    MSC_SD_RESP.reset();
+    if with_timeout(Duration::from_secs(2), MSC_SD_REQ.send(MscSdRequest::QueryBlocks))
+        .await
+        .is_err()
+    {
+        return 0;
+    }
+    match with_timeout(Duration::from_secs(2), MSC_SD_RESP.wait()).await {
+        Ok(MscSdResponse::Blocks(n)) => n,
+        _ => 0,
+    }
+}
+
+pub async fn msc_sd_read_sector(lba: u32, out: &mut [u8; 512]) -> bool {
+    MSC_SD_RESP.reset();
+    if with_timeout(
+        Duration::from_secs(2),
+        MSC_SD_REQ.send(MscSdRequest::ReadSector { lba }),
+    )
+    .await
+    .is_err()
+    {
+        return false;
+    }
+    match with_timeout(Duration::from_secs(2), MSC_SD_RESP.wait()).await {
+        Ok(MscSdResponse::Ok(true)) => {
+            let guard = crate::sys::staging::MSC_SECTOR_BUF.lock().await;
+            out.copy_from_slice(&*guard);
+            true
+        }
+        _ => false,
+    }
+}
+
+pub async fn msc_sd_write_sector(lba: u32, data: &[u8; 512]) -> bool {
+    {
+        let mut guard = crate::sys::staging::MSC_SECTOR_BUF.lock().await;
+        guard.copy_from_slice(data);
+    }
+    MSC_SD_RESP.reset();
+    if with_timeout(
+        Duration::from_secs(2),
+        MSC_SD_REQ.send(MscSdRequest::WriteSector { lba }),
+    )
+    .await
+    .is_err()
+    {
+        return false;
+    }
+    matches!(
+        with_timeout(Duration::from_secs(2), MSC_SD_RESP.wait()).await,
+        Ok(MscSdResponse::Ok(true))
+    )
+}
 pub static STORAGE_COMMANDS: Channel<CriticalSectionRawMutex, StorageCommand, 8> = Channel::new();
 pub static WEBUI_SD_RPC_GATE: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
 pub static WEBUI_SD_REQ_SEQ: AtomicU32 = AtomicU32::new(1);

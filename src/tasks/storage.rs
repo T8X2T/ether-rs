@@ -36,21 +36,23 @@ use crate::{
     sys::{
         bus::{
             APP_EVENTS, AppEvent, DUCKY_ABORT, DUCKY_STREAM, DuckyStreamMsg, IR_COMMANDS,
-            IrCommand, LED_CONFIG_READY, NFC_COMMANDS, NfcCommand, RF_COMMANDS, RfCommand,
-            SD_STATUS, STORAGE_COMMANDS, StorageCommand, TELEMETRY_SNAPSHOT,
-            TaggedWebUiSdRequest, TaggedWebUiSdResponse, UI_CONFIG_READY, USB_COMMANDS,
-            UsbCommand, WEBUI_SD_REQ, WEBUI_SD_RESP, WebUiSdRequest, WebUiSdResponse,
+            IrCommand, LED_CONFIG_READY, MSC_SD_REQ, MSC_SD_RESP, MscSdRequest, MscSdResponse,
+            NFC_COMMANDS, NfcCommand, RF_COMMANDS, RfCommand, SD_STATUS, STORAGE_COMMANDS,
+            StorageCommand, TELEMETRY_SNAPSHOT, TaggedWebUiSdRequest, TaggedWebUiSdResponse,
+            UI_CONFIG_READY, USB_COMMANDS, USB_MSC_ACTIVE, UsbCommand, WEBUI_SD_REQ, WEBUI_SD_RESP,
+            WebUiSdRequest, WebUiSdResponse, active_keymap,
         },
         staging::{
             DEVICE_CONFIG_STAGING, DIR_PAGE_STAGING, FILE_PREVIEW_STAGING, FILE_VIEWER_STAGING,
-            IR_RAW_STAGING, NFC_CUSTOM_KEYS, NFC_SAVE_STAGING, RF_TX_STAGING, SUB_SAVE_STAGING,
-            WEBUI_DIR_STAGING, WEBUI_SD_BUF,
+            IR_RAW_STAGING, MSC_SECTOR_BUF, NFC_CUSTOM_KEYS, NFC_SAVE_STAGING, RF_TX_STAGING,
+            SUB_SAVE_STAGING, WEBUI_DIR_STAGING, WEBUI_SD_BUF,
         },
     },
 };
 use core::fmt::Write as _;
+use core::sync::atomic::Ordering;
 use embassy_futures::{
-    select::{Either, select},
+    select::{Either, Either3, select, select3},
     yield_now,
 };
 use embassy_time::{Duration, Timer};
@@ -929,13 +931,27 @@ pub async fn storage_task(dev: SdCardDevice) {
     }
 
     loop {
-        let cmd = match select(STORAGE_COMMANDS.receive(), WEBUI_SD_REQ.receive()).await {
-            Either::First(c) => c,
-            Either::Second(req) => {
+        let cmd = match select3(
+            MSC_SD_REQ.receive(),
+            STORAGE_COMMANDS.receive(),
+            WEBUI_SD_REQ.receive(),
+        )
+        .await
+        {
+            Either3::First(msc_req) => {
+                handle_msc_sd_req(&mut storage, spi_bus, msc_req).await;
+                continue;
+            }
+            Either3::Second(c) => c,
+            Either3::Third(req) => {
                 handle_webui_sd_req(&mut storage, spi_bus, req).await;
                 continue;
             }
         };
+        if USB_MSC_ACTIVE.load(Ordering::Acquire) && !matches!(cmd, StorageCommand::MountRefresh) {
+            let _ = APP_EVENTS.try_send(AppEvent::SavedFile("SD LOCKED BY USB MSC"));
+            continue;
+        }
         match cmd {
             StorageCommand::MountRefresh => {
                 storage.mark_uninit();
@@ -1117,9 +1133,9 @@ pub async fn storage_task(dev: SdCardDevice) {
                 while DUCKY_STREAM.try_receive().is_ok() {}
                 let _ = USB_COMMANDS.try_send(UsbCommand::RunStream);
 
-                let mut parser = DuckyParser::new();
+                let mut parser = DuckyParser::with_layout(active_keymap());
                 let mut offset: u32 = 0;
-                let mut line_buf: String<160> = String::new();
+                let mut line_raw: Vec<u8, 160> = Vec::new();
                 let mut chunk = [0u8; 256];
                 let mut line_events: Vec<DuckyEvent, 64> = Vec::new();
                 let mut aborted = false;
@@ -1146,11 +1162,12 @@ pub async fn storage_task(dev: SdCardDevice) {
                     for &b in &chunk[..n] {
                         if b == b'\n' {
                             line_events.clear();
-                            if parser
-                                .parse_line_with(line_buf.as_str(), |ev| {
-                                    let _ = line_events.push(ev);
-                                })
-                                .is_ok()
+                            if let Ok(line_str) = core::str::from_utf8(line_raw.as_slice())
+                                && parser
+                                    .parse_line_with(line_str, |ev| {
+                                        let _ = line_events.push(ev);
+                                    })
+                                    .is_ok()
                             {
                                 for &ev in &line_events {
                                     match select(
@@ -1168,20 +1185,21 @@ pub async fn storage_task(dev: SdCardDevice) {
                                 }
                                 let _ = DUCKY_STREAM.try_send(DuckyStreamMsg::LineDone);
                             }
-                            line_buf.clear();
+                            line_raw.clear();
                         } else if b != b'\r' {
-                            let _ = line_buf.push(b as char);
+                            let _ = line_raw.push(b);
                         }
                     }
 
                     if eof {
-                        if !line_buf.is_empty() {
+                        if !line_raw.is_empty() {
                             line_events.clear();
-                            if parser
-                                .parse_line_with(line_buf.as_str(), |ev| {
-                                    let _ = line_events.push(ev);
-                                })
-                                .is_ok()
+                            if let Ok(line_str) = core::str::from_utf8(line_raw.as_slice())
+                                && parser
+                                    .parse_line_with(line_str, |ev| {
+                                        let _ = line_events.push(ev);
+                                    })
+                                    .is_ok()
                             {
                                 for &ev in &line_events {
                                     match select(
@@ -1449,12 +1467,71 @@ pub async fn storage_task(dev: SdCardDevice) {
     }
 }
 
+async fn handle_msc_sd_req(
+    storage: &mut StorageManager,
+    spi_bus: &'static SharedSpiBus,
+    req: MscSdRequest,
+) {
+    let resp = match req {
+        MscSdRequest::QueryBlocks => {
+            let blocks = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || storage.block_count())
+                .await
+                .unwrap_or(0);
+            MscSdResponse::Blocks(blocks)
+        }
+        MscSdRequest::ReadSector { lba } => {
+            let mut local = [0u8; 512];
+            let ok = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+                storage.read_raw_sector(lba, &mut local)
+            })
+            .await
+            .is_ok();
+            if ok {
+                let mut guard = MSC_SECTOR_BUF.lock().await;
+                guard.copy_from_slice(&local);
+            }
+            MscSdResponse::Ok(ok)
+        }
+        MscSdRequest::WriteSector { lba } => {
+            let mut local = [0u8; 512];
+            {
+                let guard = MSC_SECTOR_BUF.lock().await;
+                local.copy_from_slice(&*guard);
+            }
+            let ok = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+                storage.write_raw_sector(lba, &local)
+            })
+            .await
+            .is_ok();
+            MscSdResponse::Ok(ok)
+        }
+    };
+    MSC_SD_RESP.signal(resp);
+}
+
 async fn handle_webui_sd_req(
     storage: &mut StorageManager,
     spi_bus: &'static SharedSpiBus,
     tagged: TaggedWebUiSdRequest,
 ) {
     let req_id = tagged.req_id;
+    if USB_MSC_ACTIVE.load(Ordering::Acquire) {
+        let resp = match tagged.req {
+            WebUiSdRequest::ListDir { .. } => WebUiSdResponse::DirListed { ok: false },
+            WebUiSdRequest::FileLength { .. } => WebUiSdResponse::FileLength(None),
+            WebUiSdRequest::ReadChunk { .. } => WebUiSdResponse::ChunkRead {
+                len: 0,
+                eof: true,
+                ok: false,
+            },
+            WebUiSdRequest::NextAudioSeq => WebUiSdResponse::Seq(0),
+            WebUiSdRequest::WriteChunk { .. }
+            | WebUiSdRequest::DeleteEntry { .. }
+            | WebUiSdRequest::PatchWavHeader { .. } => WebUiSdResponse::Ok(false),
+        };
+        WEBUI_SD_RESP.signal(TaggedWebUiSdResponse { req_id, resp });
+        return;
+    }
     let resp = match tagged.req {
         WebUiSdRequest::ListDir { path } => {
             let res = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {

@@ -89,3 +89,4 @@ pub static NFC_CUSTOM_KEYS: Mutex<CriticalSectionRawMutex, Vec<[u8; 6], MAX_CUST
     Mutex::new(Vec::new());
 pub static WEBUI_SD_BUF: Mutex<CriticalSectionRawMutex, [u8; 512]> = Mutex::new([0u8; 512]);
 pub static WEBUI_DIR_STAGING: StagingSlot<DirPage> = StagingSlot::new();
+pub static MSC_SECTOR_BUF: Mutex<CriticalSectionRawMutex, [u8; 512]> = Mutex::new([0u8; 512]);

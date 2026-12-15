@@ -1,14 +1,89 @@
+use super::keymap::{self, KeySequence};
+use crate::storage::flipper_fs::KeymapLayout;
 use heapless::{String, Vec};
 
 pub type HidKeyboardReport = [u8; 8];
 
 pub const RELEASE_REPORT: HidKeyboardReport = [0; 8];
 
+pub const REPORT_ID_KEYBOARD: u8 = 1;
+pub const REPORT_ID_MOUSE: u8 = 2;
+pub const REPORT_ID_CONSUMER: u8 = 3;
+
+pub const MOUSE_BTN_LEFT: u8 = 0x01;
+pub const MOUSE_BTN_RIGHT: u8 = 0x02;
+pub const MOUSE_BTN_MIDDLE: u8 = 0x04;
+
+pub const CONSUMER_NEXT_TRACK: u16 = 0x00B5;
+pub const CONSUMER_PREV_TRACK: u16 = 0x00B6;
+pub const CONSUMER_PLAY_PAUSE: u16 = 0x00CD;
+pub const CONSUMER_MUTE: u16 = 0x00E2;
+pub const CONSUMER_VOL_UP: u16 = 0x00E9;
+pub const CONSUMER_VOL_DOWN: u16 = 0x00EA;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct HidMouseReport {
+    pub buttons: u8,
+    pub x: i8,
+    pub y: i8,
+    pub wheel: i8,
+}
+
+impl HidMouseReport {
+    pub const RELEASE: Self = Self {
+        buttons: 0,
+        x: 0,
+        y: 0,
+        wheel: 0,
+    };
+
+    pub const fn to_wire(self) -> [u8; 5] {
+        [
+            REPORT_ID_MOUSE,
+            self.buttons,
+            self.x as u8,
+            self.y as u8,
+            self.wheel as u8,
+        ]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct HidConsumerReport {
+    pub usage: u16,
+}
+
+impl HidConsumerReport {
+    pub const RELEASE: Self = Self { usage: 0 };
+
+    pub const fn to_wire(self) -> [u8; 3] {
+        let [lo, hi] = self.usage.to_le_bytes();
+        [REPORT_ID_CONSUMER, lo, hi]
+    }
+}
+
+pub const fn keyboard_report_to_wire(rep: &HidKeyboardReport) -> [u8; 9] {
+    [
+        REPORT_ID_KEYBOARD,
+        rep[0],
+        rep[1],
+        rep[2],
+        rep[3],
+        rep[4],
+        rep[5],
+        rep[6],
+        rep[7],
+    ]
+}
+
+/// Composite HID Report Descriptor combining Keyboard (ID 1), Mouse (ID 2), and Consumer Control (ID 3).
 #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
-pub const BOOT_KEYBOARD_REPORT_DESCRIPTOR: &[u8] = &[
+pub const COMPOSITE_HID_REPORT_DESCRIPTOR: &[u8] = &[
+    // --- Report ID 1: Keyboard (8-byte payload) ---
     0x05, 0x01, // Usage Page (Generic Desktop)
     0x09, 0x06, // Usage (Keyboard)
     0xA1, 0x01, // Collection (Application)
+    0x85, REPORT_ID_KEYBOARD, // Report ID (1)
     0x05, 0x07, //   Usage Page (Key Codes)
     0x19, 0xE0, //   Usage Minimum (224)
     0x29, 0xE7, //   Usage Maximum (231)
@@ -23,11 +98,53 @@ pub const BOOT_KEYBOARD_REPORT_DESCRIPTOR: &[u8] = &[
     0x95, 0x06, //   Report Count (6)
     0x75, 0x08, //   Report Size (8)
     0x15, 0x00, //   Logical Minimum (0)
-    0x25, 0x73, //   Logical Maximum (115, includes F13..F24)
+    0x25, 0x73, //   Logical Maximum (115, includes F13..F24 & ISO 0x64)
     0x05, 0x07, //   Usage Page (Key Codes)
     0x19, 0x00, //   Usage Minimum (0)
-    0x29, 0x73, //   Usage Maximum (115, includes F13..F24)
+    0x29, 0x73, //   Usage Maximum (115)
     0x81, 0x00, //   Input (Data, Array) - 6 keycodes
+    0xC0, // End Collection
+    // --- Report ID 2: Mouse (4-byte payload: buttons, rel X, rel Y, wheel) ---
+    0x05, 0x01, // Usage Page (Generic Desktop)
+    0x09, 0x02, // Usage (Mouse)
+    0xA1, 0x01, // Collection (Application)
+    0x85, REPORT_ID_MOUSE, // Report ID (2)
+    0x09, 0x01, //   Usage (Pointer)
+    0xA1, 0x00, //   Collection (Physical)
+    0x05, 0x09, //     Usage Page (Button)
+    0x19, 0x01, //     Usage Minimum (Button 1)
+    0x29, 0x03, //     Usage Maximum (Button 3)
+    0x15, 0x00, //     Logical Minimum (0)
+    0x25, 0x01, //     Logical Maximum (1)
+    0x95, 0x03, //     Report Count (3)
+    0x75, 0x01, //     Report Size (1)
+    0x81, 0x02, //     Input (Data, Variable, Absolute)
+    0x95, 0x01, //     Report Count (1)
+    0x75, 0x05, //     Report Size (5)
+    0x81, 0x01, //     Input (Constant) - 5-bit padding
+    0x05, 0x01, //     Usage Page (Generic Desktop)
+    0x09, 0x30, //     Usage (X)
+    0x09, 0x31, //     Usage (Y)
+    0x09, 0x38, //     Usage (Wheel)
+    0x15, 0x81, //     Logical Minimum (-127)
+    0x25, 0x7F, //     Logical Maximum (127)
+    0x75, 0x08, //     Report Size (8)
+    0x95, 0x03, //     Report Count (3)
+    0x81, 0x06, //     Input (Data, Variable, Relative)
+    0xC0, //   End Collection
+    0xC0, // End Collection
+    // --- Report ID 3: Consumer Control (2-byte 16-bit usage code) ---
+    0x05, 0x0C, // Usage Page (Consumer)
+    0x09, 0x01, // Usage (Consumer Control)
+    0xA1, 0x01, // Collection (Application)
+    0x85, REPORT_ID_CONSUMER, // Report ID (3)
+    0x15, 0x00, //   Logical Minimum (0)
+    0x26, 0xFF, 0x03, // Logical Maximum (0x03FF)
+    0x19, 0x00, //   Usage Minimum (0x0000)
+    0x2A, 0xFF, 0x03, // Usage Maximum (0x03FF)
+    0x75, 0x10, //   Report Size (16)
+    0x95, 0x01, //   Report Count (1)
+    0x81, 0x00, //   Input (Data, Array)
     0xC0, // End Collection
 ];
 
@@ -64,6 +181,8 @@ pub const KEY_F13: u8 = 0x68;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DuckyEvent {
     Report(HidKeyboardReport),
+    Mouse(HidMouseReport),
+    Consumer(HidConsumerReport),
     DelayMs(u32),
 }
 
@@ -90,51 +209,18 @@ enum LastAction {
         modifiers: u8,
         keys: [u8; 6],
     },
+    MouseMove {
+        x: i8,
+        y: i8,
+        wheel: i8,
+    },
+    MouseClick(u8),
+    Consumer(u16),
 }
 
+#[allow(dead_code)]
 pub fn ascii_to_hid(byte: u8) -> Option<(u8, u8)> {
-    match byte {
-        b'a'..=b'z' => Some((0, 0x04 + (byte - b'a'))),
-        b'A'..=b'Z' => Some((MOD_LSHIFT, 0x04 + (byte - b'A'))),
-        b'1'..=b'9' => Some((0, 0x1E + (byte - b'1'))),
-        b'0' => Some((0, 0x27)),
-        b'\n' => Some((0, KEY_ENTER)),
-        b'\t' => Some((0, KEY_TAB)),
-        b' ' => Some((0, KEY_SPACE)),
-        b'!' => Some((MOD_LSHIFT, 0x1E)),
-        b'@' => Some((MOD_LSHIFT, 0x1F)),
-        b'#' => Some((MOD_LSHIFT, 0x20)),
-        b'$' => Some((MOD_LSHIFT, 0x21)),
-        b'%' => Some((MOD_LSHIFT, 0x22)),
-        b'^' => Some((MOD_LSHIFT, 0x23)),
-        b'&' => Some((MOD_LSHIFT, 0x24)),
-        b'*' => Some((MOD_LSHIFT, 0x25)),
-        b'(' => Some((MOD_LSHIFT, 0x26)),
-        b')' => Some((MOD_LSHIFT, 0x27)),
-        b'-' => Some((0, 0x2D)),
-        b'_' => Some((MOD_LSHIFT, 0x2D)),
-        b'=' => Some((0, 0x2E)),
-        b'+' => Some((MOD_LSHIFT, 0x2E)),
-        b'[' => Some((0, 0x2F)),
-        b'{' => Some((MOD_LSHIFT, 0x2F)),
-        b']' => Some((0, 0x30)),
-        b'}' => Some((MOD_LSHIFT, 0x30)),
-        b'\\' => Some((0, 0x31)),
-        b'|' => Some((MOD_LSHIFT, 0x31)),
-        b';' => Some((0, 0x33)),
-        b':' => Some((MOD_LSHIFT, 0x33)),
-        b'\'' => Some((0, 0x34)),
-        b'"' => Some((MOD_LSHIFT, 0x34)),
-        b'`' => Some((0, 0x35)),
-        b'~' => Some((MOD_LSHIFT, 0x35)),
-        b',' => Some((0, 0x36)),
-        b'<' => Some((MOD_LSHIFT, 0x36)),
-        b'.' => Some((0, 0x37)),
-        b'>' => Some((MOD_LSHIFT, 0x37)),
-        b'/' => Some((0, 0x38)),
-        b'?' => Some((MOD_LSHIFT, 0x38)),
-        _ => None,
-    }
+    keymap::ascii_to_hid_us(byte)
 }
 
 pub fn named_key_to_hid(token: &str) -> Option<(u8, u8)> {
@@ -224,6 +310,7 @@ fn digit_to_keypad_hid(b: u8) -> Option<u8> {
 const MAX_DEFINES: usize = 8;
 
 pub struct DuckyParser {
+    layout: KeymapLayout,
     default_delay_ms: u32,
     last_action: Option<LastAction>,
     defines: Vec<(String<16>, String<48>), MAX_DEFINES>,
@@ -237,11 +324,21 @@ impl Default for DuckyParser {
 
 impl DuckyParser {
     pub const fn new() -> Self {
+        Self::with_layout(KeymapLayout::Us)
+    }
+
+    pub const fn with_layout(layout: KeymapLayout) -> Self {
         Self {
+            layout,
             default_delay_ms: 0,
             last_action: None,
             defines: Vec::new(),
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_layout(&mut self, layout: KeymapLayout) {
+        self.layout = layout;
     }
 
     fn expand_defines(&self, input: &str, out: &mut String<160>) {
@@ -348,7 +445,7 @@ impl DuckyParser {
         if cmd.eq_ignore_ascii_case("DELAY") {
             let ms = arg.trim().parse::<u32>().map_err(|_| DuckyError::InvalidDelay)?;
             let action = LastAction::Delay(ms);
-            Self::emit_action(&action, self.default_delay_ms, &mut emit);
+            Self::emit_action(&action, self.layout, self.default_delay_ms, &mut emit);
             self.last_action = Some(action);
             return Ok(());
         }
@@ -366,7 +463,7 @@ impl DuckyParser {
                 newline: false,
                 char_delay_ms,
             };
-            Self::emit_action(&action, self.default_delay_ms, &mut emit);
+            Self::emit_action(&action, self.layout, self.default_delay_ms, &mut emit);
             self.last_action = Some(action);
             return Ok(());
         }
@@ -379,7 +476,7 @@ impl DuckyParser {
                 newline: cmd.eq_ignore_ascii_case("STRINGLN"),
                 char_delay_ms: 0,
             };
-            Self::emit_action(&action, self.default_delay_ms, &mut emit);
+            Self::emit_action(&action, self.layout, self.default_delay_ms, &mut emit);
             self.last_action = Some(action);
             return Ok(());
         }
@@ -392,7 +489,54 @@ impl DuckyParser {
             let mut code: String<8> = String::new();
             code.push_str(digits).map_err(|_| DuckyError::TextTooLong)?;
             let action = LastAction::AltCode(code);
-            Self::emit_action(&action, self.default_delay_ms, &mut emit);
+            Self::emit_action(&action, self.layout, self.default_delay_ms, &mut emit);
+            self.last_action = Some(action);
+            return Ok(());
+        }
+
+        if cmd.eq_ignore_ascii_case("MOUSE_MOVE") {
+            let mut it = arg.split_ascii_whitespace();
+            let x = it
+                .next()
+                .and_then(|v| v.parse::<i16>().ok())
+                .ok_or(DuckyError::UnknownCommand)?
+                .clamp(-127, 127) as i8;
+            let y = it
+                .next()
+                .and_then(|v| v.parse::<i16>().ok())
+                .ok_or(DuckyError::UnknownCommand)?
+                .clamp(-127, 127) as i8;
+            let wheel = it
+                .next()
+                .and_then(|v| v.parse::<i16>().ok())
+                .unwrap_or(0)
+                .clamp(-127, 127) as i8;
+            let action = LastAction::MouseMove { x, y, wheel };
+            Self::emit_action(&action, self.layout, self.default_delay_ms, &mut emit);
+            self.last_action = Some(action);
+            return Ok(());
+        }
+
+        if cmd.eq_ignore_ascii_case("MOUSE_CLICK") {
+            let tok = arg.trim();
+            let btn = if tok.is_empty() || tok.eq_ignore_ascii_case("LEFT") {
+                MOUSE_BTN_LEFT
+            } else if tok.eq_ignore_ascii_case("RIGHT") {
+                MOUSE_BTN_RIGHT
+            } else if tok.eq_ignore_ascii_case("MIDDLE") || tok.eq_ignore_ascii_case("MID") {
+                MOUSE_BTN_MIDDLE
+            } else {
+                return Err(DuckyError::UnknownCommand);
+            };
+            let action = LastAction::MouseClick(btn);
+            Self::emit_action(&action, self.layout, self.default_delay_ms, &mut emit);
+            self.last_action = Some(action);
+            return Ok(());
+        }
+
+        if let Some(usage) = parse_media_command(cmd) {
+            let action = LastAction::Consumer(usage);
+            Self::emit_action(&action, self.layout, self.default_delay_ms, &mut emit);
             self.last_action = Some(action);
             return Ok(());
         }
@@ -414,13 +558,13 @@ impl DuckyParser {
                 .as_ref()
                 .ok_or(DuckyError::RepeatWithoutAction)?;
             for _ in 0..count {
-                Self::emit_action(action, self.default_delay_ms, &mut emit);
+                Self::emit_action(action, self.layout, self.default_delay_ms, &mut emit);
             }
             return Ok(());
         }
 
         let action = Self::parse_combo_line(expanded.as_str())?;
-        Self::emit_action(&action, self.default_delay_ms, &mut emit);
+        Self::emit_action(&action, self.layout, self.default_delay_ms, &mut emit);
         self.last_action = Some(action);
         Ok(())
     }
@@ -453,6 +597,7 @@ impl DuckyParser {
 
     fn emit_action<F: FnMut(DuckyEvent)>(
         action: &LastAction,
+        layout: KeymapLayout,
         default_delay_ms: u32,
         emit: &mut F,
     ) {
@@ -468,10 +613,20 @@ impl DuckyParser {
                 newline,
                 char_delay_ms,
             } => {
-                for &b in text.as_bytes() {
-                    if let Some((mods, key)) = ascii_to_hid(b) {
-                        emit(DuckyEvent::Report([mods, 0, key, 0, 0, 0, 0, 0]));
-                        emit(DuckyEvent::Report(RELEASE_REPORT));
+                for ch in text.chars() {
+                    if let Some(seq) = keymap::char_to_hid(layout, ch) {
+                        match seq {
+                            KeySequence::Single(ks) => {
+                                emit(DuckyEvent::Report([ks.mods, 0, ks.key, 0, 0, 0, 0, 0]));
+                                emit(DuckyEvent::Report(RELEASE_REPORT));
+                            }
+                            KeySequence::DeadKey(k1, k2) => {
+                                emit(DuckyEvent::Report([k1.mods, 0, k1.key, 0, 0, 0, 0, 0]));
+                                emit(DuckyEvent::Report(RELEASE_REPORT));
+                                emit(DuckyEvent::Report([k2.mods, 0, k2.key, 0, 0, 0, 0, 0]));
+                                emit(DuckyEvent::Report(RELEASE_REPORT));
+                            }
+                        }
                         if *char_delay_ms > 0 {
                             emit(DuckyEvent::DelayMs(*char_delay_ms));
                         }
@@ -509,7 +664,55 @@ impl DuckyParser {
                     emit(DuckyEvent::DelayMs(default_delay_ms));
                 }
             }
+            LastAction::MouseMove { x, y, wheel } => {
+                emit(DuckyEvent::Mouse(HidMouseReport {
+                    buttons: 0,
+                    x: *x,
+                    y: *y,
+                    wheel: *wheel,
+                }));
+                if default_delay_ms > 0 {
+                    emit(DuckyEvent::DelayMs(default_delay_ms));
+                }
+            }
+            LastAction::MouseClick(btn) => {
+                emit(DuckyEvent::Mouse(HidMouseReport {
+                    buttons: *btn,
+                    x: 0,
+                    y: 0,
+                    wheel: 0,
+                }));
+                emit(DuckyEvent::Mouse(HidMouseReport::RELEASE));
+                if default_delay_ms > 0 {
+                    emit(DuckyEvent::DelayMs(default_delay_ms));
+                }
+            }
+            LastAction::Consumer(usage) => {
+                emit(DuckyEvent::Consumer(HidConsumerReport { usage: *usage }));
+                emit(DuckyEvent::Consumer(HidConsumerReport::RELEASE));
+                if default_delay_ms > 0 {
+                    emit(DuckyEvent::DelayMs(default_delay_ms));
+                }
+            }
         }
+    }
+}
+
+fn parse_media_command(cmd: &str) -> Option<u16> {
+    if cmd.eq_ignore_ascii_case("MEDIA_PLAY") || cmd.eq_ignore_ascii_case("MEDIA_PLAY_PAUSE") {
+        Some(CONSUMER_PLAY_PAUSE)
+    } else if cmd.eq_ignore_ascii_case("MEDIA_VOL_UP") {
+        Some(CONSUMER_VOL_UP)
+    } else if cmd.eq_ignore_ascii_case("MEDIA_VOL_DOWN") {
+        Some(CONSUMER_VOL_DOWN)
+    } else if cmd.eq_ignore_ascii_case("MEDIA_MUTE") {
+        Some(CONSUMER_MUTE)
+    } else if cmd.eq_ignore_ascii_case("MEDIA_NEXT") {
+        Some(CONSUMER_NEXT_TRACK)
+    } else if cmd.eq_ignore_ascii_case("MEDIA_PREV") {
+        Some(CONSUMER_PREV_TRACK)
+    } else {
+        None
     }
 }
 
@@ -659,5 +862,93 @@ F24
             DuckyEvent::Report(RELEASE_REPORT),
         ];
         assert_eq!(events.as_slice(), &expected);
+    }
+
+    #[test]
+    fn ducky_mouse_consumer_and_wire_serialization() {
+        let script = "\
+MOUSE_MOVE 20 -15 2
+MOUSE_CLICK RIGHT
+MEDIA_PLAY
+MEDIA_VOL_UP
+MEDIA_VOL_DOWN
+";
+        let mut parser = DuckyParser::new();
+        let mut events: Vec<DuckyEvent, 32> = Vec::new();
+        parser.parse_script(script, &mut events).unwrap();
+
+        let expected = [
+            DuckyEvent::Mouse(HidMouseReport {
+                buttons: 0,
+                x: 20,
+                y: -15,
+                wheel: 2,
+            }),
+            DuckyEvent::Mouse(HidMouseReport {
+                buttons: MOUSE_BTN_RIGHT,
+                x: 0,
+                y: 0,
+                wheel: 0,
+            }),
+            DuckyEvent::Mouse(HidMouseReport::RELEASE),
+            DuckyEvent::Consumer(HidConsumerReport {
+                usage: CONSUMER_PLAY_PAUSE,
+            }),
+            DuckyEvent::Consumer(HidConsumerReport::RELEASE),
+            DuckyEvent::Consumer(HidConsumerReport {
+                usage: CONSUMER_VOL_UP,
+            }),
+            DuckyEvent::Consumer(HidConsumerReport::RELEASE),
+            DuckyEvent::Consumer(HidConsumerReport {
+                usage: CONSUMER_VOL_DOWN,
+            }),
+            DuckyEvent::Consumer(HidConsumerReport::RELEASE),
+        ];
+        assert_eq!(events.as_slice(), &expected);
+
+        assert_eq!(
+            HidMouseReport {
+                buttons: MOUSE_BTN_LEFT,
+                x: -10,
+                y: 12,
+                wheel: -1,
+            }
+            .to_wire(),
+            [REPORT_ID_MOUSE, 0x01, 0xF6, 0x0C, 0xFF]
+        );
+        assert_eq!(
+            HidConsumerReport {
+                usage: CONSUMER_VOL_UP
+            }
+            .to_wire(),
+            [REPORT_ID_CONSUMER, 0xE9, 0x00]
+        );
+        assert_eq!(
+            keyboard_report_to_wire(&[MOD_LSHIFT, 0, 0x04, 0, 0, 0, 0, 0]),
+            [REPORT_ID_KEYBOARD, MOD_LSHIFT, 0, 0x04, 0, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn ducky_parser_uses_active_international_keymap() {
+        let mut tr = DuckyParser::with_layout(KeymapLayout::Tr);
+        let mut evs: Vec<DuckyEvent, 32> = Vec::new();
+        tr.parse_line("STRING @ş^", &mut evs).unwrap();
+        assert_eq!(
+            evs.as_slice(),
+            &[
+                // '@' -> AltGr + Q (0x14)
+                DuckyEvent::Report([keymap::MOD_RALT, 0, 0x14, 0, 0, 0, 0, 0]),
+                DuckyEvent::Report(RELEASE_REPORT),
+                // 'ş' -> 0x33
+                DuckyEvent::Report([0, 0, 0x33, 0, 0, 0, 0, 0]),
+                DuckyEvent::Report(RELEASE_REPORT),
+                // '^' -> dead key Shift+3 (0x20) + Space (0x2C)
+                DuckyEvent::Report([MOD_LSHIFT, 0, 0x20, 0, 0, 0, 0, 0]),
+                DuckyEvent::Report(RELEASE_REPORT),
+                DuckyEvent::Report([0, 0, KEY_SPACE, 0, 0, 0, 0, 0]),
+                DuckyEvent::Report(RELEASE_REPORT),
+            ]
+        );
     }
 }

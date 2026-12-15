@@ -1,4 +1,7 @@
-use super::ducky::BOOT_KEYBOARD_REPORT_DESCRIPTOR;
+use super::{
+    ducky::COMPOSITE_HID_REPORT_DESCRIPTOR,
+    msc::{MscClass, MscState},
+};
 use crate::hal::board::UsbOtgResources;
 use embassy_usb::{
     Builder, Config as UsbConfig, UsbDevice,
@@ -11,26 +14,28 @@ use esp_hal::otg_fs::{
 use static_cell::StaticCell;
 
 static EP_OUT_BUF: StaticCell<[u8; 256]> = StaticCell::new();
-static CONFIG_DESCRIPTOR: StaticCell<[u8; 128]> = StaticCell::new();
+static CONFIG_DESCRIPTOR: StaticCell<[u8; 192]> = StaticCell::new();
 static BOS_DESCRIPTOR: StaticCell<[u8; 64]> = StaticCell::new();
 static CONTROL_BUF: StaticCell<[u8; 64]> = StaticCell::new();
 static HID_STATE: StaticCell<HidState<'static>> = StaticCell::new();
+static MSC_STATE: StaticCell<MscState> = StaticCell::new();
 
-pub struct UsbHidKeyboard<'d> {
+pub struct UsbCompositeDevice<'d> {
     pub device: UsbDevice<'d, OtgDriver<'d>>,
-    pub writer: HidWriter<'d, OtgDriver<'d>, 8>,
+    pub hid_writer: HidWriter<'d, OtgDriver<'d>, 16>,
+    pub msc: MscClass<'d, OtgDriver<'d>>,
 }
 
-pub fn init_usb_hid(res: UsbOtgResources) -> UsbHidKeyboard<'static> {
+pub fn init_usb_composite(res: UsbOtgResources) -> UsbCompositeDevice<'static> {
     let ep_out_buffer = EP_OUT_BUF.init([0; 256]);
     let usb = Usb::new(res.usb0, res.dp, res.dm);
     let driver = OtgDriver::new(usb, ep_out_buffer, OtgConfig::default());
 
-    let mut usb_cfg = UsbConfig::new(0x16C0, 0x27DB);
+    let mut usb_cfg = UsbConfig::new(0x16C0, 0x27DC);
     usb_cfg.manufacturer = Some("Ether-RS");
-    usb_cfg.product = Some("T-Embed HID Keyboard");
-    usb_cfg.serial_number = Some("ETHERS3HID01");
-    usb_cfg.max_power = 100;
+    usb_cfg.product = Some("T-Embed HID + SD MSC");
+    usb_cfg.serial_number = Some("ETHERS3USB02");
+    usb_cfg.max_power = 250;
     usb_cfg.max_packet_size_0 = 64;
     usb_cfg.composite_with_iads = false;
     usb_cfg.device_class = 0x00;
@@ -40,22 +45,30 @@ pub fn init_usb_hid(res: UsbOtgResources) -> UsbHidKeyboard<'static> {
     let mut builder = Builder::new(
         driver,
         usb_cfg,
-        CONFIG_DESCRIPTOR.init([0; 128]),
+        CONFIG_DESCRIPTOR.init([0; 192]),
         BOS_DESCRIPTOR.init([0; 64]),
         &mut [],
         CONTROL_BUF.init([0; 64]),
     );
 
     let hid_cfg = HidConfig {
-        report_descriptor: BOOT_KEYBOARD_REPORT_DESCRIPTOR,
+        report_descriptor: COMPOSITE_HID_REPORT_DESCRIPTOR,
         request_handler: None,
         poll_ms: 10,
-        max_packet_size: 8,
+        max_packet_size: 16,
     };
 
-    let state = HID_STATE.init(HidState::new());
-    let writer = HidWriter::new(&mut builder, state, hid_cfg);
+    let hid_state = HID_STATE.init(HidState::new());
+    let hid_writer = HidWriter::new(&mut builder, hid_state, hid_cfg);
+
+    let msc_state = MSC_STATE.init(MscState::new());
+    let msc = MscClass::new(&mut builder, msc_state);
+
     let device = builder.build();
 
-    UsbHidKeyboard { device, writer }
+    UsbCompositeDevice {
+        device,
+        hid_writer,
+        msc,
+    }
 }

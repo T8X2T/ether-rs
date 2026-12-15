@@ -6,7 +6,7 @@ use core::fmt::Write;
 use crate::modules::{
     audio::rtttl::BUILTIN_RTTTLS,
     ble::advert::BleScanTable,
-    ir::protocols::IrFrame,
+    ir::{protocols::IrFrame, rmt_ir::IrPinMode, universal::IrUniversalCategory},
     nfc::protocols::NfcDeviceType,
     rf::{
         cc1101::{ModulationProfile, band_for_freq},
@@ -59,6 +59,7 @@ pub enum ActiveView {
     SubGhzCustomTx,
     IrLive,
     IrTvBGone,
+    IrUniversal,
     NfcLive,
     NfcInspector,
     WifiScan,
@@ -68,6 +69,8 @@ pub enum ActiveView {
     BleLive { advert_mode: bool },
     BleDetail,
     UsbDucky,
+    UsbRemote,
+    UsbMsc,
     AudioPlayer,
     AudioMic,
     FileBrowser(EtherFolder),
@@ -242,6 +245,14 @@ pub struct DashboardState {
     pub tvbgone_total: u8,
     pub tvbgone_proto: &'static str,
     pub tvbgone_running: bool,
+    pub ir_pin_mode: IrPinMode,
+    pub ir_univ_category: IrUniversalCategory,
+    pub ir_univ_selected: usize,
+    pub ir_univ_sweeping: bool,
+    pub ir_univ_sent: u8,
+    pub ir_univ_total: u8,
+    pub ir_univ_brand: &'static str,
+    pub ir_univ_action: &'static str,
     pub last_nfc_type: Option<NfcDeviceType>,
     pub last_nfc_uid: Vec<u8, 10>,
     pub last_nfc_atqa: [u8; 2],
@@ -277,6 +288,11 @@ pub struct DashboardState {
     pub ducky_reports_sent: u32,
     pub ducky_lines: u16,
     pub ducky_running: bool,
+    pub usb_remote_selected: usize,
+    pub usb_jiggler_on: bool,
+    pub usb_msc_mounted: bool,
+    pub usb_msc_reads: u32,
+    pub usb_msc_writes: u32,
     pub dir_path: String<128>,
     pub dir_page: DirPage,
     pub dir_selected: usize,
@@ -367,6 +383,14 @@ impl DashboardState {
             tvbgone_total: 0,
             tvbgone_proto: "Ready",
             tvbgone_running: false,
+            ir_pin_mode: IrPinMode::Onboard,
+            ir_univ_category: IrUniversalCategory::Tv,
+            ir_univ_selected: 0,
+            ir_univ_sweeping: false,
+            ir_univ_sent: 0,
+            ir_univ_total: 0,
+            ir_univ_brand: "Ready",
+            ir_univ_action: "",
             last_nfc_type: None,
             last_nfc_uid: Vec::new(),
             last_nfc_atqa: [0; 2],
@@ -402,6 +426,11 @@ impl DashboardState {
             ducky_reports_sent: 0,
             ducky_lines: 0,
             ducky_running: false,
+            usb_remote_selected: 0,
+            usb_jiggler_on: false,
+            usb_msc_mounted: false,
+            usb_msc_reads: 0,
+            usb_msc_writes: 0,
             dir_path: {
                 let mut p = String::new();
                 let _ = p.push('/');
@@ -621,6 +650,16 @@ impl DashboardState {
                 wrap_index(&mut self.audio_selected, BUILTIN_RTTTLS.len() + 2, delta);
                 self.dirty_body = true;
             }
+            ActiveView::IrUniversal => {
+                // Row 0 = Category cycle, Row 1 = Auto-Sweep All, Rows 2.. = individual brand/action codes
+                let total = self.ir_univ_category.codes().len() + 2;
+                wrap_index(&mut self.ir_univ_selected, total, delta);
+                self.dirty_body = true;
+            }
+            ActiveView::UsbRemote => {
+                wrap_index(&mut self.usb_remote_selected, 9, delta);
+                self.dirty_body = true;
+            }
             ActiveView::FilePreview if self.file_preview.ir_signals.len() > 1 => {
                 wrap_index(
                     &mut self.ir_signal_selected,
@@ -783,6 +822,24 @@ impl DashboardState {
                 self.dirty_body = true;
                 Some(entry.action)
             }
+            MenuAction::IrUniversal => {
+                self.active_view = ActiveView::IrUniversal;
+                self.active_title = "IR Universal";
+                self.ir_univ_selected = 0;
+                self.ir_univ_sweeping = false;
+                self.ir_univ_sent = 0;
+                self.ir_univ_total = self.ir_univ_category.codes().len() as u8;
+                self.ir_univ_brand = "Ready";
+                self.ir_univ_action = "";
+                self.dirty_status = true;
+                self.dirty_body = true;
+                Some(entry.action)
+            }
+            MenuAction::IrCyclePins => {
+                self.ir_pin_mode = self.ir_pin_mode.next();
+                self.dirty_body = true;
+                Some(entry.action)
+            }
             MenuAction::IrSaved => {
                 self.enter_file_browser(
                     EtherFolder::Infrared,
@@ -936,6 +993,24 @@ impl DashboardState {
             }
             MenuAction::UsbQuickTest => {
                 self.enter_ducky_view("QUICK_TEST.TXT");
+                Some(entry.action)
+            }
+            MenuAction::UsbRemote => {
+                self.active_view = ActiveView::UsbRemote;
+                self.active_title = "USB Remote";
+                self.usb_remote_selected = 0;
+                self.dirty_status = true;
+                self.dirty_body = true;
+                Some(entry.action)
+            }
+            MenuAction::UsbMsc => {
+                self.active_view = ActiveView::UsbMsc;
+                self.active_title = "USB SD (MSC)";
+                self.usb_msc_mounted = true;
+                self.usb_msc_reads = 0;
+                self.usb_msc_writes = 0;
+                self.dirty_status = true;
+                self.dirty_body = true;
                 Some(entry.action)
             }
             MenuAction::FilesRoot => {
@@ -1632,6 +1707,8 @@ impl DashboardState {
                             | MenuAction::ConfigOtgBoost
                             | MenuAction::ConfigLedColor
                             | MenuAction::ConfigLedBrightness
+                            | MenuAction::ConfigKeymap
+                            | MenuAction::IrCyclePins
                             | MenuAction::SubGhzCycleFreq
                             | MenuAction::WifiToggleHopMode
                     ) {
@@ -1653,6 +1730,12 @@ impl DashboardState {
                             }
                             MenuAction::ConfigLedBrightness => {
                                 let _ = badge.push_str(self.led_brightness.label());
+                            }
+                            MenuAction::ConfigKeymap => {
+                                let _ = badge.push_str(self.keymap.label());
+                            }
+                            MenuAction::IrCyclePins => {
+                                let _ = badge.push_str(self.ir_pin_mode.short_pins());
                             }
                             MenuAction::SubGhzCycleFreq => {
                                 let mhz_int = self.freq_mhz as u32;
@@ -1978,8 +2061,98 @@ impl DashboardState {
                     let _ = Text::new("[SEL: Replay  HOLD: Save .ir]", Point::new(14, 118), text_sec)
                         .draw(display);
                 } else {
-                    let _ = Text::new("Listening IR (GPIO1)...", Point::new(14, 60), text_pri)
+                    let mut wait_lbl: String<40> = String::new();
+                    let _ = write!(wait_lbl, "Listening IR ({})...", self.ir_pin_mode.short_pins());
+                    let _ = Text::new(&wait_lbl, Point::new(14, 60), text_pri).draw(display);
+                }
+            }
+            ActiveView::IrUniversal => {
+                let codes = self.ir_univ_category.codes();
+                let mut hdr: String<48> = String::new();
+                let _ = write!(
+                    hdr,
+                    "Cat: {} ({} codes)  [{}]",
+                    self.ir_univ_category.label(),
+                    codes.len(),
+                    self.ir_pin_mode.short_pins()
+                );
+                let _ = Text::new(&hdr, Point::new(8, 35), text_pri).draw(display);
+
+                if self.ir_univ_sweeping {
+                    let mut prog: String<48> = String::new();
+                    let _ = write!(
+                        prog,
+                        "Sweeping {}/{}: {} {}",
+                        self.ir_univ_sent,
+                        self.ir_univ_total,
+                        self.ir_univ_brand,
+                        self.ir_univ_action
+                    );
+                    let _ = Text::new(&prog, Point::new(10, 62), text_chg).draw(display);
+
+                    let _ = Rectangle::new(Point::new(10, 82), Size::new(300, 18))
+                        .into_styled(PrimitiveStyle::with_stroke(dim, 1))
                         .draw(display);
+                    let total = self.ir_univ_total.max(1) as u32;
+                    let fill_w = ((self.ir_univ_sent as u32) * 296) / total;
+                    if fill_w > 0 {
+                        let _ = Rectangle::new(Point::new(12, 84), Size::new(fill_w.min(296), 14))
+                            .into_styled(PrimitiveStyle::with_fill(pri))
+                            .draw(display);
+                    }
+                    let _ = Text::new("[BACK: Abort Sweep]", Point::new(10, 154), text_warn)
+                        .draw(display);
+                } else {
+                    const ROWS: usize = 5;
+                    let total_items = codes.len() + 2;
+                    let start = if self.ir_univ_selected >= ROWS {
+                        self.ir_univ_selected + 1 - ROWS
+                    } else {
+                        0
+                    };
+                    for idx in start..(start + ROWS).min(total_items) {
+                        let y = 52 + ((idx - start) as i32) * 19;
+                        let rect = Rectangle::new(Point::new(8, y - 12), Size::new(304, 17));
+                        let st = if idx == self.ir_univ_selected {
+                            let _ = rect
+                                .into_styled(PrimitiveStyle::with_fill(pri))
+                                .draw(display);
+                            text_sel
+                        } else {
+                            text_sec
+                        };
+                        let mut line: String<48> = String::new();
+                        if idx == 0 {
+                            let _ = write!(
+                                line,
+                                "Category: {}  [SEL: Switch]",
+                                self.ir_univ_category.label()
+                            );
+                        } else if idx == 1 {
+                            let _ = write!(
+                                line,
+                                ">> AUTO SWEEP ALL {} ({} codes)",
+                                self.ir_univ_category.short_label(),
+                                codes.len()
+                            );
+                        } else {
+                            let entry = &codes[idx - 2];
+                            let _ = write!(
+                                line,
+                                "{:<10} {:<11} ({})",
+                                entry.brand,
+                                entry.action,
+                                entry.frame.protocol.flipper_name()
+                            );
+                        }
+                        let _ = Text::new(&line, Point::new(12, y), st).draw(display);
+                    }
+                    let _ = Text::new(
+                        "[ENC:Pick  SEL:TX/Cat  HOLD:Sweep]",
+                        Point::new(8, 158),
+                        text_chg,
+                    )
+                    .draw(display);
                 }
             }
             ActiveView::NfcLive => {
@@ -2602,7 +2775,7 @@ impl DashboardState {
                 let mut l1: String<48> = String::new();
                 let mut l2: String<40> = String::new();
                 let mut l3: String<40> = String::new();
-                let _ = write!(l1, "Script: {}", self.ducky_script_name);
+                let _ = write!(l1, "Script: {} [{}]", self.ducky_script_name, self.keymap.label());
                 let _ = write!(
                     l2,
                     "State : {}",
@@ -2618,6 +2791,103 @@ impl DashboardState {
                 let _ = Text::new(&l3, Point::new(14, 96), text_sec).draw(display);
                 let _ = Text::new("[SEL: Re-Run  BACK: Menu]", Point::new(14, 134), text_sec)
                     .draw(display);
+            }
+            ActiveView::UsbRemote => {
+                const REMOTE_ITEMS: [&str; 9] = [
+                    "Mouse Jiggler",
+                    "Mouse Left Click",
+                    "Mouse Right Click",
+                    "Media: Volume +",
+                    "Media: Volume -",
+                    "Media: Mute",
+                    "Media: Play / Pause",
+                    "Media: Next Track",
+                    "Media: Prev Track",
+                ];
+                let mut hdr: String<48> = String::new();
+                let _ = write!(
+                    hdr,
+                    "USB HID Remote  Jiggler: {}",
+                    if self.usb_jiggler_on { "ON" } else { "OFF" }
+                );
+                let _ = Text::new(&hdr, Point::new(10, 35), text_pri).draw(display);
+
+                const ROWS: usize = 5;
+                let start = if self.usb_remote_selected >= ROWS {
+                    self.usb_remote_selected + 1 - ROWS
+                } else {
+                    0
+                };
+                for idx in start..(start + ROWS).min(REMOTE_ITEMS.len()) {
+                    let y = 52 + ((idx - start) as i32) * 19;
+                    let rect = Rectangle::new(Point::new(8, y - 12), Size::new(304, 17));
+                    let st = if idx == self.usb_remote_selected {
+                        let _ = rect
+                            .into_styled(PrimitiveStyle::with_fill(pri))
+                            .draw(display);
+                        text_sel
+                    } else {
+                        text_sec
+                    };
+                    let mut line: String<44> = String::new();
+                    if idx == 0 {
+                        let _ = write!(
+                            line,
+                            "Mouse Jiggler (+/-4px/4s): {}",
+                            if self.usb_jiggler_on { "ON" } else { "OFF" }
+                        );
+                    } else {
+                        let _ = line.push_str(REMOTE_ITEMS[idx]);
+                    }
+                    let _ = Text::new(&line, Point::new(14, y), st).draw(display);
+                }
+                let _ = Text::new(
+                    "[ENC:Pick  SEL:Send/Toggle  BACK:Exit]",
+                    Point::new(10, 158),
+                    text_chg,
+                )
+                .draw(display);
+            }
+            ActiveView::UsbMsc => {
+                let st_lbl = if self.usb_msc_mounted {
+                    "USB MSC: MOUNTED ON HOST PC"
+                } else {
+                    "USB MSC: EJECTED / STANDBY"
+                };
+                let st_style = if self.usb_msc_mounted {
+                    text_chg
+                } else {
+                    text_pri
+                };
+                let _ = Text::new(st_lbl, Point::new(12, 42), st_style).draw(display);
+
+                let mut l1: String<48> = String::new();
+                let mut l2: String<48> = String::new();
+                let _ = write!(
+                    l1,
+                    "SD Card: {} ({})",
+                    if self.sd_mounted { "OK" } else { "NO SD" },
+                    self.sd_cap_label.as_str()
+                );
+                let _ = write!(
+                    l2,
+                    "Sectors: RD {}  WR {} (512B)",
+                    self.usb_msc_reads, self.usb_msc_writes
+                );
+                let _ = Text::new(&l1, Point::new(12, 68), text_sec).draw(display);
+                let _ = Text::new(&l2, Point::new(12, 92), text_pri).draw(display);
+                let _ = Text::new(
+                    "Local SD writes paused while mounted",
+                    Point::new(12, 118),
+                    text_sec,
+                )
+                .draw(display);
+                let _ = Text::new(
+                    "[SEL: Mount/Eject   BACK: Eject & Exit]",
+                    Point::new(12, 148),
+                    text_chg,
+                )
+                .draw(display);
             }
             ActiveView::FileBrowser(_) => {
                 let mut hdr: String<52> = String::new();
@@ -3386,6 +3656,15 @@ mod tests {
         assert_eq!(dash.select(), Some(MenuAction::IrTvBGone));
         assert_eq!(dash.active_view, ActiveView::IrTvBGone);
         assert!(dash.back());
+
+        dash.move_selection(1);
+        assert_eq!(dash.select(), Some(MenuAction::IrUniversal));
+        assert_eq!(dash.active_view, ActiveView::IrUniversal);
+        assert!(dash.back());
+
+        dash.move_selection(1);
+        assert_eq!(dash.select(), Some(MenuAction::IrCyclePins));
+        assert_eq!(dash.ir_pin_mode, IrPinMode::Grove4344);
 
         dash.move_selection(1);
         assert_eq!(dash.select(), Some(MenuAction::IrSaved));

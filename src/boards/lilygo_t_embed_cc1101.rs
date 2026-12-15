@@ -128,11 +128,9 @@ mod xtensa_impl {
         pub i2c_bus: &'static SharedI2cBus,
     }
 
-    /// Held alive to keep T-Embed CC1101 Plus auxiliary nRF24 CS/CE pins deasserted on shared SPI2.
-    pub struct AuxPins {
-        pub _nrf24_cs: Output<'static>,
-        pub _nrf24_ce: Output<'static>,
-    }
+    /// Placeholder kept for board compatibility; `GPIO43`/`GPIO44` are now owned by `IrTransceiver`
+    /// and parked at `GPIO44=HIGH / GPIO43=LOW` whenever `IrPinMode::Onboard` is selected.
+    pub struct AuxPins;
 
     pub struct EncoderInputs {
         pub ina: Input<'static>,
@@ -147,6 +145,8 @@ mod xtensa_impl {
         pub cc1101_rx: ChannelCreator<Async, 6>,
         pub ir_tx_pin: GPIO2<'static>,
         pub ir_rx_pin: GPIO1<'static>,
+        pub ir_grove43_pin: GPIO43<'static>,
+        pub ir_grove44_pin: GPIO44<'static>,
         pub rgb_led_pin: GPIO14<'static>,
     }
 
@@ -245,9 +245,10 @@ mod xtensa_impl {
         // Allow GPIO15 (BOARD_PWR_EN) rail to settle (>= 20 ms per architecture spec) before peripherals and LEDs.
         Timer::after_millis(20).await;
 
-        // Deassert nRF24 CS (GPIO44 HIGH) and CE (GPIO43 LOW) for T-Embed CC1101 Plus SPI2 safety.
-        let nrf24_cs = Output::new(res.nrf24_cs, Level::High, OutputConfig::default());
-        let nrf24_ce = Output::new(res.nrf24_ce, Level::Low, OutputConfig::default());
+        // Park nRF24 CS (GPIO44 HIGH) and CE (GPIO43 LOW) immediately at boot for SPI2 safety;
+        // raw pins are then handed to `RmtChannels` so `IrTransceiver` keeps them parked in Onboard mode.
+        let _ = Output::new(res.nrf24_cs.reborrow(), Level::High, OutputConfig::default());
+        let _ = Output::new(res.nrf24_ce.reborrow(), Level::Low, OutputConfig::default());
 
         let mut ledc = Ledc::new(res.ledc);
         ledc.set_global_slow_clock(LSGlobalClkSource::APBClk);
@@ -310,10 +311,7 @@ mod xtensa_impl {
 
         BoardPeripherals {
             power: PowerHold { power_on },
-            aux_pins: AuxPins {
-                _nrf24_cs: nrf24_cs,
-                _nrf24_ce: nrf24_ce,
-            },
+            aux_pins: AuxPins,
             display: DisplayDevice {
                 spi: SpiDevice::new(spi_mutex, tft_cs),
                 spi_bus: spi_mutex,
@@ -355,6 +353,8 @@ mod xtensa_impl {
                 cc1101_rx: rmt.channel6,
                 ir_tx_pin: res.ir_tx,
                 ir_rx_pin: res.ir_rx,
+                ir_grove43_pin: res.nrf24_ce,
+                ir_grove44_pin: res.nrf24_cs,
                 rgb_led_pin: res.rgb_led,
             },
             usb: UsbOtgResources {

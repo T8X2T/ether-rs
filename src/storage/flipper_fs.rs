@@ -9,7 +9,7 @@ use crate::hal::{
 };
 use core::fmt::Write;
 use crate::modules::{
-    ir::protocols::{IrFrame, IrProtocol},
+    ir::{protocols::{IrFrame, IrProtocol}, rmt_ir::IrPinMode},
     nfc::protocols::{NfcDeviceType, NfcDump},
     rf::protocols::{DecodedSubGhz, SubGhzProtocol},
 };
@@ -1069,6 +1069,7 @@ pub struct DeviceConfig {
     pub theme: UiTheme,
     pub rotation: ScreenRotation,
     pub screen_timeout_s: ScreenTimeout,
+    pub ir_pin_mode: IrPinMode,
 }
 
 impl Default for DeviceConfig {
@@ -1088,6 +1089,7 @@ impl Default for DeviceConfig {
             theme: UiTheme::CyberCyan,
             rotation: ScreenRotation::Deg0,
             screen_timeout_s: ScreenTimeout::Sec60,
+            ir_pin_mode: IrPinMode::Onboard,
         }
     }
 }
@@ -1140,6 +1142,7 @@ pub fn format_config_text(cfg: &DeviceConfig) -> String<768> {
     let _ = writeln!(out, "theme={}", cfg.theme.label());
     let _ = writeln!(out, "rotation={}", cfg.rotation.degrees());
     let _ = writeln!(out, "screen_timeout_s={}", cfg.screen_timeout_s.secs());
+    let _ = writeln!(out, "ir_pin_mode={}", cfg.ir_pin_mode.label());
     out
 }
 
@@ -1223,6 +1226,11 @@ pub fn parse_config_text(text: &str) -> DeviceConfig {
             "screen_timeout_s" => {
                 if let Some(to) = val.parse::<u16>().ok().and_then(ScreenTimeout::from_secs) {
                     cfg.screen_timeout_s = to;
+                }
+            }
+            "ir_pin_mode" => {
+                if let Some(pm) = IrPinMode::from_label(val) {
+                    cfg.ir_pin_mode = pm;
                 }
             }
             _ => {}
@@ -1425,6 +1433,36 @@ impl StorageManager {
             })
             .map_err(SdmmcError::DeviceError)?;
         Ok(cap)
+    }
+
+    /// Returns total 512-byte sector count for USB Mass Storage `READ_CAPACITY(10)`.
+    pub fn block_count(&mut self) -> Result<u32, StorageError> {
+        let cap = self.query_capacity_bytes()?;
+        Ok((cap / 512).min(u32::MAX as u64) as u32)
+    }
+
+    /// Reads one raw 512-byte sector at `lba` directly from the SD card (used by USB MSC).
+    pub fn read_raw_sector(&mut self, lba: u32, out: &mut [u8; 512]) -> Result<(), StorageError> {
+        self.vol_mgr
+            .device(|d| -> Result<(), SdCardError> {
+                let mut blk = Block::new();
+                d.read(core::slice::from_mut(&mut blk), BlockIdx(lba))?;
+                out.copy_from_slice(&blk.contents);
+                Ok(())
+            })
+            .map_err(SdmmcError::DeviceError)
+    }
+
+    /// Writes one raw 512-byte sector at `lba` directly to the SD card (used by USB MSC).
+    pub fn write_raw_sector(&mut self, lba: u32, data: &[u8; 512]) -> Result<(), StorageError> {
+        self.vol_mgr
+            .device(|d| -> Result<(), SdCardError> {
+                let mut blk = Block::new();
+                blk.contents.copy_from_slice(data);
+                d.write(core::slice::from_ref(&blk), BlockIdx(lba))?;
+                Ok(())
+            })
+            .map_err(SdmmcError::DeviceError)
     }
 
     pub fn init_dirs(&mut self) -> Result<(), StorageError> {
@@ -2670,14 +2708,16 @@ mod tests {
             theme: UiTheme::DarkAmber,
             rotation: ScreenRotation::Deg180,
             screen_timeout_s: ScreenTimeout::Sec30,
+            ir_pin_mode: IrPinMode::Grove4344,
         };
         let text = format_config_text(&cfg);
         assert_eq!(parse_config_text(text.as_str()), cfg);
 
-        // Verify Never (0s) timeout & DE keymap roundtrip
+        // Verify Never (0s) timeout, DE keymap & Grove44/43 roundtrip
         cfg.screen_timeout_s = ScreenTimeout::Never;
         cfg.keymap = KeymapLayout::De;
         cfg.theme = UiTheme::MatrixGreen;
+        cfg.ir_pin_mode = IrPinMode::Grove4443;
         assert_eq!(parse_config_text(format_config_text(&cfg).as_str()), cfg);
 
         // Partial/corrupt file falls back cleanly to defaults for invalid fields

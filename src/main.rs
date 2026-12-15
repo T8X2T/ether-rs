@@ -142,12 +142,14 @@ async fn main(spawner: Spawner) {
         cc1101_rx,
         ir_tx_pin,
         ir_rx_pin,
+        ir_grove43_pin,
+        ir_grove44_pin,
         rgb_led_pin,
     } = board.rmt;
 
     let (cc1101_radio, gdo0_pin) = Cc1101::from_board(board.cc1101);
     let rmt_subghz = RmtSubGhz::new(gdo0_pin, cc1101_rx);
-    let ir_txrx = IrTransceiver::new(ir_tx_pin, ir_rx_pin, ir_rx);
+    let ir_txrx = IrTransceiver::new(ir_tx_pin, ir_rx_pin, ir_grove43_pin, ir_grove44_pin, ir_rx);
 
     // High-priority preemptive tasks (Priority2 InterruptExecutor)
     hp_spawner

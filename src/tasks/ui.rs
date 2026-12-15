@@ -10,8 +10,10 @@ use crate::{
             NFC_COMMANDS, NFC_SLEEP_DONE, NfcCommand, POWER_COMMANDS, PowerCommand, RF_COMMANDS,
             RF_SLEEP_DONE, RF_TELEMETRY, RfCommand, RfTelemetry, SD_STATUS, SLEEP_READY,
             STORAGE_COMMANDS, StorageCommand, UI_CONFIG_READY, UI_FIRST_FRAME, USB_COMMANDS,
+            USB_JIGGLER_ACTIVE, USB_MSC_ACTIVE, USB_MSC_READ_SECTORS, USB_MSC_WRITE_SECTORS,
             UsbCommand, WIFI_COMMANDS, WIFI_PCAP_ACTIVE_CHANNEL, WIFI_PCAP_BEACON_COUNT,
             WIFI_PCAP_EAPOL_COUNT, WIFI_TX_BEACON_COUNT, WIFI_TX_DEAUTH_COUNT, WifiCommand,
+            set_active_keymap,
         },
         staging::{
             DEVICE_CONFIG_STAGING, DIR_PAGE_STAGING, FILE_PREVIEW_STAGING, FILE_VIEWER_STAGING,
@@ -27,6 +29,11 @@ use crate::{
     modules::{
         audio::rtttl::BUILTIN_RTTTLS,
         ir::protocols::TVBGONE_CODES,
+        usb::ducky::{
+            CONSUMER_MUTE, CONSUMER_NEXT_TRACK, CONSUMER_PLAY_PAUSE, CONSUMER_PREV_TRACK,
+            CONSUMER_VOL_DOWN, CONSUMER_VOL_UP, HidConsumerReport, HidMouseReport, MOUSE_BTN_LEFT,
+            MOUSE_BTN_RIGHT,
+        },
         wifi::{attacks::BeaconSpamMode, webui},
     },
     storage::{
@@ -59,6 +66,7 @@ async fn sync_and_save_config(dash: &DashboardState) {
         cfg.boot_app = dash.boot_app;
         cfg.keymap = dash.keymap;
         cfg.volume = dash.volume;
+        cfg.ir_pin_mode = dash.ir_pin_mode;
         cfg.wifi_sta_ssid = dash.wifi_sta_ssid.clone();
         cfg.wifi_sta_pass = dash.wifi_sta_pass.clone();
     }
@@ -77,8 +85,10 @@ fn apply_config_to_dashboard(dash: &mut DashboardState, cfg: &DeviceConfig) {
     dash.boot_app = cfg.boot_app;
     dash.keymap = cfg.keymap;
     dash.volume = cfg.volume;
+    dash.ir_pin_mode = cfg.ir_pin_mode;
     dash.wifi_sta_ssid = cfg.wifi_sta_ssid.clone();
     dash.wifi_sta_pass = cfg.wifi_sta_pass.clone();
+    set_active_keymap(dash.keymap);
 }
 
 async fn handle_qwerty_submit(purpose: KeyboardPurpose, dash: &mut DashboardState) {
@@ -312,6 +322,33 @@ async fn handle_input_event(
                         let _ = IR_COMMANDS.try_send(IrCommand::SendFrame(frame));
                     } else if dash.ir_raw_pulses > 0 {
                         let _ = IR_COMMANDS.try_send(IrCommand::SendRaw { freq_hz: 38_000 });
+                    }
+                }
+                ActiveView::IrUniversal => {
+                    if dash.ir_univ_sweeping {
+                        let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
+                        dash.ir_univ_sweeping = false;
+                        dash.dirty_body = true;
+                    } else if dash.ir_univ_selected == 0 {
+                        dash.ir_univ_category = dash.ir_univ_category.next();
+                        dash.ir_univ_total = dash.ir_univ_category.codes().len() as u8;
+                        dash.dirty_body = true;
+                    } else if dash.ir_univ_selected == 1 {
+                        let cat = dash.ir_univ_category;
+                        dash.ir_univ_sweeping = true;
+                        dash.ir_univ_sent = 0;
+                        dash.ir_univ_total = cat.codes().len() as u8;
+                        dash.ir_univ_brand = "Starting";
+                        dash.ir_univ_action = "";
+                        dash.dirty_body = true;
+                        let _ = IR_COMMANDS.try_send(IrCommand::StartUniversalSweep { category: cat });
+                    } else if let Some(entry) = dash
+                        .ir_univ_category
+                        .codes()
+                        .get(dash.ir_univ_selected - 2)
+                    {
+                        let _ = IR_COMMANDS.try_send(IrCommand::SendFrame(entry.frame));
+                        let _ = APP_EVENTS.try_send(AppEvent::SavedFile(entry.brand));
                     }
                 }
                 ActiveView::NfcLive => {
@@ -588,6 +625,86 @@ async fn handle_input_event(
                         });
                     }
                 }
+                ActiveView::UsbRemote => {
+                    match dash.usb_remote_selected {
+                        0 => {
+                            dash.usb_jiggler_on = !dash.usb_jiggler_on;
+                            dash.dirty_body = true;
+                            let _ = USB_COMMANDS.try_send(if dash.usb_jiggler_on {
+                                UsbCommand::StartJiggler
+                            } else {
+                                UsbCommand::StopJiggler
+                            });
+                        }
+                        1 => {
+                            let _ = USB_COMMANDS.try_send(UsbCommand::SendMouse(HidMouseReport {
+                                buttons: MOUSE_BTN_LEFT,
+                                x: 0,
+                                y: 0,
+                                wheel: 0,
+                            }));
+                        }
+                        2 => {
+                            let _ = USB_COMMANDS.try_send(UsbCommand::SendMouse(HidMouseReport {
+                                buttons: MOUSE_BTN_RIGHT,
+                                x: 0,
+                                y: 0,
+                                wheel: 0,
+                            }));
+                        }
+                        3 => {
+                            let _ = USB_COMMANDS.try_send(UsbCommand::SendConsumer(
+                                HidConsumerReport {
+                                    usage: CONSUMER_VOL_UP,
+                                },
+                            ));
+                        }
+                        4 => {
+                            let _ = USB_COMMANDS.try_send(UsbCommand::SendConsumer(
+                                HidConsumerReport {
+                                    usage: CONSUMER_VOL_DOWN,
+                                },
+                            ));
+                        }
+                        5 => {
+                            let _ = USB_COMMANDS.try_send(UsbCommand::SendConsumer(
+                                HidConsumerReport {
+                                    usage: CONSUMER_MUTE,
+                                },
+                            ));
+                        }
+                        6 => {
+                            let _ = USB_COMMANDS.try_send(UsbCommand::SendConsumer(
+                                HidConsumerReport {
+                                    usage: CONSUMER_PLAY_PAUSE,
+                                },
+                            ));
+                        }
+                        7 => {
+                            let _ = USB_COMMANDS.try_send(UsbCommand::SendConsumer(
+                                HidConsumerReport {
+                                    usage: CONSUMER_NEXT_TRACK,
+                                },
+                            ));
+                        }
+                        _ => {
+                            let _ = USB_COMMANDS.try_send(UsbCommand::SendConsumer(
+                                HidConsumerReport {
+                                    usage: CONSUMER_PREV_TRACK,
+                                },
+                            ));
+                        }
+                    }
+                }
+                ActiveView::UsbMsc => {
+                    dash.usb_msc_mounted = !dash.usb_msc_mounted;
+                    dash.dirty_body = true;
+                    let _ = USB_COMMANDS.try_send(if dash.usb_msc_mounted {
+                        UsbCommand::StartMsc
+                    } else {
+                        UsbCommand::StopMsc
+                    });
+                }
                 ActiveView::FilePreview => {
                     if matches_ext(dash.file_preview.name.as_str(), "SUB") {
                         dash.last_input_label = "TX .SUB";
@@ -711,6 +828,19 @@ async fn handle_input_event(
                                 let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
                                 dash.tvbgone_total = TVBGONE_CODES.len() as u8;
                                 let _ = IR_COMMANDS.try_send(IrCommand::StartTvBGone);
+                            }
+                            MenuAction::IrUniversal => {
+                                let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
+                                let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
+                                let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
+                            }
+                            MenuAction::IrCyclePins => {
+                                let _ = IR_COMMANDS.try_send(IrCommand::SetPinMode(dash.ir_pin_mode));
+                                sync_and_save_config(dash).await;
+                                let _ = APP_EVENTS.try_send(AppEvent::SavedFile(
+                                    dash.ir_pin_mode.short_pins(),
+                                ));
                             }
                             MenuAction::NfcReadTag => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
@@ -848,6 +978,12 @@ async fn handle_input_event(
                             MenuAction::UsbQuickTest => {
                                 let _ = USB_COMMANDS.try_send(UsbCommand::RunQuickTest);
                             }
+                            MenuAction::UsbRemote => {
+                                dash.usb_jiggler_on = USB_JIGGLER_ACTIVE.load(Ordering::Relaxed);
+                            }
+                            MenuAction::UsbMsc => {
+                                let _ = USB_COMMANDS.try_send(UsbCommand::StartMsc);
+                            }
                             MenuAction::ConfigDisplayBrightness => {
                                 if !AUDIO_SPEAKER_ACTIVE.load(Ordering::Acquire) {
                                     display.set_brightness(dash.display_brightness);
@@ -883,6 +1019,8 @@ async fn handle_input_event(
                                     APP_EVENTS.try_send(AppEvent::SavedFile(dash.boot_app.label()));
                             }
                             MenuAction::ConfigKeymap => {
+                                set_active_keymap(dash.keymap);
+                                let _ = USB_COMMANDS.try_send(UsbCommand::SetKeymap(dash.keymap));
                                 sync_and_save_config(dash).await;
                                 let _ =
                                     APP_EVENTS.try_send(AppEvent::SavedFile(dash.keymap.label()));
@@ -965,6 +1103,18 @@ async fn handle_input_event(
                     let _ = STORAGE_COMMANDS.try_send(StorageCommand::SaveIrCapture {
                         frame: dash.last_ir,
                     });
+                }
+                ActiveView::IrUniversal => {
+                    if !dash.ir_univ_sweeping {
+                        let cat = dash.ir_univ_category;
+                        dash.ir_univ_sweeping = true;
+                        dash.ir_univ_sent = 0;
+                        dash.ir_univ_total = cat.codes().len() as u8;
+                        dash.ir_univ_brand = "Starting";
+                        dash.ir_univ_action = "";
+                        dash.dirty_body = true;
+                        let _ = IR_COMMANDS.try_send(IrCommand::StartUniversalSweep { category: cat });
+                    }
                 }
                 ActiveView::NfcLive => {
                     let _ = STORAGE_COMMANDS.try_send(StorageCommand::SaveNfcCapture);
@@ -1062,6 +1212,14 @@ async fn handle_input_event(
                 ActiveView::IrLive | ActiveView::IrTvBGone => {
                     let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
                 }
+                ActiveView::IrUniversal => {
+                    let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
+                    if dash.ir_univ_sweeping {
+                        dash.ir_univ_sweeping = false;
+                        dash.dirty_body = true;
+                        return;
+                    }
+                }
                 ActiveView::NfcLive | ActiveView::NfcInspector => {
                     let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
                 }
@@ -1085,6 +1243,14 @@ async fn handle_input_event(
                 }
                 ActiveView::UsbDucky => {
                     let _ = USB_COMMANDS.try_send(UsbCommand::Abort);
+                }
+                ActiveView::UsbRemote => {
+                    dash.usb_jiggler_on = false;
+                    let _ = USB_COMMANDS.try_send(UsbCommand::StopJiggler);
+                }
+                ActiveView::UsbMsc => {
+                    dash.usb_msc_mounted = false;
+                    let _ = USB_COMMANDS.try_send(UsbCommand::StopMsc);
                 }
                 _ => {}
             }
@@ -1183,6 +1349,8 @@ async fn handle_app_event(
                 let _ = RF_COMMANDS.try_send(RfCommand::SetFreq(dash.freq_mhz));
                 let _ = WIFI_COMMANDS.try_send(WifiCommand::SetHopMode(dash.wifi_hop_all));
                 let _ = AUDIO_COMMANDS.try_send(AudioCommand::SetVolume(dash.volume));
+                let _ = IR_COMMANDS.try_send(IrCommand::SetPinMode(dash.ir_pin_mode));
+                let _ = USB_COMMANDS.try_send(UsbCommand::SetKeymap(dash.keymap));
             }
         }
         AppEvent::SavedFile(lbl) | AppEvent::AudioStatus(lbl) => {
@@ -1210,6 +1378,22 @@ async fn handle_app_event(
             dash.tvbgone_proto = proto;
             dash.tvbgone_running = !done;
             if dash.active_view == ActiveView::IrTvBGone {
+                dash.dirty_body = true;
+            }
+        }
+        AppEvent::IrUniversalProgress {
+            sent,
+            total,
+            brand,
+            action,
+            done,
+        } => {
+            dash.ir_univ_sent = sent;
+            dash.ir_univ_total = total;
+            dash.ir_univ_brand = brand;
+            dash.ir_univ_action = action;
+            dash.ir_univ_sweeping = !done;
+            if dash.active_view == ActiveView::IrUniversal {
                 dash.dirty_body = true;
             }
         }
@@ -1328,6 +1512,7 @@ pub async fn ui_task(
             let _ = RF_COMMANDS.try_send(RfCommand::SetFreq(dash.freq_mhz));
             let _ = WIFI_COMMANDS.try_send(WifiCommand::SetHopMode(dash.wifi_hop_all));
             let _ = AUDIO_COMMANDS.try_send(AudioCommand::SetVolume(dash.volume));
+            let _ = IR_COMMANDS.try_send(IrCommand::SetPinMode(dash.ir_pin_mode));
             launch_boot_app(dash, dash.boot_app);
         }
     }
@@ -1352,7 +1537,11 @@ pub async fn ui_task(
         );
         let tick_dur = if audio_live {
             Duration::from_millis(200)
-        } else if dash.active_view == ActiveView::WifiAttack || toast_deadline.is_some() {
+        } else if matches!(
+            dash.active_view,
+            ActiveView::WifiAttack | ActiveView::UsbMsc
+        ) || toast_deadline.is_some()
+        {
             Duration::from_millis(250)
         } else if has_long_lfn {
             Duration::from_millis(450)
@@ -1498,6 +1687,21 @@ pub async fn ui_task(
                 dash.audio_busy = busy;
                 dash.audio_vu_pct = vu;
                 dash.audio_rec_secs = secs;
+                dash.dirty_body = true;
+            }
+        }
+
+        if dash.active_view == ActiveView::UsbMsc {
+            let mounted = USB_MSC_ACTIVE.load(Ordering::Relaxed);
+            let rd = USB_MSC_READ_SECTORS.load(Ordering::Relaxed);
+            let wr = USB_MSC_WRITE_SECTORS.load(Ordering::Relaxed);
+            if mounted != dash.usb_msc_mounted
+                || rd != dash.usb_msc_reads
+                || wr != dash.usb_msc_writes
+            {
+                dash.usb_msc_mounted = mounted;
+                dash.usb_msc_reads = rd;
+                dash.usb_msc_writes = wr;
                 dash.dirty_body = true;
             }
         }
