@@ -188,7 +188,8 @@ impl St7789 {
         {
             return;
         }
-        self.write_cmd_data_locked(cmd::MADCTL, &[rotation.madctl_byte()])
+        let _ = self
+            .write_cmd_data_locked(cmd::MADCTL, &[rotation.madctl_byte()])
             .await;
     }
 
@@ -206,10 +207,10 @@ impl St7789 {
 
     pub async fn init(&mut self) {
         self.set_backlight_off();
-        self.write_cmd(cmd::SWRESET).await;
+        let _ = self.write_cmd(cmd::SWRESET).await;
         Timer::after(Duration::from_millis(150)).await;
 
-        self.write_cmd(cmd::SLPOUT).await;
+        let _ = self.write_cmd(cmd::SLPOUT).await;
         Timer::after(Duration::from_millis(120)).await;
 
         {
@@ -218,9 +219,9 @@ impl St7789 {
                 .await
                 .is_ok()
             {
-                self.write_cmd_locked(cmd::NORON).await;
-                self.write_cmd_data_locked(cmd::MADCTL, &[0xA0]).await;
-                self.write_cmd_data_locked(cmd::COLMOD, &[0x55]).await;
+                let _ = self.write_cmd_locked(cmd::NORON).await;
+                let _ = self.write_cmd_data_locked(cmd::MADCTL, &[0xA0]).await;
+                let _ = self.write_cmd_data_locked(cmd::COLMOD, &[0x55]).await;
             }
         }
         Timer::after(Duration::from_millis(10)).await;
@@ -231,14 +232,15 @@ impl St7789 {
                 .await
                 .is_ok()
             {
-                self.write_cmd_locked(cmd::INVON).await;
-                self.set_window_locked(0, 0, SCREEN_WIDTH - 1, SCREEN_HEIGHT - 1)
+                let _ = self.write_cmd_locked(cmd::INVON).await;
+                let _ = self
+                    .set_window_locked(0, 0, SCREEN_WIDTH - 1, SCREEN_HEIGHT - 1)
                     .await;
             }
         }
         Timer::after(Duration::from_millis(120)).await;
 
-        self.write_cmd(cmd::DISPON).await;
+        let _ = self.write_cmd(cmd::DISPON).await;
         Timer::after(Duration::from_millis(120)).await;
     }
 
@@ -248,10 +250,10 @@ impl St7789 {
         rotation: ScreenRotation,
         brightness: DisplayBrightness,
     ) {
-        self.write_cmd(cmd::SWRESET).await;
+        let _ = self.write_cmd(cmd::SWRESET).await;
         Timer::after(Duration::from_millis(120)).await;
 
-        self.write_cmd(cmd::SLPOUT).await;
+        let _ = self.write_cmd(cmd::SLPOUT).await;
         Timer::after(Duration::from_millis(120)).await;
 
         {
@@ -260,10 +262,11 @@ impl St7789 {
                 .await
                 .is_ok()
             {
-                self.write_cmd_locked(cmd::NORON).await;
-                self.write_cmd_data_locked(cmd::MADCTL, &[rotation.madctl_byte()])
+                let _ = self.write_cmd_locked(cmd::NORON).await;
+                let _ = self
+                    .write_cmd_data_locked(cmd::MADCTL, &[rotation.madctl_byte()])
                     .await;
-                self.write_cmd_data_locked(cmd::COLMOD, &[0x55]).await;
+                let _ = self.write_cmd_data_locked(cmd::COLMOD, &[0x55]).await;
             }
         }
         Timer::after(Duration::from_millis(10)).await;
@@ -274,21 +277,22 @@ impl St7789 {
                 .await
                 .is_ok()
             {
-                self.write_cmd_locked(cmd::INVON).await;
-                self.set_window_locked(0, 0, SCREEN_WIDTH - 1, SCREEN_HEIGHT - 1)
+                let _ = self.write_cmd_locked(cmd::INVON).await;
+                let _ = self
+                    .set_window_locked(0, 0, SCREEN_WIDTH - 1, SCREEN_HEIGHT - 1)
                     .await;
             }
         }
         Timer::after(Duration::from_millis(60)).await;
 
-        self.write_cmd(cmd::DISPON).await;
+        let _ = self.write_cmd(cmd::DISPON).await;
         Timer::after(Duration::from_millis(60)).await;
         self.set_brightness(brightness);
     }
 
     pub async fn sleep(&mut self) {
         self.set_backlight_off();
-        self.write_cmd(cmd::SLPIN).await;
+        let _ = self.write_cmd(cmd::SLPIN).await;
         Timer::after(Duration::from_millis(120)).await;
     }
 
@@ -310,30 +314,30 @@ impl St7789 {
         }
     }
 
-    pub async fn flush_strip(&mut self) {
+    pub async fn flush_strip(&mut self) -> Result<(), ()> {
         let y0 = self.strip_y.min(SCREEN_HEIGHT.saturating_sub(1));
         let rows = STRIP_HEIGHT.min(SCREEN_HEIGHT.saturating_sub(y0));
         if rows == 0 {
-            return;
+            return Ok(());
         }
 
         let _gate = SPI_TRANSACTION_GATE.lock().await;
-        if set_spi_freq_khz(self.spi_bus, SPI_FREQ_DISPLAY_KHZ)
+        set_spi_freq_khz(self.spi_bus, SPI_FREQ_DISPLAY_KHZ)
             .await
-            .is_err()
-        {
-            return;
-        }
+            .map_err(|_| ())?;
         self.set_window_locked(0, y0, SCREEN_WIDTH - 1, y0 + rows - 1)
-            .await;
+            .await?;
 
         let byte_len = SCREEN_WIDTH as usize * rows as usize * 2;
-        self.write_cmd_locked(cmd::RAMWR).await;
+        self.write_cmd_locked(cmd::RAMWR).await?;
         self.dc.set_high();
-        let _ = self.spi.write(&self.strip_buf[..byte_len]).await;
+        self.spi
+            .write(&self.strip_buf[..byte_len])
+            .await
+            .map_err(|_| ())
     }
 
-    async fn set_window_locked(&mut self, x0: u16, y0: u16, x1: u16, y1: u16) {
+    async fn set_window_locked(&mut self, x0: u16, y0: u16, x1: u16, y1: u16) -> Result<(), ()> {
         let cx0 = X_OFFSET + x0;
         let cx1 = X_OFFSET + x1;
         let ry0 = Y_OFFSET + y0;
@@ -348,7 +352,7 @@ impl St7789 {
                 (cx1 & 0xFF) as u8,
             ],
         )
-        .await;
+        .await?;
         self.write_cmd_data_locked(
             cmd::RASET,
             &[
@@ -358,32 +362,30 @@ impl St7789 {
                 (ry1 & 0xFF) as u8,
             ],
         )
-        .await;
+        .await
     }
 
-    async fn write_cmd(&mut self, c: u8) {
+    async fn write_cmd(&mut self, c: u8) -> Result<(), ()> {
         let _gate = SPI_TRANSACTION_GATE.lock().await;
-        if set_spi_freq_khz(self.spi_bus, SPI_FREQ_DISPLAY_KHZ)
+        set_spi_freq_khz(self.spi_bus, SPI_FREQ_DISPLAY_KHZ)
             .await
-            .is_err()
-        {
-            return;
-        }
-        self.write_cmd_locked(c).await;
+            .map_err(|_| ())?;
+        self.write_cmd_locked(c).await
     }
 
-    async fn write_cmd_locked(&mut self, c: u8) {
+    async fn write_cmd_locked(&mut self, c: u8) -> Result<(), ()> {
         self.dc.set_low();
-        let _ = self.spi.write(&[c]).await;
+        self.spi.write(&[c]).await.map_err(|_| ())
     }
 
-    async fn write_cmd_data_locked(&mut self, c: u8, data: &[u8]) {
+    async fn write_cmd_data_locked(&mut self, c: u8, data: &[u8]) -> Result<(), ()> {
         self.dc.set_low();
-        let _ = self.spi.write(&[c]).await;
+        self.spi.write(&[c]).await.map_err(|_| ())?;
         if !data.is_empty() {
             self.dc.set_high();
-            let _ = self.spi.write(data).await;
+            self.spi.write(data).await.map_err(|_| ())?;
         }
+        Ok(())
     }
 }
 

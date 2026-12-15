@@ -1665,6 +1665,7 @@ impl DashboardState {
         };
 
         let mut y = y_start;
+        let mut flush_ok = true;
         while y < y_end {
             display.begin_strip(y, bg);
             if self.active_view == ActiveView::SubGhzWaterfall {
@@ -1691,12 +1692,16 @@ impl DashboardState {
             } else {
                 self.draw_frame(display, y, None, None, None);
             }
-            display.flush_strip().await;
+            if display.flush_strip().await.is_err() {
+                flush_ok = false;
+            }
             y += STRIP_HEIGHT;
         }
 
-        self.dirty_status = false;
-        self.dirty_body = false;
+        if flush_ok {
+            self.dirty_status = false;
+            self.dirty_body = false;
+        }
     }
 
     #[cfg(target_arch = "xtensa")]
