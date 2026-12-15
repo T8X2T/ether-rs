@@ -410,12 +410,12 @@ async fn handle_rf_cmd(
                 freq_mhz,
                 preset,
                 *active_freq_mhz,
-                false,
+                mode == RfMode::Rx,
                 repeats,
             )
             .await;
             let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
-            RfMode::Idle
+            mode
         }
         RfCommand::Sleep => {
             let _ = radio.sleep().await;

@@ -71,7 +71,7 @@ pub fn band_for_freq(freq_mhz: f64) -> Option<RfBand> {
 }
 
 pub fn compute_freq_regs(freq_mhz: f64) -> (u8, u8, u8) {
-    let freq_word = ((freq_mhz * 65536.0) / XOSC_MHZ) as u32;
+    let freq_word = (((freq_mhz * 65536.0) / XOSC_MHZ) + 0.5) as u32;
     (
         ((freq_word >> 16) & 0xFF) as u8,
         ((freq_word >> 8) & 0xFF) as u8,
@@ -499,9 +499,9 @@ mod tests {
 
     #[test]
     fn freq_register_synthesis() {
-        assert_eq!(compute_freq_regs(315.0), (0x0C, 0x1D, 0x89));
+        assert_eq!(compute_freq_regs(315.0), (0x0C, 0x1D, 0x8A));
         assert_eq!(compute_freq_regs(433.92), (0x10, 0xB0, 0x71));
-        assert_eq!(compute_freq_regs(868.35), (0x21, 0x65, 0xE8));
+        assert_eq!(compute_freq_regs(868.35), (0x21, 0x65, 0xE9));
     }
 
     #[test]
