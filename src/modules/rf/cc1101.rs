@@ -193,6 +193,7 @@ impl ModulationProfile {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cc1101Error<E> {
     Spi(E),
+    Config,
     InvalidFrequency,
     Timeout,
 }
@@ -238,7 +239,9 @@ impl Cc1101 {
 
     pub async fn strobe(&mut self, cmd: u8) -> Result<u8, Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>> {
         let _gate = SPI_TRANSACTION_GATE.lock().await;
-        set_spi_freq_khz(self.spi_bus, SPI_FREQ_CC1101_KHZ).await;
+        set_spi_freq_khz(self.spi_bus, SPI_FREQ_CC1101_KHZ)
+            .await
+            .map_err(|_| Cc1101Error::Config)?;
         let mut buf = [cmd];
         self.spi.transfer_in_place(&mut buf).await?;
         Ok(buf[0])
@@ -246,7 +249,9 @@ impl Cc1101 {
 
     pub async fn write_reg(&mut self, addr: u8, val: u8) -> Result<(), Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>> {
         let _gate = SPI_TRANSACTION_GATE.lock().await;
-        set_spi_freq_khz(self.spi_bus, SPI_FREQ_CC1101_KHZ).await;
+        set_spi_freq_khz(self.spi_bus, SPI_FREQ_CC1101_KHZ)
+            .await
+            .map_err(|_| Cc1101Error::Config)?;
         let buf = [addr & 0x3F, val];
         self.spi.write(&buf).await?;
         Ok(())
@@ -254,7 +259,9 @@ impl Cc1101 {
 
     pub async fn read_status(&mut self, addr: u8) -> Result<u8, Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>> {
         let _gate = SPI_TRANSACTION_GATE.lock().await;
-        set_spi_freq_khz(self.spi_bus, SPI_FREQ_CC1101_KHZ).await;
+        set_spi_freq_khz(self.spi_bus, SPI_FREQ_CC1101_KHZ)
+            .await
+            .map_err(|_| Cc1101Error::Config)?;
         let mut rx = [0u8; 1];
         let tx = [addr | READ_BURST];
         self.spi
@@ -265,7 +272,9 @@ impl Cc1101 {
 
     pub async fn write_burst(&mut self, addr: u8, data: &[u8]) -> Result<(), Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>> {
         let _gate = SPI_TRANSACTION_GATE.lock().await;
-        set_spi_freq_khz(self.spi_bus, SPI_FREQ_CC1101_KHZ).await;
+        set_spi_freq_khz(self.spi_bus, SPI_FREQ_CC1101_KHZ)
+            .await
+            .map_err(|_| Cc1101Error::Config)?;
         let header = [addr | WRITE_BURST];
         self.spi
             .transaction(&mut [Operation::Write(&header), Operation::Write(data)])

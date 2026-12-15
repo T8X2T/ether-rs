@@ -336,7 +336,12 @@ mod xtensa_impl {
 
         async fn spi_transfer(&mut self, tx: &[u8], rx: &mut [u8]) -> bool {
             let _gate = SPI_TRANSACTION_GATE.lock().await;
-            set_spi_freq_khz(self.spi_bus, SPI_FREQ_NRF24_KHZ).await;
+            if set_spi_freq_khz(self.spi_bus, SPI_FREQ_NRF24_KHZ)
+                .await
+                .is_err()
+            {
+                return false;
+            }
             let mut bus = self.spi_bus.lock().await;
             self.cs.set_low();
             let res = SpiBus::transfer(&mut *bus, rx, tx).await;

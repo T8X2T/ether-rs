@@ -182,7 +182,12 @@ impl St7789 {
 
     pub async fn set_rotation(&mut self, rotation: ScreenRotation) {
         let _gate = SPI_TRANSACTION_GATE.lock().await;
-        set_spi_freq_khz(self.spi_bus, SPI_FREQ_DISPLAY_KHZ).await;
+        if set_spi_freq_khz(self.spi_bus, SPI_FREQ_DISPLAY_KHZ)
+            .await
+            .is_err()
+        {
+            return;
+        }
         self.write_cmd_data_locked(cmd::MADCTL, &[rotation.madctl_byte()])
             .await;
     }
@@ -209,19 +214,27 @@ impl St7789 {
 
         {
             let _gate = SPI_TRANSACTION_GATE.lock().await;
-            set_spi_freq_khz(self.spi_bus, SPI_FREQ_DISPLAY_KHZ).await;
-            self.write_cmd_locked(cmd::NORON).await;
-            self.write_cmd_data_locked(cmd::MADCTL, &[0xA0]).await;
-            self.write_cmd_data_locked(cmd::COLMOD, &[0x55]).await;
+            if set_spi_freq_khz(self.spi_bus, SPI_FREQ_DISPLAY_KHZ)
+                .await
+                .is_ok()
+            {
+                self.write_cmd_locked(cmd::NORON).await;
+                self.write_cmd_data_locked(cmd::MADCTL, &[0xA0]).await;
+                self.write_cmd_data_locked(cmd::COLMOD, &[0x55]).await;
+            }
         }
         Timer::after(Duration::from_millis(10)).await;
 
         {
             let _gate = SPI_TRANSACTION_GATE.lock().await;
-            set_spi_freq_khz(self.spi_bus, SPI_FREQ_DISPLAY_KHZ).await;
-            self.write_cmd_locked(cmd::INVON).await;
-            self.set_window_locked(0, 0, SCREEN_WIDTH - 1, SCREEN_HEIGHT - 1)
-                .await;
+            if set_spi_freq_khz(self.spi_bus, SPI_FREQ_DISPLAY_KHZ)
+                .await
+                .is_ok()
+            {
+                self.write_cmd_locked(cmd::INVON).await;
+                self.set_window_locked(0, 0, SCREEN_WIDTH - 1, SCREEN_HEIGHT - 1)
+                    .await;
+            }
         }
         Timer::after(Duration::from_millis(120)).await;
 
@@ -243,20 +256,28 @@ impl St7789 {
 
         {
             let _gate = SPI_TRANSACTION_GATE.lock().await;
-            set_spi_freq_khz(self.spi_bus, SPI_FREQ_DISPLAY_KHZ).await;
-            self.write_cmd_locked(cmd::NORON).await;
-            self.write_cmd_data_locked(cmd::MADCTL, &[rotation.madctl_byte()])
-                .await;
-            self.write_cmd_data_locked(cmd::COLMOD, &[0x55]).await;
+            if set_spi_freq_khz(self.spi_bus, SPI_FREQ_DISPLAY_KHZ)
+                .await
+                .is_ok()
+            {
+                self.write_cmd_locked(cmd::NORON).await;
+                self.write_cmd_data_locked(cmd::MADCTL, &[rotation.madctl_byte()])
+                    .await;
+                self.write_cmd_data_locked(cmd::COLMOD, &[0x55]).await;
+            }
         }
         Timer::after(Duration::from_millis(10)).await;
 
         {
             let _gate = SPI_TRANSACTION_GATE.lock().await;
-            set_spi_freq_khz(self.spi_bus, SPI_FREQ_DISPLAY_KHZ).await;
-            self.write_cmd_locked(cmd::INVON).await;
-            self.set_window_locked(0, 0, SCREEN_WIDTH - 1, SCREEN_HEIGHT - 1)
-                .await;
+            if set_spi_freq_khz(self.spi_bus, SPI_FREQ_DISPLAY_KHZ)
+                .await
+                .is_ok()
+            {
+                self.write_cmd_locked(cmd::INVON).await;
+                self.set_window_locked(0, 0, SCREEN_WIDTH - 1, SCREEN_HEIGHT - 1)
+                    .await;
+            }
         }
         Timer::after(Duration::from_millis(60)).await;
 
@@ -297,7 +318,12 @@ impl St7789 {
         }
 
         let _gate = SPI_TRANSACTION_GATE.lock().await;
-        set_spi_freq_khz(self.spi_bus, SPI_FREQ_DISPLAY_KHZ).await;
+        if set_spi_freq_khz(self.spi_bus, SPI_FREQ_DISPLAY_KHZ)
+            .await
+            .is_err()
+        {
+            return;
+        }
         self.set_window_locked(0, y0, SCREEN_WIDTH - 1, y0 + rows - 1)
             .await;
 
@@ -337,7 +363,12 @@ impl St7789 {
 
     async fn write_cmd(&mut self, c: u8) {
         let _gate = SPI_TRANSACTION_GATE.lock().await;
-        set_spi_freq_khz(self.spi_bus, SPI_FREQ_DISPLAY_KHZ).await;
+        if set_spi_freq_khz(self.spi_bus, SPI_FREQ_DISPLAY_KHZ)
+            .await
+            .is_err()
+        {
+            return;
+        }
         self.write_cmd_locked(c).await;
     }
 

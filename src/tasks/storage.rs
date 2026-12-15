@@ -67,15 +67,20 @@ const SD_CHUNK_BYTES: usize = 512;
 
 /// Executes a single bounded SD operation under `SPI_TRANSACTION_GATE`, then releases
 /// the bus and yields cooperatively to other Thread-Mode tasks.
-async fn sd_step<R>(
+async fn sd_step<T>(
     spi_bus: &'static SharedSpiBus,
     freq_khz: u32,
-    f: impl FnOnce() -> R,
-) -> R {
+    f: impl FnOnce() -> Result<T, crate::storage::flipper_fs::StorageError>,
+) -> Result<T, crate::storage::flipper_fs::StorageError> {
     let res = {
         let _gate = SPI_TRANSACTION_GATE.lock().await;
-        set_spi_freq_khz(spi_bus, freq_khz).await;
-        f()
+        if set_spi_freq_khz(spi_bus, freq_khz).await.is_err() {
+            Err(embedded_sdmmc::Error::DeviceError(
+                embedded_sdmmc::SdCardError::Transport,
+            ))
+        } else {
+            f()
+        }
     };
     yield_now().await;
     res

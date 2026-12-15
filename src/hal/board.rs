@@ -14,7 +14,7 @@ use esp_hal::{
     peripherals::{GPIO8, GPIO18, I2C0},
     spi::{
         Mode as SpiMode,
-        master::{Config as SpiConfig, SpiDmaBus},
+        master::{Config as SpiConfig, ConfigError as SpiConfigError, SpiDmaBus},
     },
     time::{Duration as HalDuration, Rate},
 };
@@ -89,17 +89,20 @@ pub fn init_spi_freq_cache(khz: u32) {
 
 /// Reconfigure the shared SPI2 clock while the caller holds `SPI_TRANSACTION_GATE`.
 /// All CS lines are deasserted (HIGH) between `SpiDevice` transactions.
-pub async fn set_spi_freq_khz(bus_mutex: &'static SharedSpiBus, khz: u32) {
+pub async fn set_spi_freq_khz(
+    bus_mutex: &'static SharedSpiBus,
+    khz: u32,
+) -> Result<(), SpiConfigError> {
     if CURRENT_SPI_KHZ.load(Ordering::Relaxed) == khz {
-        return;
+        return Ok(());
     }
     let mut bus = bus_mutex.lock().await;
     let cfg = SpiConfig::default()
         .with_frequency(Rate::from_khz(khz))
         .with_mode(SpiMode::_0);
-    if bus.apply_config(&cfg).is_ok() {
-        CURRENT_SPI_KHZ.store(khz, Ordering::Relaxed);
-    }
+    bus.apply_config(&cfg)?;
+    CURRENT_SPI_KHZ.store(khz, Ordering::Relaxed);
+    Ok(())
 }
 
 pub fn default_i2c_config() -> I2cConfig {
