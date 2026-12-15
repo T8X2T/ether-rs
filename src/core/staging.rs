@@ -8,6 +8,10 @@ use crate::{
         nfc::protocols::NfcDump,
         nrf24::driver::{Nrf24SniffTable, Nrf24Spectrum},
         rf::rmt_subghz::MAX_PULSE_TIMINGS,
+        script::{
+            api::{ScriptCanvas, ScriptSourceBuf},
+            vm::ScriptVm,
+        },
     },
     storage::{
         flipper_fs::{DeviceConfig, FilePreview, FileViewerWindow, MAX_CUSTOM_MIFARE_KEYS},
@@ -117,3 +121,6 @@ pub static EXT_SENSORS_STAGING: Mutex<CriticalSectionRawMutex, ExtSensorSnapshot
         gpio43_high: false,
         gpio44_high: false,
     });
+pub static SCRIPT_SOURCE_STAGING: StagingSlot<ScriptSourceBuf> = StagingSlot::new();
+pub static SCRIPT_CANVAS_STAGING: StagingSlot<ScriptCanvas> = StagingSlot::new();
+pub static SCRIPT_VM_STAGING: StaticCell<ScriptVm> = StaticCell::new();

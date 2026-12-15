@@ -13,6 +13,7 @@ use crate::{
         nfc::protocols::NfcDeviceType,
         nrf24::driver::Nrf24DataRate,
         rf::{cc1101::ModulationProfile, protocols::DecodedSubGhz},
+        script::api::ScriptInput,
         usb::ducky::{DuckyEvent, HidConsumerReport, HidMouseReport},
         wifi::{attacks::BeaconSpamMode, scan::WifiApRecord},
     },
@@ -271,11 +272,26 @@ pub enum ExtCommand {
     Stop,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum ScriptCommand {
+    RunBuiltin(u8),
+    RunStaged,
+    Abort,
+}
+
 #[derive(Clone, Debug)]
 pub enum AudioCommand {
     PlayBuiltinRtttl {
         idx: u8,
         sine: bool,
+    },
+    PlayRtttlInline {
+        rtttl: String<128>,
+        sine: bool,
+    },
+    PlayTone {
+        freq_hz: u16,
+        duration_ms: u16,
     },
     PlayRtttlFile {
         path: String<128>,
@@ -324,6 +340,10 @@ pub enum StorageCommand {
         signal_idx: usize,
     },
     LoadDuckyForHid {
+        path: String<128>,
+        filename: String<64>,
+    },
+    LoadScriptForVm {
         path: String<128>,
         filename: String<64>,
     },
@@ -439,6 +459,7 @@ pub enum AppEvent {
         points: u32,
     },
     ExtSensorsReady,
+    ScriptUpdated,
 }
 
 pub struct SendCh0(pub ChannelCreator<Async, 0>);
@@ -467,6 +488,9 @@ pub static USB_COMMANDS: Channel<CriticalSectionRawMutex, UsbCommand, 8> = Chann
 pub static AUDIO_COMMANDS: Channel<CriticalSectionRawMutex, AudioCommand, 4> = Channel::new();
 pub static NRF24_COMMANDS: Channel<CriticalSectionRawMutex, Nrf24Command, 4> = Channel::new();
 pub static EXT_COMMANDS: Channel<CriticalSectionRawMutex, ExtCommand, 4> = Channel::new();
+pub static SCRIPT_COMMANDS: Channel<CriticalSectionRawMutex, ScriptCommand, 4> = Channel::new();
+pub static SCRIPT_INPUT: Channel<CriticalSectionRawMutex, ScriptInput, 4> = Channel::new();
+pub static SCRIPT_ABORT: AtomicBool = AtomicBool::new(false);
 
 /// Arbitrates shared `GPIO43` / `GPIO44` across IR Grove (`IrPinMode::Grove*`),
 /// nRF24L01+ (`CS=44, CE=43`), and GPS UART1 (`RX=44, TX=43`).

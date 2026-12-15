@@ -121,6 +121,22 @@ pub async fn audio_task(mut audio: AudioResources) {
                 };
                 deferred_cmd = play_rtttl_str(&mut audio, scratch, melody, shape).await;
             }
+            AudioCommand::PlayRtttlInline { rtttl, sine } => {
+                let shape = if sine {
+                    WaveShape::SineApprox
+                } else {
+                    WaveShape::Square
+                };
+                deferred_cmd = play_rtttl_str(&mut audio, scratch, rtttl.as_str(), shape).await;
+            }
+            AudioCommand::PlayTone {
+                freq_hz,
+                duration_ms,
+            } => {
+                deferred_cmd =
+                    play_single_tone(&mut audio, scratch, freq_hz, duration_ms.clamp(20, 5000))
+                        .await;
+            }
             AudioCommand::PlayRtttlFile {
                 path,
                 filename,
@@ -225,6 +241,31 @@ async fn play_rtttl_str(
         let _ = APP_EVENTS.try_send(AppEvent::AudioStatus("Bad RTTTL Format"));
         return None;
     };
+    play_note_stream(audio, scratch, iter, shape).await
+}
+
+async fn play_single_tone(
+    audio: &mut AudioResources,
+    scratch: &mut AudioScratch,
+    freq_hz: u16,
+    duration_ms: u16,
+) -> Option<AudioCommand> {
+    let note = crate::modules::audio::rtttl::RtttlNote {
+        freq_hz,
+        duration_ms,
+    };
+    play_note_stream(audio, scratch, core::iter::once(note), WaveShape::SineApprox).await
+}
+
+async fn play_note_stream<I>(
+    audio: &mut AudioResources,
+    scratch: &mut AudioScratch,
+    iter: I,
+    shape: WaveShape,
+) -> Option<AudioCommand>
+where
+    I: Iterator<Item = crate::modules::audio::rtttl::RtttlNote>,
+{
 
     let _gpio40_guard = AUDIO_GPIO40_LOCK.lock().await;
     AUDIO_SPEAKER_ACTIVE.store(true, Ordering::Release);

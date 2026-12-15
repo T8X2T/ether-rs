@@ -18,6 +18,7 @@ use crate::{
             cc1101::ModulationProfile,
             protocols::{DecodedSubGhz, encode_ook},
         },
+        script::api::{MAX_SCRIPT_SOURCE_BYTES, ScriptSourceBuf},
         usb::ducky::{DuckyEvent, DuckyParser},
     },
     storage::{
@@ -38,15 +39,17 @@ use crate::{
         bus::{
             APP_EVENTS, AppEvent, DUCKY_ABORT, DUCKY_STREAM, DuckyStreamMsg, IR_COMMANDS,
             IrCommand, LED_CONFIG_READY, MSC_SD_REQ, MSC_SD_RESP, MscSdRequest, MscSdResponse,
-            NFC_COMMANDS, NfcCommand, RF_COMMANDS, RfCommand, SD_STATUS, STORAGE_COMMANDS,
-            StorageCommand, TELEMETRY_SNAPSHOT, TaggedWebUiSdRequest, TaggedWebUiSdResponse,
-            UI_CONFIG_READY, USB_COMMANDS, USB_MSC_ACTIVE, UsbCommand, WEBUI_SD_REQ, WEBUI_SD_RESP,
-            WebUiSdRequest, WebUiSdResponse, active_keymap,
+            NFC_COMMANDS, NfcCommand, RF_COMMANDS, RfCommand, SCRIPT_COMMANDS, SD_STATUS,
+            STORAGE_COMMANDS, ScriptCommand, StorageCommand, TELEMETRY_SNAPSHOT,
+            TaggedWebUiSdRequest, TaggedWebUiSdResponse, UI_CONFIG_READY, USB_COMMANDS,
+            USB_MSC_ACTIVE, UsbCommand, WEBUI_SD_REQ, WEBUI_SD_RESP, WebUiSdRequest,
+            WebUiSdResponse, active_keymap,
         },
         staging::{
             DEVICE_CONFIG_STAGING, DIR_PAGE_STAGING, FILE_PREVIEW_STAGING, FILE_VIEWER_STAGING,
             GPS_FIX_STAGING, IR_RAW_STAGING, MSC_SECTOR_BUF, NFC_CUSTOM_KEYS, NFC_SAVE_STAGING,
-            RF_TX_STAGING, SUB_SAVE_STAGING, WEBUI_DIR_STAGING, WEBUI_SD_BUF,
+            RF_TX_STAGING, SCRIPT_SOURCE_STAGING, SUB_SAVE_STAGING, WEBUI_DIR_STAGING,
+            WEBUI_SD_BUF,
         },
     },
 };
@@ -1228,6 +1231,58 @@ pub async fn storage_task(dev: SdCardDevice) {
                         DUCKY_ABORT.wait(),
                     )
                     .await;
+                }
+            }
+            StorageCommand::LoadScriptForVm { path, filename } => {
+                {
+                    let mut slot = SCRIPT_SOURCE_STAGING.lock().await;
+                    let buf = slot.get_or_insert_with(ScriptSourceBuf::empty);
+                    buf.name.clear();
+                    for ch in filename.as_str().chars().take(32) {
+                        let _ = buf.name.push(ch);
+                    }
+                    buf.len = 0;
+                }
+                let mut offset: u32 = 0;
+                let mut chunk = [0u8; SD_CHUNK_BYTES];
+                let mut ok = true;
+                while (offset as usize) < MAX_SCRIPT_SOURCE_BYTES {
+                    match sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+                        storage.read_file_chunk_at_offset(
+                            path.as_str(),
+                            filename.as_str(),
+                            offset,
+                            &mut chunk,
+                        )
+                    })
+                    .await
+                    {
+                        Ok((n, eof)) => {
+                            if n > 0 {
+                                let mut slot = SCRIPT_SOURCE_STAGING.lock().await;
+                                if let Some(buf) = slot.as_mut() {
+                                    let avail = MAX_SCRIPT_SOURCE_BYTES.saturating_sub(buf.len);
+                                    let take = n.min(avail);
+                                    buf.data[buf.len..buf.len + take]
+                                        .copy_from_slice(&chunk[..take]);
+                                    buf.len += take;
+                                }
+                            }
+                            offset = offset.saturating_add(n as u32);
+                            if eof || n == 0 {
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    let _ = SCRIPT_COMMANDS.try_send(ScriptCommand::RunStaged);
+                } else {
+                    let _ = APP_EVENTS.try_send(AppEvent::SavedFile("SCRIPT LOAD ERR"));
                 }
             }
             StorageCommand::SaveSubCapture { freq_hz, decoded } => {

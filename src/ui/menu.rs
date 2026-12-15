@@ -13,6 +13,7 @@ pub enum MenuId {
     Files,
     Audio,
     External,
+    Scripts,
     Config,
 }
 
@@ -29,6 +30,7 @@ impl MenuId {
             Self::Files => "Files (SD)",
             Self::Audio => "Audio (I2S / PDM)",
             Self::External => "External / RF 2.4G",
+            Self::Scripts => "Scripts (.js/.bjs)",
             Self::Config => "Config / Info",
         }
     }
@@ -85,6 +87,8 @@ pub enum MenuAction {
     Nrf24Sniffer,
     ExtGps,
     ExtSensors,
+    ScriptsBrowse,
+    ScriptRunBuiltin(u8),
     ConfigBatteryPmic,
     ConfigDisplayBrightness,
     ConfigTheme,
@@ -150,6 +154,7 @@ pub fn build_menu(id: MenuId) -> OptionList<16> {
                 .push("LED Brightness", MenuAction::ConfigLedBrightness)
                 .push("Audio (I2S/PDM)", MenuAction::OpenSubmenu(MenuId::Audio))
                 .push("External / 2.4G", MenuAction::OpenSubmenu(MenuId::External))
+                .push("Scripts (.js)", MenuAction::OpenSubmenu(MenuId::Scripts))
                 .push("Config / Info", MenuAction::OpenSubmenu(MenuId::Config));
         }
         MenuId::SubGhz => {
@@ -217,6 +222,12 @@ pub fn build_menu(id: MenuId) -> OptionList<16> {
                 .push("nRF24 ESB Sniffer", MenuAction::Nrf24Sniffer)
                 .push("GPS NMEA Tracker", MenuAction::ExtGps)
                 .push("Grove I2C Sensors", MenuAction::ExtSensors);
+        }
+        MenuId::Scripts => {
+            list.push("Browse /scripts", MenuAction::ScriptsBrowse)
+                .push("Demo: LED Rainbow", MenuAction::ScriptRunBuiltin(0))
+                .push("Demo: IR TV Power", MenuAction::ScriptRunBuiltin(1))
+                .push("Demo: Canvas+Input", MenuAction::ScriptRunBuiltin(2));
         }
         MenuId::Config => {
             list.push("Battery & PMIC", MenuAction::ConfigBatteryPmic)
@@ -293,7 +304,7 @@ mod tests {
     fn option_list_builder_and_navigator() {
         let mut nav = MenuNavigator::new();
         assert_eq!(nav.current, MenuId::Root);
-        assert_eq!(nav.list.as_slice().len(), 12);
+        assert_eq!(nav.list.as_slice().len(), 13);
 
         nav.move_by(-1);
         assert_eq!(nav.selected_item().label, "Config / Info");
@@ -326,7 +337,7 @@ mod tests {
 
         assert!(nav.pop());
         assert_eq!(nav.current, MenuId::Root);
-        assert_eq!(nav.selected, 11);
+        assert_eq!(nav.selected, 12);
 
         let files = build_menu(MenuId::Files);
         assert_eq!(files.as_slice().len(), 7);
@@ -397,6 +408,11 @@ mod tests {
         assert_eq!(ext.as_slice()[1].action, MenuAction::Nrf24Sniffer);
         assert_eq!(ext.as_slice()[2].action, MenuAction::ExtGps);
         assert_eq!(ext.as_slice()[3].action, MenuAction::ExtSensors);
+
+        let scr = build_menu(MenuId::Scripts);
+        assert_eq!(scr.as_slice().len(), 4);
+        assert_eq!(scr.as_slice()[0].action, MenuAction::ScriptsBrowse);
+        assert_eq!(scr.as_slice()[1].action, MenuAction::ScriptRunBuiltin(0));
 
         assert!(!nav.pop());
     }

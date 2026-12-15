@@ -5,6 +5,7 @@ pub mod input;
 pub mod ir;
 pub mod nfc;
 pub mod rf;
+pub mod script;
 pub mod storage;
 pub mod system;
 pub mod ui;

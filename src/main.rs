@@ -22,12 +22,15 @@ use {
         sys::{
             bus::SLEEP_READY,
             power_ctl::{enter_deep_sleep_rtc, power_cut_immediate},
-            staging::{DASHBOARD_STATE, DISPLAY_STRIP_BUF, ESP_WIFI_CTRL, HP_EXECUTOR},
+            staging::{
+                DASHBOARD_STATE, DISPLAY_STRIP_BUF, ESP_WIFI_CTRL, HP_EXECUTOR, SCRIPT_VM_STAGING,
+            },
         },
         hal::display::STRIP_BUF_BYTES,
         modules::{
             ir::rmt_ir::IrTransceiver,
             rf::{cc1101::Cc1101, rmt_subghz::RmtSubGhz},
+            script::vm::ScriptVm,
         },
         tasks::{
             audio::audio_task,
@@ -37,6 +40,7 @@ use {
             ir::ir_task,
             nfc::nfc_task,
             rf::rf_task,
+            script::script_task,
             storage::storage_task,
             system::{power_gauge_task, rgb_led_task},
             ui::ui_task,
@@ -192,6 +196,9 @@ async fn main(spawner: Spawner) {
     spawner
         .spawn(ext_task(board.ext))
         .expect("spawn ext_task");
+    spawner
+        .spawn(script_task(SCRIPT_VM_STAGING.init(ScriptVm::new())))
+        .expect("spawn script_task");
 
     let strip_buf = DISPLAY_STRIP_BUF.init([0u8; STRIP_BUF_BYTES]);
     let dash_state = DASHBOARD_STATE.init(DashboardState::new());

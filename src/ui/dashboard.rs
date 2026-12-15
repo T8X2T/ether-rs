@@ -19,7 +19,6 @@ use crate::modules::{
 };
 #[cfg(target_arch = "xtensa")]
 use crate::modules::rf::protocols::somfy_cmd_name;
-#[cfg(target_arch = "xtensa")]
 use crate::storage::sd_browser::matches_ext;
 use crate::storage::{
     flipper_fs::{BootApp, FilePreview, KeymapLayout, ScreenTimeout, UiTheme},
@@ -79,6 +78,7 @@ pub enum ActiveView {
     Nrf24Sniffer,
     ExtGps,
     ExtSensors,
+    ScriptRunner,
     FileBrowser(EtherFolder),
     FilePreview,
     FileViewer,
@@ -202,6 +202,7 @@ pub struct ClipboardEntry {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileActionItem {
+    RunScript,
     ViewTextHex,
     Copy,
     Move,
@@ -216,6 +217,7 @@ impl FileActionItem {
     #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
     pub const fn label(self) -> &'static str {
         match self {
+            Self::RunScript => "Run Script (.js/.bjs)",
             Self::ViewTextHex => "View Text / Hex",
             Self::Copy => "Copy Entry",
             Self::Move => "Move (Cut) Entry",
@@ -1129,6 +1131,18 @@ impl DashboardState {
                 self.dirty_body = true;
                 Some(entry.action)
             }
+            MenuAction::ScriptsBrowse => {
+                self.enter_file_browser(
+                    EtherFolder::Scripts,
+                    EtherFolder::Scripts.full_path(),
+                    "Scripts /scripts",
+                );
+                Some(entry.action)
+            }
+            MenuAction::ScriptRunBuiltin(_) => {
+                self.enter_script_runner();
+                Some(entry.action)
+            }
             MenuAction::FilesSdInfo => {
                 self.active_view = ActiveView::SdInfo;
                 self.active_title = "SD Card Info";
@@ -1305,12 +1319,19 @@ impl DashboardState {
         true
     }
 
-    pub fn available_file_actions(&self) -> Vec<FileActionItem, 8> {
-        let mut items: Vec<FileActionItem, 8> = Vec::new();
+    pub fn available_file_actions(&self) -> Vec<FileActionItem, 9> {
+        let mut items: Vec<FileActionItem, 9> = Vec::new();
         let has_target = !self.file_action_target.is_empty()
             && self.file_action_target.as_str() != "."
             && self.file_action_target.as_str() != "..";
         if has_target && !self.file_action_is_dir {
+            if matches_ext(self.file_action_target.as_str(), "JS")
+                || matches_ext(self.file_action_target.as_str(), "BJS")
+                || matches_ext(self.file_action_display.as_str(), "JS")
+                || matches_ext(self.file_action_display.as_str(), "BJS")
+            {
+                let _ = items.push(FileActionItem::RunScript);
+            }
             let _ = items.push(FileActionItem::ViewTextHex);
         }
         if has_target {
@@ -1329,6 +1350,13 @@ impl DashboardState {
             let _ = items.push(FileActionItem::NextPage);
         }
         items
+    }
+
+    pub fn enter_script_runner(&mut self) {
+        self.active_view = ActiveView::ScriptRunner;
+        self.active_title = "Script VM";
+        self.dirty_status = true;
+        self.dirty_body = true;
     }
 
     pub fn open_file_actions(&mut self, target: &str, is_dir: bool) {
@@ -1657,6 +1685,7 @@ impl DashboardState {
                     | ActiveView::Nrf24Sniffer
                     | ActiveView::ExtGps
                     | ActiveView::ExtSensors
+                    | ActiveView::ScriptRunner
             ) {
                 self.draw_ext_frame(display, y).await;
             } else {
@@ -3481,7 +3510,8 @@ impl DashboardState {
             ActiveView::Nrf24Scanner
             | ActiveView::Nrf24Sniffer
             | ActiveView::ExtGps
-            | ActiveView::ExtSensors => {}
+            | ActiveView::ExtSensors
+            | ActiveView::ScriptRunner => {}
         }
     }
 
@@ -3710,6 +3740,60 @@ impl DashboardState {
                 let _ = Text::new("[I2C0 Auto-Probe 1Hz   BACK: Menu]", Point::new(8, 152), text_sec)
                     .draw(display);
             }
+            ActiveView::ScriptRunner => {
+                let slot = crate::sys::staging::SCRIPT_CANVAS_STAGING.lock().await;
+                if let Some(canvas) = slot.as_ref() {
+                    let mut hdr: String<52> = String::new();
+                    let _ = write!(
+                        hdr,
+                        "{} [{}]",
+                        canvas.script_name.as_str(),
+                        canvas.status_msg.as_str()
+                    );
+                    let hdr_style = if canvas.running { text_pri } else { text_chg };
+                    let _ = Text::new(&hdr, Point::new(6, 33), hdr_style).draw(display);
+
+                    for op in &canvas.draw_ops {
+                        match op {
+                            crate::modules::script::api::ScriptDrawOp::Rect { x, y, w, h } => {
+                                let rx = (*x as i32).clamp(0, SCREEN_WIDTH as i32 - 1);
+                                let ry = (*y as i32).clamp(24, SCREEN_HEIGHT as i32 - 18);
+                                let rw = (*w as u32).min(SCREEN_WIDTH as u32);
+                                let rh = (*h as u32).min(SCREEN_HEIGHT as u32);
+                                let _ = Rectangle::new(Point::new(rx, ry), Size::new(rw, rh))
+                                    .into_styled(PrimitiveStyle::with_stroke(pri, 1))
+                                    .draw(display);
+                            }
+                            crate::modules::script::api::ScriptDrawOp::Text { x, y, text } => {
+                                let tx = (*x as i32).clamp(0, SCREEN_WIDTH as i32 - 6);
+                                let ty = (*y as i32).clamp(32, SCREEN_HEIGHT as i32 - 16);
+                                let _ = Text::new(text.as_str(), Point::new(tx, ty), text_pri)
+                                    .draw(display);
+                            }
+                        }
+                    }
+
+                    if canvas.draw_ops.is_empty() {
+                        for (i, line) in canvas.console.iter().enumerate() {
+                            let y = 48 + (i as i32) * 13;
+                            if y < 152 {
+                                let _ = Text::new(line.as_str(), Point::new(8, y), text_sec)
+                                    .draw(display);
+                            }
+                        }
+                    }
+
+                    let footer = if canvas.running {
+                        "[ENC/SEL: Input   BACK: Abort]"
+                    } else {
+                        "[DONE   BACK: Exit]"
+                    };
+                    let _ = Text::new(footer, Point::new(8, 162), text_chg).draw(display);
+                } else {
+                    let _ = Text::new("Loading script...", Point::new(12, 64), text_sec)
+                        .draw(display);
+                }
+            }
             _ => {}
         }
     }
@@ -3727,7 +3811,7 @@ mod tests {
         assert_eq!(dash.nav.selected, 0);
 
         dash.move_selection(-1);
-        assert_eq!(dash.nav.selected, 11);
+        assert_eq!(dash.nav.selected, 12);
         assert_eq!(dash.nav.selected_item().label, "Config / Info");
 
         assert_eq!(dash.select(), None);
@@ -3743,7 +3827,7 @@ mod tests {
 
         assert!(dash.back());
         assert_eq!(dash.nav.current, MenuId::Root);
-        assert_eq!(dash.nav.selected, 11);
+        assert_eq!(dash.nav.selected, 12);
         assert!(!dash.back());
     }
 
@@ -4054,6 +4138,8 @@ mod tests {
                 FileActionItem::Delete,
             ]
         );
+        dash.open_file_actions("DEMO.BJS", false);
+        assert_eq!(dash.available_file_actions()[0], FileActionItem::RunScript);
 
         // Directory actions allow Copy/Move/Mkdir (+ Paste when clipboard set) and hide Rename/Delete/ViewTextHex
         dash.clipboard = Some(ClipboardEntry {

@@ -5,5 +5,6 @@ pub mod ir;
 pub mod nfc;
 pub mod nrf24;
 pub mod rf;
+pub mod script;
 pub mod usb;
 pub mod wifi;

@@ -9,14 +9,16 @@ use crate::{
             INPUT_EVENTS, INPUT_STOP, INPUT_STOPPED, IR_COMMANDS, IR_TELEMETRY, IrCommand,
             LED_COMMANDS, LedCommand, NFC_COMMANDS, NFC_SLEEP_DONE, NRF24_COMMANDS, NfcCommand,
             Nrf24Command, POWER_COMMANDS, PowerCommand, RF_COMMANDS, RF_SLEEP_DONE, RF_TELEMETRY,
-            RfCommand, RfTelemetry, SD_STATUS, SLEEP_READY, STORAGE_COMMANDS, StorageCommand,
-            UI_CONFIG_READY, UI_FIRST_FRAME, USB_COMMANDS, USB_JIGGLER_ACTIVE, USB_MSC_ACTIVE,
-            USB_MSC_READ_SECTORS, USB_MSC_WRITE_SECTORS, UsbCommand, WIFI_COMMANDS,
-            WIFI_PCAP_ACTIVE_CHANNEL, WIFI_PCAP_BEACON_COUNT, WIFI_PCAP_EAPOL_COUNT,
-            WIFI_TX_BEACON_COUNT, WIFI_TX_DEAUTH_COUNT, WifiCommand, set_active_keymap,
+            RfCommand, RfTelemetry, SCRIPT_ABORT, SCRIPT_COMMANDS, SCRIPT_INPUT, SD_STATUS,
+            SLEEP_READY, STORAGE_COMMANDS, ScriptCommand, StorageCommand, UI_CONFIG_READY,
+            UI_FIRST_FRAME, USB_COMMANDS, USB_JIGGLER_ACTIVE, USB_MSC_ACTIVE, USB_MSC_READ_SECTORS,
+            USB_MSC_WRITE_SECTORS, UsbCommand, WIFI_COMMANDS, WIFI_PCAP_ACTIVE_CHANNEL,
+            WIFI_PCAP_BEACON_COUNT, WIFI_PCAP_EAPOL_COUNT, WIFI_TX_BEACON_COUNT,
+            WIFI_TX_DEAUTH_COUNT, WifiCommand, set_active_keymap,
         },
         staging::{
             DEVICE_CONFIG_STAGING, DIR_PAGE_STAGING, FILE_PREVIEW_STAGING, FILE_VIEWER_STAGING,
+            SCRIPT_CANVAS_STAGING,
         },
     },
     hal::{
@@ -29,6 +31,7 @@ use crate::{
     modules::{
         audio::rtttl::BUILTIN_RTTTLS,
         ir::protocols::TVBGONE_CODES,
+        script::api::ScriptInput,
         usb::ducky::{
             CONSUMER_MUTE, CONSUMER_NEXT_TRACK, CONSUMER_PLAY_PAUSE, CONSUMER_PREV_TRACK,
             CONSUMER_VOL_DOWN, CONSUMER_VOL_UP, HidConsumerReport, HidMouseReport, MOUSE_BTN_LEFT,
@@ -287,6 +290,13 @@ async fn handle_input_event(
                         });
                     }
                 }
+            } else if dash.active_view == ActiveView::ScriptRunner {
+                let ev = if step > 0 {
+                    ScriptInput::Right
+                } else {
+                    ScriptInput::Left
+                };
+                let _ = SCRIPT_INPUT.try_send(ev);
             } else {
                 dash.move_selection(step);
                 if dash.active_view == ActiveView::Nrf24Sniffer {
@@ -470,6 +480,9 @@ async fn handle_input_event(
                 ActiveView::ExtGps => {
                     let _ = EXT_COMMANDS.try_send(ExtCommand::ToggleGpsLog);
                 }
+                ActiveView::ScriptRunner => {
+                    let _ = SCRIPT_INPUT.try_send(ScriptInput::Select);
+                }
                 ActiveView::BleLive { advert_mode: false } => {
                     let _ = dash.open_ble_detail();
                 }
@@ -480,6 +493,15 @@ async fn handle_input_event(
                     let actions = dash.available_file_actions();
                     if let Some(&act) = actions.get(dash.file_action_selected) {
                         match act {
+                            FileActionItem::RunScript => {
+                                let fname = dash.file_action_target.clone();
+                                let fpath = dash.dir_path.clone();
+                                dash.enter_script_runner();
+                                let _ = STORAGE_COMMANDS.try_send(StorageCommand::LoadScriptForVm {
+                                    path: fpath,
+                                    filename: fname,
+                                });
+                            }
                             FileActionItem::ViewTextHex => {
                                 let fname = dash.file_action_target.clone();
                                 dash.open_file_viewer(0);
@@ -763,6 +785,17 @@ async fn handle_input_event(
                                 sine: dash.audio_sine_wave,
                             });
                         }
+                    } else if matches_ext(dash.file_preview.name.as_str(), "JS")
+                        || matches_ext(dash.file_preview.name.as_str(), "BJS")
+                    {
+                        dash.last_input_label = "RUN BJS";
+                        let fname = dash.file_preview.name.clone();
+                        let fpath = dash.dir_path.clone();
+                        dash.enter_script_runner();
+                        let _ = STORAGE_COMMANDS.try_send(StorageCommand::LoadScriptForVm {
+                            path: fpath,
+                            filename: fname,
+                        });
                     } else if matches_ext(dash.file_preview.name.as_str(), "TXT")
                         && dash.dir_path.as_str().contains("scripts")
                     {
@@ -1068,11 +1101,15 @@ async fn handle_input_event(
                             | MenuAction::SubGhzSaved
                             | MenuAction::IrSaved
                             | MenuAction::NfcSaved
-                            | MenuAction::UsbRunScript => {
+                            | MenuAction::UsbRunScript
+                            | MenuAction::ScriptsBrowse => {
                                 let _ = STORAGE_COMMANDS.try_send(StorageCommand::ListPath {
                                     path: dash.dir_path.clone(),
                                     page: 0,
                                 });
+                            }
+                            MenuAction::ScriptRunBuiltin(idx) => {
+                                let _ = SCRIPT_COMMANDS.try_send(ScriptCommand::RunBuiltin(idx));
                             }
                             MenuAction::AudioRtttlPlayer => {
                                 let _ = AUDIO_COMMANDS.try_send(AudioCommand::SetVolume(dash.volume));
@@ -1304,6 +1341,19 @@ async fn handle_input_event(
                 ActiveView::ExtGps | ActiveView::ExtSensors => {
                     dash.gps_logging = false;
                     let _ = EXT_COMMANDS.try_send(ExtCommand::Stop);
+                }
+                ActiveView::ScriptRunner => {
+                    let still_running = {
+                        let slot = SCRIPT_CANVAS_STAGING.lock().await;
+                        slot.as_ref().is_some_and(|c| c.running)
+                    };
+                    SCRIPT_ABORT.store(true, Ordering::Release);
+                    let _ = SCRIPT_INPUT.try_send(ScriptInput::Back);
+                    let _ = SCRIPT_COMMANDS.try_send(ScriptCommand::Abort);
+                    if still_running {
+                        dash.dirty_body = true;
+                        return;
+                    }
                 }
                 _ => {}
             }
@@ -1571,6 +1621,11 @@ async fn handle_app_event(
         }
         AppEvent::ExtSensorsReady => {
             if dash.active_view == ActiveView::ExtSensors {
+                dash.dirty_body = true;
+            }
+        }
+        AppEvent::ScriptUpdated => {
+            if dash.active_view == ActiveView::ScriptRunner {
                 dash.dirty_body = true;
             }
         }
