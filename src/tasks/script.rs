@@ -247,10 +247,15 @@ impl ScriptHost for DeviceScriptHost {
 
     async fn wifi_scan(&mut self) -> i32 {
         self.used_wifi = true;
-        let _ = WIFI_COMMANDS.try_send(WifiCommand::StartScan { hop_all: false });
+        if WIFI_COMMANDS
+            .try_send(WifiCommand::StartScan { hop_all: false })
+            .is_err()
+        {
+            return -1;
+        }
         self.abortable_delay(1200).await;
         let _ = WIFI_COMMANDS.try_send(WifiCommand::StopScan);
-        1
+        0
     }
 
     async fn subghz_tx(&mut self, freq_mhz: i32, proto: &str, code: u64, bits: u8) {
@@ -262,13 +267,19 @@ impl ScriptHost for DeviceScriptHost {
         } else {
             433.92
         };
-        let _ = RF_COMMANDS.try_send(RfCommand::TransmitCustom {
-            freq_mhz: freq,
-            preset: ModulationProfile::Ook650Khz,
-            decoded: Some(decoded),
-            raw_pattern: 0,
-            repeats: 4,
-        });
+        if RF_COMMANDS
+            .try_send(RfCommand::TransmitCustom {
+                freq_mhz: freq,
+                preset: ModulationProfile::Ook650Khz,
+                decoded: Some(decoded),
+                raw_pattern: 0,
+                repeats: 4,
+            })
+            .is_err()
+        {
+            println!("[script] rf queue full");
+            return;
+        }
         self.abortable_delay(180).await;
     }
 
@@ -281,18 +292,22 @@ impl ScriptHost for DeviceScriptHost {
             command: cmd,
             repeat: false,
         };
-        let _ = IR_COMMANDS.try_send(IrCommand::SendFrame(frame));
+        if IR_COMMANDS.try_send(IrCommand::SendFrame(frame)).is_err() {
+            println!("[script] ir queue full");
+            return;
+        }
         self.abortable_delay(80).await;
     }
 
     async fn nfc_emulate(&mut self, uid: &[u8]) {
+        if uid.is_empty() {
+            println!("[script] nfc_emulate: empty UID");
+            return;
+        }
         self.used_nfc = true;
         let mut uid_vec: Vec<u8, 10> = Vec::new();
         for &b in uid.iter().take(10) {
             let _ = uid_vec.push(b);
-        }
-        if uid_vec.is_empty() {
-            let _ = uid_vec.extend_from_slice(&[0x04, 0xDE, 0xAD, 0xBE]);
         }
         {
             let mut slot = NFC_SAVE_STAGING.lock().await;
@@ -303,7 +318,9 @@ impl ScriptHost for DeviceScriptHost {
                 0x08,
             ));
         }
-        let _ = NFC_COMMANDS.try_send(NfcCommand::StartEmulate);
+        if NFC_COMMANDS.try_send(NfcCommand::StartEmulate).is_err() {
+            println!("[script] nfc queue full");
+        }
     }
 
     async fn badusb_string(&mut self, text: &str) {
@@ -360,7 +377,10 @@ impl ScriptHost for DeviceScriptHost {
             return false;
         };
         let bytes = data.as_bytes();
-        let len = bytes.len().min(512);
+        if bytes.len() > 512 {
+            return false;
+        }
+        let len = bytes.len();
         matches!(
             webui_sd_rpc_write(
                 &bytes[..len],
