@@ -34,7 +34,7 @@ use core::{
 use embassy_futures::yield_now;
 use embassy_net::{Stack, tcp::TcpSocket};
 use embassy_sync::blocking_mutex::{Mutex as BlockingMutex, raw::CriticalSectionRawMutex};
-use embassy_time::{Duration, with_timeout};
+use embassy_time::{Duration, Instant, with_timeout};
 use esp_alloc::MemoryCapability;
 use heapless::String;
 
@@ -303,6 +303,23 @@ fn parse_content_length(headers: &str) -> usize {
     0
 }
 
+async fn read_with_deadline(
+    socket: &mut TcpSocket<'_>,
+    buf: &mut [u8],
+    per_read: Duration,
+    deadline: Instant,
+) -> Option<usize> {
+    let now = Instant::now();
+    if now >= deadline {
+        return None;
+    }
+    let wait = (deadline - now).min(per_read);
+    match with_timeout(wait, socket.read(buf)).await {
+        Ok(Ok(n)) => Some(n),
+        _ => None,
+    }
+}
+
 async fn send_simple(socket: &mut TcpSocket<'_>, status: &str, ctype: &str, body: &[u8]) {
     let mut hdr: String<192> = String::new();
     let _ = write!(
@@ -371,9 +388,10 @@ async fn handle_post_ap_config(
     let want = content_len.min(body.len());
     let mut got = initial_body.len().min(want);
     body[..got].copy_from_slice(&initial_body[..got]);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while got < want {
-        let Ok(Ok(n)) =
-            with_timeout(Duration::from_secs(3), socket.read(&mut body[got..want])).await
+        let Some(n) =
+            read_with_deadline(socket, &mut body[got..want], Duration::from_secs(3), deadline).await
         else {
             break;
         };
@@ -584,11 +602,18 @@ async fn handle_upload(
         yield_now().await;
     }
 
-    // Stream remaining body bytes from TCP in 512 B chunks.
+    // Stream remaining body bytes from TCP in 512 B chunks within a 120 s total upload deadline.
+    let upload_deadline = Instant::now() + Duration::from_secs(120);
     let mut rx_chunk = [0u8; SD_XFER_CHUNK];
     while remaining > 0 {
         let want = remaining.min(SD_XFER_CHUNK);
-        let Ok(Ok(n)) = with_timeout(Duration::from_secs(5), socket.read(&mut rx_chunk[..want])).await
+        let Some(n) = read_with_deadline(
+            socket,
+            &mut rx_chunk[..want],
+            Duration::from_secs(5),
+            upload_deadline,
+        )
+        .await
         else {
             cleanup_partial_upload(!first, parent, name).await;
             send_simple(socket, "408 Request Timeout", "text/plain", b"timeout").await;
@@ -686,12 +711,14 @@ pub async fn run_webui_server(stack: Stack<'_>) {
             continue;
         }
 
-        // Read HTTP request headers (up to REQ_BUF_LEN).
+        // Read HTTP request headers (up to REQ_BUF_LEN) within a 15 s connection deadline.
+        let req_deadline = Instant::now() + Duration::from_secs(15);
         let mut total = 0usize;
         let mut hdr_end: Option<usize> = None;
         while total < REQ_BUF_LEN {
-            let Ok(Ok(n)) =
-                with_timeout(Duration::from_secs(3), socket.read(&mut req_buf[total..])).await
+            let Some(n) =
+                read_with_deadline(&mut socket, &mut req_buf[total..], Duration::from_secs(3), req_deadline)
+                    .await
             else {
                 break;
             };
