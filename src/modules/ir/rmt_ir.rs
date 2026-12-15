@@ -224,23 +224,42 @@ impl IrTransceiver {
         };
 
         let mut res = Ok(());
-        for chunk in timings.chunks(382) {
-            let mut codes: Vec<u32, 192> = Vec::new();
-            let mut i = 0;
-            while i < chunk.len() && codes.len() < 191 {
-                let (lvl1, len1) = Self::decode_signed(chunk[i]);
-                let (lvl2, len2) = if i + 1 < chunk.len() {
-                    Self::decode_signed(chunk[i + 1])
+        let mut codes: Vec<u32, 192> = Vec::new();
+        let mut pending_half: Option<(Level, u16)> = None;
+
+        for &t in timings {
+            let lvl = if t >= 0 { Level::High } else { Level::Low };
+            let mut rem = t.unsigned_abs().max(1);
+            while rem > 0 {
+                let take = rem.min(32_767) as u16;
+                rem -= take as u32;
+                if let Some((lvl1, len1)) = pending_half.take() {
+                    let _ = codes.push(PulseCode::new(lvl1, len1, lvl, take));
+                    if codes.len() >= 191 {
+                        let _ = codes.push(PulseCode::empty());
+                        if let Err(e) = tx.transmit(&codes).await {
+                            res = Err(e);
+                            break;
+                        }
+                        codes.clear();
+                    }
                 } else {
-                    (Level::Low, 0)
-                };
-                let _ = codes.push(PulseCode::new(lvl1, len1, lvl2, len2));
-                i += 2;
+                    pending_half = Some((lvl, take));
+                }
             }
-            let _ = codes.push(PulseCode::empty());
-            if let Err(e) = tx.transmit(&codes).await {
-                res = Err(e);
+            if res.is_err() {
                 break;
+            }
+        }
+        if res.is_ok() {
+            if let Some((lvl1, len1)) = pending_half.take() {
+                let _ = codes.push(PulseCode::new(lvl1, len1, Level::Low, 0));
+            }
+            if !codes.is_empty() {
+                let _ = codes.push(PulseCode::empty());
+                if let Err(e) = tx.transmit(&codes).await {
+                    res = Err(e);
+                }
             }
         }
         drop(tx);
@@ -291,12 +310,6 @@ impl IrTransceiver {
 
     fn push_pulse(out: &mut Vec<i32, MAX_IR_TIMINGS>, level: Level, len_us: u16) {
         push_active_low_pulse(out, matches!(level, Level::Low), len_us);
-    }
-
-    fn decode_signed(dur: i32) -> (Level, u16) {
-        let lvl = if dur >= 0 { Level::High } else { Level::Low };
-        let mag = dur.unsigned_abs().min(0x7FFF) as u16;
-        (lvl, mag)
     }
 }
 
