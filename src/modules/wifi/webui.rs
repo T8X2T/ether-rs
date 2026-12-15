@@ -534,6 +534,12 @@ async fn handle_download(socket: &mut TcpSocket<'_>, target: &str) {
     }
 }
 
+async fn cleanup_partial_upload(wrote_any: bool, path: String<128>, filename: String<64>) {
+    if wrote_any {
+        let _ = webui_sd_rpc(WebUiSdRequest::DeleteEntry { path, filename }).await;
+    }
+}
+
 async fn handle_upload(
     socket: &mut TcpSocket<'_>,
     target: &str,
@@ -568,6 +574,7 @@ async fn handle_upload(
             Some(WebUiSdResponse::Ok(true))
         );
         if !ok {
+            cleanup_partial_upload(!first, parent, name).await;
             send_simple(socket, "500 Internal Server Error", "text/plain", b"write err").await;
             return;
         }
@@ -583,10 +590,12 @@ async fn handle_upload(
         let want = remaining.min(SD_XFER_CHUNK);
         let Ok(Ok(n)) = with_timeout(Duration::from_secs(5), socket.read(&mut rx_chunk[..want])).await
         else {
+            cleanup_partial_upload(!first, parent, name).await;
             send_simple(socket, "408 Request Timeout", "text/plain", b"timeout").await;
             return;
         };
         if n == 0 {
+            cleanup_partial_upload(!first, parent, name).await;
             send_simple(socket, "400 Bad Request", "text/plain", b"truncated upload").await;
             return;
         }
@@ -604,6 +613,7 @@ async fn handle_upload(
             Some(WebUiSdResponse::Ok(true))
         );
         if !ok {
+            cleanup_partial_upload(!first, parent, name).await;
             send_simple(socket, "500 Internal Server Error", "text/plain", b"write err").await;
             return;
         }
