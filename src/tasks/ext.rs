@@ -210,6 +210,7 @@ async fn run_gps_reader(dev: &mut ExtDevices, baud: GpsBaud) -> Option<AnyCmd> {
     let mut logging = false;
     let mut log_file: String<64> = String::new();
     let mut log_points: u32 = 0;
+    let mut log_errors: u32 = 0;
     let mut last_log = Instant::now();
     let mut last_ui = Instant::now();
     let mut trk_buf: String<160> = String::new();
@@ -249,6 +250,7 @@ async fn run_gps_reader(dev: &mut ExtDevices, baud: GpsBaud) -> Option<AnyCmd> {
                         if ok {
                             logging = true;
                             log_points = 0;
+                            log_errors = 0;
                             let _ = APP_EVENTS.try_send(AppEvent::SavedFile("GPX LOG START"));
                         } else {
                             let _ = APP_EVENTS.try_send(AppEvent::SavedFile("GPX SD ERR"));
@@ -259,18 +261,26 @@ async fn run_gps_reader(dev: &mut ExtDevices, baud: GpsBaud) -> Option<AnyCmd> {
                 } else {
                     let mut dir: String<128> = String::new();
                     let _ = dir.push_str("/ether/gps");
-                    let _ = webui_sd_rpc_write(
-                        GPX_FOOTER.as_bytes(),
-                        WebUiSdRequest::WriteChunk {
-                            path: dir,
-                            filename: log_file.clone(),
-                            len: GPX_FOOTER.len() as u16,
-                            truncate: false,
-                        },
-                    )
-                    .await;
+                    let footer_ok = matches!(
+                        webui_sd_rpc_write(
+                            GPX_FOOTER.as_bytes(),
+                            WebUiSdRequest::WriteChunk {
+                                path: dir,
+                                filename: log_file.clone(),
+                                len: GPX_FOOTER.len() as u16,
+                                truncate: false,
+                            },
+                        )
+                        .await,
+                        Some(WebUiSdResponse::Ok(true))
+                    );
                     logging = false;
-                    let _ = APP_EVENTS.try_send(AppEvent::SavedFile("GPX LOG SAVED"));
+                    let status = if footer_ok && log_errors == 0 {
+                        "GPX LOG SAVED"
+                    } else {
+                        "GPX SAVE ERR"
+                    };
+                    let _ = APP_EVENTS.try_send(AppEvent::SavedFile(status));
                 }
                 let _ = APP_EVENTS.try_send(AppEvent::GpsUpdate {
                     logging,
@@ -314,6 +324,8 @@ async fn run_gps_reader(dev: &mut ExtDevices, baud: GpsBaud) -> Option<AnyCmd> {
                             Some(WebUiSdResponse::Ok(true))
                         ) {
                             log_points = log_points.saturating_add(1);
+                        } else {
+                            log_errors = log_errors.saturating_add(1);
                         }
                     }
                     if last_ui.elapsed() >= Duration::from_millis(350) {
@@ -340,16 +352,22 @@ async fn run_gps_reader(dev: &mut ExtDevices, baud: GpsBaud) -> Option<AnyCmd> {
     if logging {
         let mut dir: String<128> = String::new();
         let _ = dir.push_str("/ether/gps");
-        let _ = webui_sd_rpc_write(
-            GPX_FOOTER.as_bytes(),
-            WebUiSdRequest::WriteChunk {
-                path: dir,
-                filename: log_file,
-                len: GPX_FOOTER.len() as u16,
-                truncate: false,
-            },
-        )
-        .await;
+        let footer_ok = matches!(
+            webui_sd_rpc_write(
+                GPX_FOOTER.as_bytes(),
+                WebUiSdRequest::WriteChunk {
+                    path: dir,
+                    filename: log_file,
+                    len: GPX_FOOTER.len() as u16,
+                    truncate: false,
+                },
+            )
+            .await,
+            Some(WebUiSdResponse::Ok(true))
+        );
+        if !footer_ok || log_errors > 0 {
+            let _ = APP_EVENTS.try_send(AppEvent::SavedFile("GPX SAVE ERR"));
+        }
     }
 
     drop(uart);
