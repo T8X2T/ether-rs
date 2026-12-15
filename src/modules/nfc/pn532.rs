@@ -443,6 +443,44 @@ impl Pn532 {
         Ok(data_len)
     }
 
+    /// Transceives an EMV APDU with `61xx` (`GET RESPONSE`) chaining, returning payload length (excluding SW1/SW2).
+    async fn in_data_exchange_apdu_chained(
+        &mut self,
+        target_num: u8,
+        apdu: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize> {
+        let mut chunk = [0u8; 192];
+        let mut n = self
+            .in_data_exchange_apdu(target_num, apdu, &mut chunk)
+            .await
+            .ok()?;
+        let mut total = 0usize;
+        for _ in 0..4 {
+            if n < 2 {
+                return None;
+            }
+            let sw1 = chunk[n - 2];
+            let sw2 = chunk[n - 1];
+            let pay = n - 2;
+            let copy_len = pay.min(out.len().saturating_sub(total));
+            out[total..total + copy_len].copy_from_slice(&chunk[..copy_len]);
+            total += copy_len;
+            if sw1 == 0x90 && sw2 == 0x00 {
+                return Some(total);
+            }
+            if sw1 != 0x61 {
+                return None;
+            }
+            let get_resp = [0x00, 0xC0, 0x00, 0x00, sw2];
+            n = self
+                .in_data_exchange_apdu(target_num, &get_resp, &mut chunk)
+                .await
+                .ok()?;
+        }
+        None
+    }
+
     /// Executes contactless EMV flow: `SELECT PPSE` -> `SELECT AID` -> `GPO` -> `READ RECORD`.
     pub async fn read_emv_into(&mut self, tag: &Iso14443aTag, out: &mut NfcDump) -> bool {
         out.device_type = NfcDeviceType::EmvIsoDep;
@@ -456,50 +494,44 @@ impl Pn532 {
         out.pages.clear();
 
         let mut info = EmvCardInfo::empty();
-        let mut buf = [0u8; 188];
+        let mut buf = [0u8; 384];
 
         // 1. SELECT PPSE (2PAY.SYS.DDF01)
-        if let Ok(n) = self
-            .in_data_exchange_apdu(tag.target_num, &SELECT_PPSE_APDU, &mut buf)
+        if let Some(n) = self
+            .in_data_exchange_apdu_chained(tag.target_num, &SELECT_PPSE_APDU, &mut buf)
             .await
-            && n >= 2
-            && buf[n - 2] == 0x90
-            && buf[n - 1] == 0x00
         {
-            parse_emv_tlv(&buf[..n - 2], &mut info);
+            parse_emv_tlv(&buf[..n], &mut info);
         }
 
-        // 2. SELECT AID (parsed from PPSE, or probe Visa/Mastercard AIDs as fallback)
-        const FALLBACK_AIDS: [&[u8]; 2] = [
+        // 2. SELECT AID (parsed from PPSE, or probe Visa/MC/Amex/JCB/UnionPay AIDs as fallback)
+        const FALLBACK_AIDS: [&[u8]; 5] = [
             &[0xA0, 0x00, 0x00, 0x00, 0x03, 0x10, 0x10], // Visa
             &[0xA0, 0x00, 0x00, 0x00, 0x04, 0x10, 0x10], // Mastercard
+            &[0xA0, 0x00, 0x00, 0x00, 0x25, 0x01],       // Amex
+            &[0xA0, 0x00, 0x00, 0x00, 0x65, 0x10, 0x10], // JCB
+            &[0xA0, 0x00, 0x00, 0x03, 0x33, 0x01, 0x01, 0x01], // UnionPay
         ];
         let mut aid_selected = false;
         if !info.aid.is_empty()
             && let Some(apdu) = build_select_aid_apdu(&info.aid)
-            && let Ok(n) = self
-                .in_data_exchange_apdu(tag.target_num, &apdu, &mut buf)
+            && let Some(n) = self
+                .in_data_exchange_apdu_chained(tag.target_num, &apdu, &mut buf)
                 .await
-            && n >= 2
-            && buf[n - 2] == 0x90
-            && buf[n - 1] == 0x00
         {
-            parse_emv_tlv(&buf[..n - 2], &mut info);
+            parse_emv_tlv(&buf[..n], &mut info);
             aid_selected = true;
         }
         if !aid_selected {
             for &aid in &FALLBACK_AIDS {
                 if let Some(apdu) = build_select_aid_apdu(aid)
-                    && let Ok(n) = self
-                        .in_data_exchange_apdu(tag.target_num, &apdu, &mut buf)
+                    && let Some(n) = self
+                        .in_data_exchange_apdu_chained(tag.target_num, &apdu, &mut buf)
                         .await
-                    && n >= 2
-                    && buf[n - 2] == 0x90
-                    && buf[n - 1] == 0x00
                 {
                     info.aid.clear();
                     let _ = info.aid.extend_from_slice(aid);
-                    parse_emv_tlv(&buf[..n - 2], &mut info);
+                    parse_emv_tlv(&buf[..n], &mut info);
                     aid_selected = true;
                     break;
                 }
@@ -509,14 +541,11 @@ impl Pn532 {
         // 3. GET PROCESSING OPTIONS (GPO)
         if aid_selected {
             let gpo = build_gpo_apdu(info.pdol_total_len as usize);
-            if let Ok(n) = self
-                .in_data_exchange_apdu(tag.target_num, &gpo, &mut buf)
+            if let Some(n) = self
+                .in_data_exchange_apdu_chained(tag.target_num, &gpo, &mut buf)
                 .await
-                && n >= 2
-                && buf[n - 2] == 0x90
-                && buf[n - 1] == 0x00
             {
-                parse_emv_tlv(&buf[..n - 2], &mut info);
+                parse_emv_tlv(&buf[..n], &mut info);
             }
 
             // 4. READ RECORD across AFL entries (bounded to max 8 records)
@@ -532,14 +561,11 @@ impl Pn532 {
                             break;
                         }
                         let apdu = build_read_record_apdu(sfi, rec);
-                        if let Ok(n) = self
-                            .in_data_exchange_apdu(tag.target_num, &apdu, &mut buf)
+                        if let Some(n) = self
+                            .in_data_exchange_apdu_chained(tag.target_num, &apdu, &mut buf)
                             .await
-                            && n >= 2
-                            && buf[n - 2] == 0x90
-                            && buf[n - 1] == 0x00
                         {
-                            parse_emv_tlv(&buf[..n - 2], &mut info);
+                            parse_emv_tlv(&buf[..n], &mut info);
                         }
                         reads += 1;
                     }
@@ -548,21 +574,22 @@ impl Pn532 {
                 for sfi in 1..=2u8 {
                     for rec in 1..=2u8 {
                         let apdu = build_read_record_apdu(sfi, rec);
-                        if let Ok(n) = self
-                            .in_data_exchange_apdu(tag.target_num, &apdu, &mut buf)
+                        if let Some(n) = self
+                            .in_data_exchange_apdu_chained(tag.target_num, &apdu, &mut buf)
                             .await
-                            && n >= 2
-                            && buf[n - 2] == 0x90
-                            && buf[n - 1] == 0x00
                         {
-                            parse_emv_tlv(&buf[..n - 2], &mut info);
+                            parse_emv_tlv(&buf[..n], &mut info);
                         }
                     }
                 }
             }
         }
 
-        let ok = info.has_any_data();
+        let ok = aid_selected
+            && (!info.pan_bcd.is_empty()
+                || info.has_expiry
+                || !info.afl.is_empty()
+                || info.atc.is_some());
         out.emv = Some(info);
         ok
     }

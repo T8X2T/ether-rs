@@ -73,6 +73,7 @@ impl EmvCardInfo {
         }
     }
 
+    #[allow(dead_code)]
     pub fn has_any_data(&self) -> bool {
         !self.aid.is_empty() || !self.pan_bcd.is_empty() || !self.app_label.is_empty()
     }
