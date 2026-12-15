@@ -12,6 +12,7 @@ use embassy_net::{
     IpEndpoint, Stack,
     udp::{PacketMetadata, UdpSocket},
 };
+use embassy_time::{Duration, Instant};
 use esp_println::println;
 
 const DHCP_SERVER_PORT: u16 = 67;
@@ -22,10 +23,12 @@ const DHCP_MSG_DISCOVER: u8 = 1;
 const DHCP_MSG_OFFER: u8 = 2;
 const DHCP_MSG_REQUEST: u8 = 3;
 const DHCP_MSG_ACK: u8 = 5;
+const DHCP_MSG_NAK: u8 = 6;
 
 const OPT_SUBNET_MASK: u8 = 1;
 const OPT_ROUTER: u8 = 3;
 const OPT_DNS: u8 = 6;
+const OPT_REQUESTED_IP: u8 = 50;
 const OPT_LEASE_TIME: u8 = 51;
 const OPT_MSG_TYPE: u8 = 53;
 const OPT_SERVER_ID: u8 = 54;
@@ -41,12 +44,11 @@ pub static ACTIVE_DHCP_LEASES: AtomicU8 = AtomicU8::new(0);
 #[derive(Clone, Copy)]
 struct LeaseEntry {
     mac: [u8; 6],
-    used: bool,
+    expires_at: Option<Instant>,
 }
 
 struct LeasePool {
     entries: [LeaseEntry; LEASE_POOL_COUNT],
-    next_evict: usize,
 }
 
 impl LeasePool {
@@ -54,35 +56,112 @@ impl LeasePool {
         Self {
             entries: [LeaseEntry {
                 mac: [0u8; 6],
-                used: false,
+                expires_at: None,
             }; LEASE_POOL_COUNT],
-            next_evict: 0,
         }
     }
 
-    fn assign(&mut self, mac: [u8; 6]) -> Ipv4Addr {
-        for (i, e) in self.entries.iter().enumerate() {
-            if e.used && e.mac == mac {
-                return Self::ip_for_slot(i);
+    fn expire_stale(&mut self, now: Instant) {
+        let mut changed = false;
+        for e in self.entries.iter_mut() {
+            if let Some(exp) = e.expires_at
+                && now >= exp
+            {
+                e.expires_at = None;
+                changed = true;
             }
         }
-        for (i, e) in self.entries.iter_mut().enumerate() {
-            if !e.used {
-                e.mac = mac;
-                e.used = true;
-                self.publish_count();
-                return Self::ip_for_slot(i);
+        if changed {
+            self.publish_count();
+        }
+    }
+
+    fn slot_for_ip(ip: Ipv4Addr) -> Option<usize> {
+        let ap = AP_IP.octets();
+        let oct = ip.octets();
+        if oct[0] == ap[0] && oct[1] == ap[1] && oct[2] == ap[2] && oct[3] >= LEASE_POOL_START {
+            let slot = (oct[3] - LEASE_POOL_START) as usize;
+            if slot < LEASE_POOL_COUNT {
+                return Some(slot);
             }
         }
-        let slot = self.next_evict % LEASE_POOL_COUNT;
-        self.next_evict = self.next_evict.wrapping_add(1);
-        self.entries[slot] = LeaseEntry { mac, used: true };
+        None
+    }
+
+    fn find_mac(&self, mac: [u8; 6]) -> Option<usize> {
+        self.entries
+            .iter()
+            .position(|e| e.expires_at.is_some() && e.mac == mac)
+    }
+
+    /// Soft-offers an IP on DISCOVER without committing a lease or evicting live clients.
+    fn offer_for(&mut self, mac: [u8; 6], req_ip: Option<Ipv4Addr>, now: Instant) -> Option<Ipv4Addr> {
+        self.expire_stale(now);
+        if let Some(slot) = self.find_mac(mac) {
+            return Some(Self::ip_for_slot(slot));
+        }
+        if let Some(ip) = req_ip
+            && let Some(slot) = Self::slot_for_ip(ip)
+            && self.entries[slot].expires_at.is_none()
+        {
+            return Some(ip);
+        }
+        self.entries
+            .iter()
+            .position(|e| e.expires_at.is_none())
+            .map(Self::ip_for_slot)
+    }
+
+    /// Commits or renews a lease on REQUEST; returns `None` (for DHCPNAK) if unavailable/conflicting.
+    fn commit_request(
+        &mut self,
+        mac: [u8; 6],
+        req_ip: Option<Ipv4Addr>,
+        now: Instant,
+    ) -> Option<Ipv4Addr> {
+        self.expire_stale(now);
+        let exp = now + Duration::from_secs(LEASE_TIME_SECS as u64);
+        if let Some(owned) = self.find_mac(mac) {
+            if let Some(ip) = req_ip {
+                let slot = Self::slot_for_ip(ip)?;
+                if slot != owned {
+                    if self.entries[slot].expires_at.is_some() {
+                        return None;
+                    }
+                    self.entries[owned].expires_at = None;
+                    self.entries[slot] = LeaseEntry {
+                        mac,
+                        expires_at: Some(exp),
+                    };
+                    self.publish_count();
+                    return Some(ip);
+                }
+            }
+            self.entries[owned].expires_at = Some(exp);
+            self.publish_count();
+            return Some(Self::ip_for_slot(owned));
+        }
+
+        let slot = if let Some(ip) = req_ip {
+            let s = Self::slot_for_ip(ip)?;
+            if self.entries[s].expires_at.is_some() {
+                return None;
+            }
+            s
+        } else {
+            self.entries.iter().position(|e| e.expires_at.is_none())?
+        };
+
+        self.entries[slot] = LeaseEntry {
+            mac,
+            expires_at: Some(exp),
+        };
         self.publish_count();
-        Self::ip_for_slot(slot)
+        Some(Self::ip_for_slot(slot))
     }
 
     fn publish_count(&self) {
-        let count = self.entries.iter().filter(|e| e.used).count() as u8;
+        let count = self.entries.iter().filter(|e| e.expires_at.is_some()).count() as u8;
         ACTIVE_DHCP_LEASES.store(count, Ordering::Relaxed);
     }
 
@@ -92,10 +171,14 @@ impl LeasePool {
     }
 }
 
-fn parse_dhcp_msg_type(pkt: &[u8]) -> Option<u8> {
+fn parse_dhcp_request(pkt: &[u8]) -> Option<(u8, Option<Ipv4Addr>)> {
     if pkt.len() < 240 || pkt[0] != 1 || pkt[236..240] != DHCP_MAGIC_COOKIE {
         return None;
     }
+    let ciaddr = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
+    let ciaddr_opt = (!ciaddr.is_unspecified()).then_some(ciaddr);
+    let mut msg_type = None;
+    let mut opt50 = None;
     let mut i = 240;
     while i < pkt.len() {
         let opt = pkt[i];
@@ -115,11 +198,18 @@ fn parse_dhcp_msg_type(pkt: &[u8]) -> Option<u8> {
             break;
         }
         if opt == OPT_MSG_TYPE && len == 1 {
-            return Some(pkt[data_start]);
+            msg_type = Some(pkt[data_start]);
+        } else if opt == OPT_REQUESTED_IP && len == 4 {
+            opt50 = Some(Ipv4Addr::new(
+                pkt[data_start],
+                pkt[data_start + 1],
+                pkt[data_start + 2],
+                pkt[data_start + 3],
+            ));
         }
         i = data_start + len;
     }
-    None
+    msg_type.map(|t| (t, opt50.or(ciaddr_opt)))
 }
 
 fn build_dhcp_reply(
@@ -152,10 +242,12 @@ fn build_dhcp_reply(
 
     push_opt(OPT_MSG_TYPE, &[reply_type]);
     push_opt(OPT_SERVER_ID, &AP_IP.octets());
-    push_opt(OPT_LEASE_TIME, &LEASE_TIME_SECS.to_be_bytes());
-    push_opt(OPT_SUBNET_MASK, &[255, 255, 255, 0]);
-    push_opt(OPT_ROUTER, &AP_IP.octets());
-    push_opt(OPT_DNS, &AP_IP.octets());
+    if reply_type != DHCP_MSG_NAK {
+        push_opt(OPT_LEASE_TIME, &LEASE_TIME_SECS.to_be_bytes());
+        push_opt(OPT_SUBNET_MASK, &[255, 255, 255, 0]);
+        push_opt(OPT_ROUTER, &AP_IP.octets());
+        push_opt(OPT_DNS, &AP_IP.octets());
+    }
     out[pos] = OPT_END;
     pos += 1;
     pos.max(300)
@@ -185,17 +277,23 @@ pub async fn run_dhcp_server(stack: Stack<'_>) {
         let Ok((n, _src)) = socket.recv_from(&mut pkt_buf).await else {
             continue;
         };
-        let Some(msg_type) = parse_dhcp_msg_type(&pkt_buf[..n]) else {
+        let Some((msg_type, req_ip)) = parse_dhcp_request(&pkt_buf[..n]) else {
             continue;
-        };
-        let reply_type = match msg_type {
-            DHCP_MSG_DISCOVER => DHCP_MSG_OFFER,
-            DHCP_MSG_REQUEST => DHCP_MSG_ACK,
-            _ => continue,
         };
         let mut mac = [0u8; 6];
         mac.copy_from_slice(&pkt_buf[28..34]);
-        let ip = pool.assign(mac);
+        let now = Instant::now();
+        let (reply_type, ip) = match msg_type {
+            DHCP_MSG_DISCOVER => match pool.offer_for(mac, req_ip, now) {
+                Some(ip) => (DHCP_MSG_OFFER, ip),
+                None => continue,
+            },
+            DHCP_MSG_REQUEST => match pool.commit_request(mac, req_ip, now) {
+                Some(ip) => (DHCP_MSG_ACK, ip),
+                None => (DHCP_MSG_NAK, Ipv4Addr::UNSPECIFIED),
+            },
+            _ => continue,
+        };
         let reply_len = build_dhcp_reply(&pkt_buf[..n], reply_type, ip, &mut reply_buf);
         let _ = socket.send_to(&reply_buf[..reply_len], bcast).await;
     }
