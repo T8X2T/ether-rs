@@ -684,6 +684,7 @@ pub fn reset_wifi_attack_counters() {
 }
 
 pub static RMT_TX_BORROW_GATE: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
+static RMT_BORROW_OP_LOCK: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
 pub static RMT_BORROW_STATE: Mutex<CriticalSectionRawMutex, RmtBorrowState> =
     Mutex::new(RmtBorrowState::Idle);
 pub static LED_RMT_RELEASED: Signal<CriticalSectionRawMutex, SendCh0> = Signal::new();
@@ -703,13 +704,15 @@ pub static UI_CONFIG_READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 /// Borrows RMT `CH0` from `rgb_led_task` with a 200 ms timeout and race-free cancellation.
 pub async fn acquire_led_ch0() -> Option<ChannelCreator<Async, 0>> {
+    let _op = RMT_BORROW_OP_LOCK.lock().await;
     let deadline = Instant::now() + Duration::from_millis(200);
+    // Reset signals BEFORE publishing `Requested` so a concurrent release cannot be erased.
+    LED_RMT_RELEASED.reset();
+    LED_RMT_RETURN.reset();
     {
         let mut st = RMT_BORROW_STATE.lock().await;
         *st = RmtBorrowState::Requested;
     }
-    LED_RMT_RELEASED.reset();
-    LED_RMT_RETURN.reset();
     if with_timeout(
         Duration::from_millis(200),
         LED_COMMANDS.send(LedCommand::ReleaseForTx),
@@ -738,8 +741,10 @@ pub async fn acquire_led_ch0() -> Option<ChannelCreator<Async, 0>> {
                 was_granted
             };
             if granted {
-                let ch0 = LED_RMT_RELEASED.wait().await;
-                LED_RMT_RETURN.signal(ch0);
+                if let Ok(ch0) = with_timeout(Duration::from_millis(50), LED_RMT_RELEASED.wait()).await
+                {
+                    LED_RMT_RETURN.signal(ch0);
+                }
             }
             None
         }
