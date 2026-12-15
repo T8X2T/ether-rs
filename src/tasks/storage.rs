@@ -11,6 +11,7 @@ use crate::{
         SharedSpiBus, set_spi_freq_khz,
     },
     modules::{
+        ext::gps::format_gps_tag_comment,
         ir::protocols::{IrFrame, IrProtocol},
         nfc::protocols::{NfcDeviceType, NfcDump},
         rf::{
@@ -44,8 +45,8 @@ use crate::{
         },
         staging::{
             DEVICE_CONFIG_STAGING, DIR_PAGE_STAGING, FILE_PREVIEW_STAGING, FILE_VIEWER_STAGING,
-            IR_RAW_STAGING, MSC_SECTOR_BUF, NFC_CUSTOM_KEYS, NFC_SAVE_STAGING, RF_TX_STAGING,
-            SUB_SAVE_STAGING, WEBUI_DIR_STAGING, WEBUI_SD_BUF,
+            GPS_FIX_STAGING, IR_RAW_STAGING, MSC_SECTOR_BUF, NFC_CUSTOM_KEYS, NFC_SAVE_STAGING,
+            RF_TX_STAGING, SUB_SAVE_STAGING, WEBUI_DIR_STAGING, WEBUI_SD_BUF,
         },
     },
 };
@@ -1246,6 +1247,23 @@ pub async fn storage_task(dev: SdCardDevice) {
                     save_sub_raw_chunked(&mut storage, spi_bus, fname.as_str(), freq_hz).await
                 };
                 if saved.is_ok() {
+                    let gps_tag = {
+                        let fix = GPS_FIX_STAGING.lock().await;
+                        let mut tag: String<64> = String::new();
+                        format_gps_tag_comment(&fix, &mut tag);
+                        tag
+                    };
+                    if !gps_tag.is_empty() {
+                        let _ = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+                            storage.write_file_chunk_at_path(
+                                "/ether/subghz",
+                                fname.as_str(),
+                                gps_tag.as_bytes(),
+                                false,
+                            )
+                        })
+                        .await;
+                    }
                     println!("[sd] saved {}", fname.as_str());
                     let _ = APP_EVENTS.try_send(AppEvent::SavedFile("SAVED .SUB"));
                 }
@@ -1524,7 +1542,7 @@ async fn handle_webui_sd_req(
                 eof: true,
                 ok: false,
             },
-            WebUiSdRequest::NextAudioSeq => WebUiSdResponse::Seq(0),
+            WebUiSdRequest::NextAudioSeq | WebUiSdRequest::NextGpsSeq => WebUiSdResponse::Seq(0),
             WebUiSdRequest::WriteChunk { .. }
             | WebUiSdRequest::DeleteEntry { .. }
             | WebUiSdRequest::PatchWavHeader { .. } => WebUiSdResponse::Ok(false),
@@ -1649,6 +1667,21 @@ async fn handle_webui_sd_req(
         WebUiSdRequest::NextAudioSeq => {
             let res = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
                 storage.ensure_audio_dir_and_next_seq()
+            })
+            .await;
+            match res {
+                Ok(seq) => WebUiSdResponse::Seq(seq),
+                Err(ref e) => {
+                    if is_sd_device_error(e) {
+                        mark_sd_unmounted(storage).await;
+                    }
+                    WebUiSdResponse::Seq(0)
+                }
+            }
+        }
+        WebUiSdRequest::NextGpsSeq => {
+            let res = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+                storage.ensure_gps_dir_and_next_seq()
             })
             .await;
             match res {

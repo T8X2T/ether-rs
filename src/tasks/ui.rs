@@ -5,15 +5,15 @@ use crate::{
         bus::{
             APP_EVENTS, AUDIO_BUSY, AUDIO_COMMANDS, AUDIO_GPIO40_LOCK, AUDIO_REC_SECS,
             AUDIO_SPEAKER_ACTIVE, AUDIO_VU_PCT, AppEvent, AudioCommand, BATTERY_TELEMETRY,
-            BLE_COMMANDS, BleCommand, DISPLAY_REINIT_NEEDED, INPUT_EVENTS, INPUT_STOP,
-            INPUT_STOPPED, IR_COMMANDS, IR_TELEMETRY, IrCommand, LED_COMMANDS, LedCommand,
-            NFC_COMMANDS, NFC_SLEEP_DONE, NfcCommand, POWER_COMMANDS, PowerCommand, RF_COMMANDS,
-            RF_SLEEP_DONE, RF_TELEMETRY, RfCommand, RfTelemetry, SD_STATUS, SLEEP_READY,
-            STORAGE_COMMANDS, StorageCommand, UI_CONFIG_READY, UI_FIRST_FRAME, USB_COMMANDS,
-            USB_JIGGLER_ACTIVE, USB_MSC_ACTIVE, USB_MSC_READ_SECTORS, USB_MSC_WRITE_SECTORS,
-            UsbCommand, WIFI_COMMANDS, WIFI_PCAP_ACTIVE_CHANNEL, WIFI_PCAP_BEACON_COUNT,
-            WIFI_PCAP_EAPOL_COUNT, WIFI_TX_BEACON_COUNT, WIFI_TX_DEAUTH_COUNT, WifiCommand,
-            set_active_keymap,
+            BLE_COMMANDS, BleCommand, DISPLAY_REINIT_NEEDED, EXT_COMMANDS, ExtCommand,
+            INPUT_EVENTS, INPUT_STOP, INPUT_STOPPED, IR_COMMANDS, IR_TELEMETRY, IrCommand,
+            LED_COMMANDS, LedCommand, NFC_COMMANDS, NFC_SLEEP_DONE, NRF24_COMMANDS, NfcCommand,
+            Nrf24Command, POWER_COMMANDS, PowerCommand, RF_COMMANDS, RF_SLEEP_DONE, RF_TELEMETRY,
+            RfCommand, RfTelemetry, SD_STATUS, SLEEP_READY, STORAGE_COMMANDS, StorageCommand,
+            UI_CONFIG_READY, UI_FIRST_FRAME, USB_COMMANDS, USB_JIGGLER_ACTIVE, USB_MSC_ACTIVE,
+            USB_MSC_READ_SECTORS, USB_MSC_WRITE_SECTORS, UsbCommand, WIFI_COMMANDS,
+            WIFI_PCAP_ACTIVE_CHANNEL, WIFI_PCAP_BEACON_COUNT, WIFI_PCAP_EAPOL_COUNT,
+            WIFI_TX_BEACON_COUNT, WIFI_TX_DEAUTH_COUNT, WifiCommand, set_active_keymap,
         },
         staging::{
             DEVICE_CONFIG_STAGING, DIR_PAGE_STAGING, FILE_PREVIEW_STAGING, FILE_VIEWER_STAGING,
@@ -289,6 +289,9 @@ async fn handle_input_event(
                 }
             } else {
                 dash.move_selection(step);
+                if dash.active_view == ActiveView::Nrf24Sniffer {
+                    let _ = NRF24_COMMANDS.try_send(Nrf24Command::SetChannel(dash.nrf24_channel));
+                }
             }
         }
         InputEvent::SelectShort => {
@@ -458,6 +461,14 @@ async fn handle_input_event(
                         dash.dirty_body = true;
                         let _ = AUDIO_COMMANDS.try_send(AudioCommand::StartMicRec);
                     }
+                }
+                ActiveView::Nrf24Sniffer => {
+                    dash.nrf24_rate = dash.nrf24_rate.next();
+                    dash.dirty_body = true;
+                    let _ = NRF24_COMMANDS.try_send(Nrf24Command::SetRate(dash.nrf24_rate));
+                }
+                ActiveView::ExtGps => {
+                    let _ = EXT_COMMANDS.try_send(ExtCommand::ToggleGpsLog);
                 }
                 ActiveView::BleLive { advert_mode: false } => {
                     let _ = dash.open_ble_detail();
@@ -1069,6 +1080,33 @@ async fn handle_input_event(
                             MenuAction::AudioMicRecorder => {
                                 let _ = AUDIO_COMMANDS.try_send(AudioCommand::StartMicRec);
                             }
+                            MenuAction::Nrf24Scanner => {
+                                let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
+                                let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
+                                let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
+                                let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
+                                let _ = NRF24_COMMANDS.try_send(Nrf24Command::StartScanner);
+                            }
+                            MenuAction::Nrf24Sniffer => {
+                                let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
+                                let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
+                                let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
+                                let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
+                                let _ = NRF24_COMMANDS.try_send(Nrf24Command::StartSniffer {
+                                    channel: dash.nrf24_channel,
+                                    rate: dash.nrf24_rate,
+                                });
+                            }
+                            MenuAction::ExtGps => {
+                                let _ = EXT_COMMANDS.try_send(ExtCommand::StartGps {
+                                    baud: dash.gps_baud,
+                                });
+                            }
+                            MenuAction::ExtSensors => {
+                                let _ = EXT_COMMANDS.try_send(ExtCommand::StartSensors);
+                            }
                             MenuAction::FilesSdInfo => {
                                 let _ = STORAGE_COMMANDS.try_send(StorageCommand::MountRefresh);
                             }
@@ -1115,6 +1153,14 @@ async fn handle_input_event(
                         dash.dirty_body = true;
                         let _ = IR_COMMANDS.try_send(IrCommand::StartUniversalSweep { category: cat });
                     }
+                }
+                ActiveView::ExtGps => {
+                    dash.gps_baud = dash.gps_baud.next();
+                    dash.dirty_body = true;
+                    let _ = EXT_COMMANDS.try_send(ExtCommand::StartGps {
+                        baud: dash.gps_baud,
+                    });
+                    let _ = APP_EVENTS.try_send(AppEvent::SavedFile(dash.gps_baud.label()));
                 }
                 ActiveView::NfcLive => {
                     let _ = STORAGE_COMMANDS.try_send(StorageCommand::SaveNfcCapture);
@@ -1252,6 +1298,13 @@ async fn handle_input_event(
                     dash.usb_msc_mounted = false;
                     let _ = USB_COMMANDS.try_send(UsbCommand::StopMsc);
                 }
+                ActiveView::Nrf24Scanner | ActiveView::Nrf24Sniffer => {
+                    let _ = NRF24_COMMANDS.try_send(Nrf24Command::Stop);
+                }
+                ActiveView::ExtGps | ActiveView::ExtSensors => {
+                    dash.gps_logging = false;
+                    let _ = EXT_COMMANDS.try_send(ExtCommand::Stop);
+                }
                 _ => {}
             }
             let was_browser = matches!(dash.active_view, ActiveView::FileBrowser(_));
@@ -1276,6 +1329,8 @@ async fn handle_input_event(
             let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
             let _ = USB_COMMANDS.try_send(UsbCommand::Abort);
             let _ = AUDIO_COMMANDS.try_send(AudioCommand::Stop);
+            let _ = NRF24_COMMANDS.try_send(Nrf24Command::Stop);
+            let _ = EXT_COMMANDS.try_send(ExtCommand::Stop);
             let _ = embassy_time::with_timeout(Duration::from_millis(250), INPUT_STOPPED.wait())
                 .await;
             let _ = embassy_time::with_timeout(Duration::from_millis(250), RF_SLEEP_DONE.wait())
@@ -1485,6 +1540,37 @@ async fn handle_app_event(
             dash.ducky_reports_sent = reports;
             dash.ducky_running = running;
             if dash.active_view == ActiveView::UsbDucky {
+                dash.dirty_body = true;
+            }
+        }
+        AppEvent::Nrf24Status { detected } => {
+            dash.nrf24_detected = Some(detected);
+            if matches!(
+                dash.active_view,
+                ActiveView::Nrf24Scanner | ActiveView::Nrf24Sniffer
+            ) {
+                dash.dirty_body = true;
+            }
+        }
+        AppEvent::Nrf24SpectrumReady => {
+            if dash.active_view == ActiveView::Nrf24Scanner {
+                dash.dirty_body = true;
+            }
+        }
+        AppEvent::Nrf24SniffReady => {
+            if dash.active_view == ActiveView::Nrf24Sniffer {
+                dash.dirty_body = true;
+            }
+        }
+        AppEvent::GpsUpdate { logging, points } => {
+            dash.gps_logging = logging;
+            dash.gps_points = points;
+            if dash.active_view == ActiveView::ExtGps {
+                dash.dirty_body = true;
+            }
+        }
+        AppEvent::ExtSensorsReady => {
+            if dash.active_view == ActiveView::ExtSensors {
                 dash.dirty_body = true;
             }
         }

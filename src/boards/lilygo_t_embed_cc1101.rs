@@ -81,7 +81,7 @@ mod xtensa_impl {
             DMA_CH0, DMA_CH1, GPIO0, GPIO1, GPIO2, GPIO3, GPIO4, GPIO5, GPIO6, GPIO7, GPIO8, GPIO9,
             GPIO10, GPIO11, GPIO12, GPIO13, GPIO14, GPIO15, GPIO16, GPIO17, GPIO18, GPIO19, GPIO20,
             GPIO21, GPIO38, GPIO39, GPIO40, GPIO41, GPIO42, GPIO43, GPIO44, GPIO45, GPIO46, GPIO47,
-            GPIO48, I2C0, I2S0, LEDC, RMT, SPI2, USB0,
+            GPIO48, I2C0, I2S0, LEDC, RMT, SPI2, UART1, USB0,
         },
         rmt::{ChannelCreator, Rmt},
         spi::{
@@ -182,6 +182,12 @@ mod xtensa_impl {
         pub mic_data: GPIO42<'static>,
     }
 
+    pub struct ExtDevices {
+        pub spi_bus: &'static SharedSpiBus,
+        pub i2c: SharedI2cDevice,
+        pub uart1: UART1<'static>,
+    }
+
     pub struct BoardPeripherals {
         pub power: PowerHold,
         pub aux_pins: AuxPins,
@@ -194,6 +200,7 @@ mod xtensa_impl {
         pub rmt: RmtChannels,
         pub usb: UsbOtgResources,
         pub audio: AudioResources,
+        pub ext: ExtDevices,
     }
 
     pub struct BoardResources {
@@ -238,6 +245,7 @@ mod xtensa_impl {
         pub i2s_dout: GPIO7<'static>,
         pub i2s_mclk_mic_clk: GPIO39<'static>,
         pub pdm_mic_data: GPIO42<'static>,
+        pub uart1: UART1<'static>,
     }
 
     pub async fn init_board(mut res: BoardResources) -> BoardPeripherals {
@@ -370,6 +378,11 @@ mod xtensa_impl {
                 dout: res.i2s_dout,
                 mclk_mic_clk: res.i2s_mclk_mic_clk,
                 mic_data: res.pdm_mic_data,
+            },
+            ext: ExtDevices {
+                spi_bus: spi_mutex,
+                i2c: I2cDevice::new(i2c_mutex),
+                uart1: res.uart1,
             },
         }
     }

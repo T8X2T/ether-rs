@@ -6,8 +6,10 @@ use core::fmt::Write;
 use crate::modules::{
     audio::rtttl::BUILTIN_RTTTLS,
     ble::advert::BleScanTable,
+    ext::gps::GpsBaud,
     ir::{protocols::IrFrame, rmt_ir::IrPinMode, universal::IrUniversalCategory},
     nfc::protocols::NfcDeviceType,
+    nrf24::driver::Nrf24DataRate,
     rf::{
         cc1101::{ModulationProfile, band_for_freq},
         protocols::{DecodedSubGhz, SubGhzProtocol},
@@ -73,6 +75,10 @@ pub enum ActiveView {
     UsbMsc,
     AudioPlayer,
     AudioMic,
+    Nrf24Scanner,
+    Nrf24Sniffer,
+    ExtGps,
+    ExtSensors,
     FileBrowser(EtherFolder),
     FilePreview,
     FileViewer,
@@ -323,6 +329,12 @@ pub struct DashboardState {
     pub audio_busy: bool,
     pub audio_vu_pct: u8,
     pub audio_rec_secs: u32,
+    pub nrf24_detected: Option<bool>,
+    pub nrf24_channel: u8,
+    pub nrf24_rate: Nrf24DataRate,
+    pub gps_baud: GpsBaud,
+    pub gps_logging: bool,
+    pub gps_points: u32,
     pub ir_signal_selected: usize,
     pub analyzer_rssi: [i16; 7],
     pub analyzer_peak_idx: usize,
@@ -475,6 +487,12 @@ impl DashboardState {
             audio_busy: false,
             audio_vu_pct: 0,
             audio_rec_secs: 0,
+            nrf24_detected: None,
+            nrf24_channel: 38,
+            nrf24_rate: Nrf24DataRate::Rate2Mbps,
+            gps_baud: GpsBaud::B9600,
+            gps_logging: false,
+            gps_points: 0,
             ir_signal_selected: 0,
             analyzer_rssi: [-120; 7],
             analyzer_peak_idx: 4,
@@ -658,6 +676,11 @@ impl DashboardState {
             }
             ActiveView::UsbRemote => {
                 wrap_index(&mut self.usb_remote_selected, 9, delta);
+                self.dirty_body = true;
+            }
+            ActiveView::Nrf24Sniffer => {
+                let next = (self.nrf24_channel as isize + delta as isize).rem_euclid(126) as u8;
+                self.nrf24_channel = next;
                 self.dirty_body = true;
             }
             ActiveView::FilePreview if self.file_preview.ir_signals.len() > 1 => {
@@ -1070,6 +1093,38 @@ impl DashboardState {
                 self.active_title = "PDM Mic .WAV";
                 self.audio_vu_pct = 0;
                 self.audio_rec_secs = 0;
+                self.dirty_status = true;
+                self.dirty_body = true;
+                Some(entry.action)
+            }
+            MenuAction::Nrf24Scanner => {
+                self.active_view = ActiveView::Nrf24Scanner;
+                self.active_title = "nRF24 2.4G Scan";
+                self.nrf24_detected = None;
+                self.dirty_status = true;
+                self.dirty_body = true;
+                Some(entry.action)
+            }
+            MenuAction::Nrf24Sniffer => {
+                self.active_view = ActiveView::Nrf24Sniffer;
+                self.active_title = "nRF24 ESB Monitor";
+                self.nrf24_detected = None;
+                self.dirty_status = true;
+                self.dirty_body = true;
+                Some(entry.action)
+            }
+            MenuAction::ExtGps => {
+                self.active_view = ActiveView::ExtGps;
+                self.active_title = "GPS NMEA";
+                self.gps_logging = false;
+                self.gps_points = 0;
+                self.dirty_status = true;
+                self.dirty_body = true;
+                Some(entry.action)
+            }
+            MenuAction::ExtSensors => {
+                self.active_view = ActiveView::ExtSensors;
+                self.active_title = "Grove Sensors";
                 self.dirty_status = true;
                 self.dirty_body = true;
                 Some(entry.action)
@@ -1596,6 +1651,14 @@ impl DashboardState {
             } else if self.active_view == ActiveView::FileViewer {
                 let vw_guard = crate::sys::staging::FILE_VIEWER_STAGING.lock().await;
                 self.draw_frame(display, y, None, None, vw_guard.as_ref());
+            } else if matches!(
+                self.active_view,
+                ActiveView::Nrf24Scanner
+                    | ActiveView::Nrf24Sniffer
+                    | ActiveView::ExtGps
+                    | ActiveView::ExtSensors
+            ) {
+                self.draw_ext_frame(display, y).await;
             } else {
                 self.draw_frame(display, y, None, None, None);
             }
@@ -3415,6 +3478,239 @@ impl DashboardState {
                 let _ = Text::new("Power : GPIO15 HOLD | GPIO6 Sleep", Point::new(14, 132), text_sec)
                     .draw(display);
             }
+            ActiveView::Nrf24Scanner
+            | ActiveView::Nrf24Sniffer
+            | ActiveView::ExtGps
+            | ActiveView::ExtSensors => {}
+        }
+    }
+
+    #[cfg(target_arch = "xtensa")]
+    async fn draw_ext_frame(&self, display: &mut St7789, strip_y: u16) {
+        self.draw_frame(display, strip_y, None, None, None);
+
+        let ((pr, pg, pb), (dr, dg, db), (ar, ag, ab)) = self.theme.palette_rgb565();
+        let pri = Rgb565::new(pr, pg, pb);
+        let sec = Rgb565::WHITE;
+        let dim = Rgb565::new(dr, dg, db);
+        let warn = Rgb565::RED;
+        let chg = Rgb565::new(ar, ag, ab);
+
+        let text_pri = MonoTextStyle::new(&FONT_6X10, pri);
+        let text_sec = MonoTextStyle::new(&FONT_6X10, sec);
+        let text_warn = MonoTextStyle::new(&FONT_6X10, warn);
+        let text_chg = MonoTextStyle::new(&FONT_6X10, chg);
+
+        match self.active_view {
+            ActiveView::Nrf24Scanner => {
+                if self.nrf24_detected == Some(false) {
+                    let _ = Text::new("nRF24 NOT DETECTED", Point::new(16, 56), text_warn)
+                        .draw(display);
+                    let _ = Text::new("Check CS=GPIO44 CE=GPIO43 SPI2", Point::new(16, 80), text_sec)
+                        .draw(display);
+                    let _ = Text::new("Ensure IR Pins = Onboard", Point::new(16, 102), text_chg)
+                        .draw(display);
+                    let _ = Text::new("[BACK: Menu]", Point::new(16, 148), text_sec).draw(display);
+                    return;
+                }
+                let spec = crate::sys::staging::NRF24_SPECTRUM_STAGING.lock().await;
+                let (pk_ch, pk_lvl) = spec.peak_channel();
+                let mut hdr: String<52> = String::new();
+                let _ = write!(
+                    hdr,
+                    "Peak: Ch {} ({} MHz)  Lvl:{}  Sw:{}",
+                    pk_ch,
+                    2400u16 + pk_ch as u16,
+                    pk_lvl,
+                    spec.sweeps
+                );
+                let _ = Text::new(&hdr, Point::new(6, 35), text_pri).draw(display);
+
+                let _ = Rectangle::new(Point::new(34, 44), Size::new(254, 92))
+                    .into_styled(PrimitiveStyle::with_stroke(dim, 1))
+                    .draw(display);
+                for ch in 0..crate::modules::nrf24::driver::NRF24_CHANNELS {
+                    let lvl = spec.levels[ch] as i32;
+                    if lvl > 0 {
+                        let h = ((lvl * 86) / 255).max(2);
+                        let x = 35 + (ch as i32 * 2);
+                        let col = if ch as u8 == pk_ch && pk_lvl > 40 {
+                            warn
+                        } else {
+                            pri
+                        };
+                        let _ = Rectangle::new(Point::new(x, 134 - h), Size::new(2, h as u32))
+                            .into_styled(PrimitiveStyle::with_fill(col))
+                            .draw(display);
+                    }
+                }
+                let _ = Text::new("2400      2440      2480     2525MHz", Point::new(34, 148), text_sec)
+                    .draw(display);
+                let _ = Text::new("[BACK: Stop & Park CS44/CE43]", Point::new(34, 162), text_chg)
+                    .draw(display);
+            }
+            ActiveView::Nrf24Sniffer => {
+                if self.nrf24_detected == Some(false) {
+                    let _ = Text::new("nRF24 NOT DETECTED", Point::new(16, 56), text_warn)
+                        .draw(display);
+                    let _ = Text::new("Check CS=GPIO44 CE=GPIO43 SPI2", Point::new(16, 80), text_sec)
+                        .draw(display);
+                    let _ = Text::new("[BACK: Menu]", Point::new(16, 148), text_sec).draw(display);
+                    return;
+                }
+                let mut hdr: String<52> = String::new();
+                let _ = write!(
+                    hdr,
+                    "ESB Monitor  Ch:{} ({}MHz)  Rate:{}",
+                    self.nrf24_channel,
+                    2400u16 + self.nrf24_channel as u16,
+                    self.nrf24_rate.label()
+                );
+                let _ = Text::new(&hdr, Point::new(6, 35), text_pri).draw(display);
+
+                let tbl = crate::sys::staging::NRF24_SNIFF_STAGING.lock().await;
+                if tbl.items.is_empty() {
+                    let _ = Text::new("Listening passive 2.4G ESB...", Point::new(12, 74), text_sec)
+                        .draw(display);
+                } else {
+                    for (i, dev) in tbl.items.iter().take(5).enumerate() {
+                        let y = 54 + (i as i32) * 19;
+                        let mut line: String<52> = String::new();
+                        let _ = write!(
+                            line,
+                            "{:02X}{:02X}{:02X}{:02X}{:02X} {:<8} Ch{:>3} #{}",
+                            dev.addr[0],
+                            dev.addr[1],
+                            dev.addr[2],
+                            dev.addr[3],
+                            dev.addr[4],
+                            dev.vendor.label(),
+                            dev.channel,
+                            dev.packets
+                        );
+                        let _ = Text::new(&line, Point::new(8, y), text_sec).draw(display);
+                    }
+                }
+                let _ = Text::new(
+                    "[ENC:Ch  SEL:Rate  BACK:Stop]",
+                    Point::new(8, 158),
+                    text_chg,
+                )
+                .draw(display);
+            }
+            ActiveView::ExtGps => {
+                let fix = *crate::sys::staging::GPS_FIX_STAGING.lock().await;
+                let mut l1: String<52> = String::new();
+                let mut l2: String<52> = String::new();
+                let mut l3: String<52> = String::new();
+                let mut l4: String<52> = String::new();
+                let utc = core::str::from_utf8(&fix.utc_hhmmss).unwrap_or("000000");
+                let _ = write!(
+                    l1,
+                    "Fix: {}  Sats:{}  UTC:{}:{}:{}",
+                    if fix.valid { "VALID" } else { "NO FIX" },
+                    fix.sats,
+                    &utc[0..2],
+                    &utc[2..4],
+                    &utc[4..6]
+                );
+                let _ = write!(l2, "Lat: {:.6}   Lon: {:.6}", fix.lat_deg, fix.lon_deg);
+                let _ = write!(
+                    l3,
+                    "Alt: {:.1}m  Spd: {:.1}km/h  NMEA:{}",
+                    fix.alt_m, fix.speed_kmh, fix.sentences_rx
+                );
+                let _ = write!(
+                    l4,
+                    "UART1 {}bps (RX44/TX43)  GPX:{} ({})",
+                    self.gps_baud.label(),
+                    if self.gps_logging { "REC" } else { "OFF" },
+                    self.gps_points
+                );
+                let st1 = if fix.valid { text_pri } else { text_warn };
+                let _ = Text::new(&l1, Point::new(8, 42), st1).draw(display);
+                let _ = Text::new(&l2, Point::new(8, 66), text_sec).draw(display);
+                let _ = Text::new(&l3, Point::new(8, 90), text_sec).draw(display);
+                let _ = Text::new(&l4, Point::new(8, 116), text_chg).draw(display);
+                let _ = Text::new(
+                    "[SEL: GPX Log  HOLD: Baud  BACK: Exit]",
+                    Point::new(8, 152),
+                    text_sec,
+                )
+                .draw(display);
+            }
+            ActiveView::ExtSensors => {
+                let s = *crate::sys::staging::EXT_SENSORS_STAGING.lock().await;
+                let mut l1: String<52> = String::new();
+                let mut l2: String<52> = String::new();
+                let mut l3: String<52> = String::new();
+                let mut l4: String<52> = String::new();
+                if s.has_bme280 || s.has_bmp280 {
+                    let name = if s.has_bme280 { "BME280" } else { "BMP280" };
+                    let t_i = s.temp_c_x100 / 100;
+                    let t_f = (s.temp_c_x100 % 100).abs();
+                    let p_i = s.press_hpa_x10 / 10;
+                    let p_f = s.press_hpa_x10 % 10;
+                    if s.has_bme280 {
+                        let _ = write!(
+                            l1,
+                            "{}(0x{:02X}): {}.{:02}C {}.{}hPa {}%",
+                            name,
+                            s.bme_addr,
+                            t_i,
+                            t_f,
+                            p_i,
+                            p_f,
+                            s.hum_pct_x100 / 100
+                        );
+                    } else {
+                        let _ = write!(
+                            l1,
+                            "{}(0x{:02X}): {}.{:02}C {}.{}hPa",
+                            name, s.bme_addr, t_i, t_f, p_i, p_f
+                        );
+                    }
+                } else {
+                    let _ = l1.push_str("BMP/BME280 (0x76/77): Not found");
+                }
+                if s.has_bh1750 {
+                    let _ = write!(
+                        l2,
+                        "BH1750(0x{:02X}): {}.{} lux",
+                        s.bh1750_addr,
+                        s.lux_x10 / 10,
+                        s.lux_x10 % 10
+                    );
+                } else {
+                    let _ = l2.push_str("BH1750 (0x23/5C)    : Not found");
+                }
+                if s.has_ina219 {
+                    let _ = write!(
+                        l3,
+                        "INA219(0x40) : {} mV  {} mA",
+                        s.ina_bus_mv, s.ina_shunt_ma
+                    );
+                } else {
+                    let _ = l3.push_str("INA219 (0x40)       : Not found");
+                }
+                if s.grove_gpio_valid {
+                    let _ = write!(
+                        l4,
+                        "Grove GPIO: P43={}  P44={}  (I2C:8/18)",
+                        if s.gpio43_high { "HIGH" } else { "LOW" },
+                        if s.gpio44_high { "HIGH" } else { "LOW" }
+                    );
+                } else {
+                    let _ = l4.push_str("Grove GPIO: Reserved (IR Grove active)");
+                }
+                let _ = Text::new(&l1, Point::new(8, 42), if s.has_bme280 || s.has_bmp280 { text_pri } else { text_sec }).draw(display);
+                let _ = Text::new(&l2, Point::new(8, 66), if s.has_bh1750 { text_pri } else { text_sec }).draw(display);
+                let _ = Text::new(&l3, Point::new(8, 90), if s.has_ina219 { text_pri } else { text_sec }).draw(display);
+                let _ = Text::new(&l4, Point::new(8, 116), text_chg).draw(display);
+                let _ = Text::new("[I2C0 Auto-Probe 1Hz   BACK: Menu]", Point::new(8, 152), text_sec)
+                    .draw(display);
+            }
+            _ => {}
         }
     }
 }
@@ -3431,7 +3727,7 @@ mod tests {
         assert_eq!(dash.nav.selected, 0);
 
         dash.move_selection(-1);
-        assert_eq!(dash.nav.selected, 10);
+        assert_eq!(dash.nav.selected, 11);
         assert_eq!(dash.nav.selected_item().label, "Config / Info");
 
         assert_eq!(dash.select(), None);
@@ -3447,7 +3743,7 @@ mod tests {
 
         assert!(dash.back());
         assert_eq!(dash.nav.current, MenuId::Root);
-        assert_eq!(dash.nav.selected, 10);
+        assert_eq!(dash.nav.selected, 11);
         assert!(!dash.back());
     }
 

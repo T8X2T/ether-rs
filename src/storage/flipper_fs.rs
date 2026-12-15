@@ -2216,6 +2216,30 @@ impl StorageManager {
         Ok(max_seq.saturating_add(1).max(1))
     }
 
+    pub fn ensure_gps_dir_and_next_seq(&mut self) -> Result<u16, StorageError> {
+        let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
+        let root = volume.open_root_dir()?;
+        Self::ensure_dir(&root, "ether")?;
+        let ether = root.open_dir("ether")?;
+        Self::ensure_dir(&ether, "gps")?;
+        let dir = ether.open_dir("gps")?;
+        let mut max_seq: u16 = 0;
+        let mut name_buf: String<64> = String::new();
+        dir.iterate_dir(|entry| {
+            if !entry.attributes.is_directory() {
+                name_buf.clear();
+                let _ = write!(name_buf, "{}", entry.name);
+                if let Some(n) = parse_seq_filename(name_buf.as_str(), "TRK_", ".GPX")
+                    && n > max_seq
+                {
+                    max_seq = n;
+                }
+            }
+            core::ops::ControlFlow::Continue(())
+        })?;
+        Ok(max_seq.saturating_add(1).max(1))
+    }
+
     pub fn delete_entry(&mut self, path: &str, name: &str) -> Result<(), StorageError> {
         if !is_safe_sd_path(path) || !super::sd_browser::is_valid_fat_name(name) {
             return Err(SdmmcError::EndOfFile);

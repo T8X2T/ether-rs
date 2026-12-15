@@ -8,8 +8,10 @@ use crate::{
     },
     modules::{
         ble::advert::BleScanRecord,
+        ext::gps::GpsBaud,
         ir::{protocols::IrFrame, rmt_ir::IrPinMode, universal::IrUniversalCategory},
         nfc::protocols::NfcDeviceType,
+        nrf24::driver::Nrf24DataRate,
         rf::{cc1101::ModulationProfile, protocols::DecodedSubGhz},
         usb::ducky::{DuckyEvent, HidConsumerReport, HidMouseReport},
         wifi::{attacks::BeaconSpamMode, scan::WifiApRecord},
@@ -164,6 +166,7 @@ pub enum WebUiSdRequest {
         filename: String<64>,
     },
     NextAudioSeq,
+    NextGpsSeq,
     PatchWavHeader {
         filename: String<16>,
         header: [u8; 44],
@@ -249,6 +252,23 @@ pub enum MscSdRequest {
 pub enum MscSdResponse {
     Blocks(u32),
     Ok(bool),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Nrf24Command {
+    StartScanner,
+    StartSniffer { channel: u8, rate: Nrf24DataRate },
+    SetChannel(u8),
+    SetRate(Nrf24DataRate),
+    Stop,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ExtCommand {
+    StartGps { baud: GpsBaud },
+    ToggleGpsLog,
+    StartSensors,
+    Stop,
 }
 
 #[derive(Clone, Debug)]
@@ -409,6 +429,16 @@ pub enum AppEvent {
         running: bool,
     },
     AudioStatus(&'static str),
+    Nrf24Status {
+        detected: bool,
+    },
+    Nrf24SpectrumReady,
+    Nrf24SniffReady,
+    GpsUpdate {
+        logging: bool,
+        points: u32,
+    },
+    ExtSensorsReady,
 }
 
 pub struct SendCh0(pub ChannelCreator<Async, 0>);
@@ -435,6 +465,13 @@ pub static WIFI_COMMANDS: Channel<CriticalSectionRawMutex, WifiCommand, 8> = Cha
 pub static BLE_COMMANDS: Channel<CriticalSectionRawMutex, BleCommand, 8> = Channel::new();
 pub static USB_COMMANDS: Channel<CriticalSectionRawMutex, UsbCommand, 8> = Channel::new();
 pub static AUDIO_COMMANDS: Channel<CriticalSectionRawMutex, AudioCommand, 4> = Channel::new();
+pub static NRF24_COMMANDS: Channel<CriticalSectionRawMutex, Nrf24Command, 4> = Channel::new();
+pub static EXT_COMMANDS: Channel<CriticalSectionRawMutex, ExtCommand, 4> = Channel::new();
+
+/// Arbitrates shared `GPIO43` / `GPIO44` across IR Grove (`IrPinMode::Grove*`),
+/// nRF24L01+ (`CS=44, CE=43`), and GPS UART1 (`RX=44, TX=43`).
+pub static GROVE_43_44_LOCK: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
+pub static IR_GROVE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Arbitrates shared `GPIO40` (`TFT_RST` active-LOW vs I2S Speaker `WS`/`LRCK`).
 /// While `AUDIO_SPEAKER_ACTIVE` is `true`, `ui_task` suspends ST7789 SPI flushes; once speaker

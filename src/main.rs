@@ -32,6 +32,7 @@ use {
         tasks::{
             audio::audio_task,
             ble::ble_task,
+            ext::ext_task,
             input::input_task,
             ir::ir_task,
             nfc::nfc_task,
@@ -133,6 +134,7 @@ async fn main(spawner: Spawner) {
         i2s_dout: peripherals.GPIO7,
         i2s_mclk_mic_clk: peripherals.GPIO39,
         pdm_mic_data: peripherals.GPIO42,
+        uart1: peripherals.UART1,
     })
     .await;
 
@@ -187,6 +189,9 @@ async fn main(spawner: Spawner) {
     spawner
         .spawn(audio_task(board.audio))
         .expect("spawn audio_task");
+    spawner
+        .spawn(ext_task(board.ext))
+        .expect("spawn ext_task");
 
     let strip_buf = DISPLAY_STRIP_BUF.init([0u8; STRIP_BUF_BYTES]);
     let dash_state = DASHBOARD_STATE.init(DashboardState::new());

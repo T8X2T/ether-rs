@@ -1,7 +1,9 @@
 pub mod audio;
 pub mod ble;
+pub mod ext;
 pub mod ir;
 pub mod nfc;
+pub mod nrf24;
 pub mod rf;
 pub mod usb;
 pub mod wifi;

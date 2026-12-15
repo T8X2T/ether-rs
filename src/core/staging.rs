@@ -3,7 +3,11 @@
 use crate::{
     hal::display::STRIP_BUF_BYTES,
     modules::{
-        ir::rmt_ir::MAX_IR_TIMINGS, nfc::protocols::NfcDump, rf::rmt_subghz::MAX_PULSE_TIMINGS,
+        ext::{gps::GpsFix, sensors::ExtSensorSnapshot},
+        ir::rmt_ir::MAX_IR_TIMINGS,
+        nfc::protocols::NfcDump,
+        nrf24::driver::{Nrf24SniffTable, Nrf24Spectrum},
+        rf::rmt_subghz::MAX_PULSE_TIMINGS,
     },
     storage::{
         flipper_fs::{DeviceConfig, FilePreview, FileViewerWindow, MAX_CUSTOM_MIFARE_KEYS},
@@ -90,3 +94,26 @@ pub static NFC_CUSTOM_KEYS: Mutex<CriticalSectionRawMutex, Vec<[u8; 6], MAX_CUST
 pub static WEBUI_SD_BUF: Mutex<CriticalSectionRawMutex, [u8; 512]> = Mutex::new([0u8; 512]);
 pub static WEBUI_DIR_STAGING: StagingSlot<DirPage> = StagingSlot::new();
 pub static MSC_SECTOR_BUF: Mutex<CriticalSectionRawMutex, [u8; 512]> = Mutex::new([0u8; 512]);
+pub static NRF24_SPECTRUM_STAGING: Mutex<CriticalSectionRawMutex, Nrf24Spectrum> =
+    Mutex::new(Nrf24Spectrum::new());
+pub static NRF24_SNIFF_STAGING: Mutex<CriticalSectionRawMutex, Nrf24SniffTable> =
+    Mutex::new(Nrf24SniffTable::new());
+pub static GPS_FIX_STAGING: Mutex<CriticalSectionRawMutex, GpsFix> = Mutex::new(GpsFix::empty());
+pub static EXT_SENSORS_STAGING: Mutex<CriticalSectionRawMutex, ExtSensorSnapshot> =
+    Mutex::new(ExtSensorSnapshot {
+        has_bme280: false,
+        has_bmp280: false,
+        bme_addr: 0,
+        temp_c_x100: 0,
+        press_hpa_x10: 0,
+        hum_pct_x100: 0,
+        has_bh1750: false,
+        bh1750_addr: 0,
+        lux_x10: 0,
+        has_ina219: false,
+        ina_bus_mv: 0,
+        ina_shunt_ma: 0,
+        grove_gpio_valid: false,
+        gpio43_high: false,
+        gpio44_high: false,
+    });

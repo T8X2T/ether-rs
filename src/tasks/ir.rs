@@ -3,18 +3,20 @@
 use crate::{
     sys::{
         bus::{
-            APP_EVENTS, AppEvent, IR_COMMANDS, IR_TELEMETRY, IrCommand, IrTelemetry, LED_COMMANDS,
-            LedCommand, RMT_TX_BORROW_GATE, acquire_led_ch0, release_led_ch0,
+            APP_EVENTS, AppEvent, GROVE_43_44_LOCK, IR_COMMANDS, IR_GROVE_ACTIVE, IR_TELEMETRY,
+            IrCommand, IrTelemetry, LED_COMMANDS, LedCommand, RMT_TX_BORROW_GATE, acquire_led_ch0,
+            release_led_ch0,
         },
         staging::IR_RAW_STAGING,
     },
     hal::led::Rgb,
     modules::ir::{
         protocols::{TVBGONE_CODES, encode_ir},
-        rmt_ir::{IrTransceiver, MAX_IR_TIMINGS},
+        rmt_ir::{IrPinMode, IrTransceiver, MAX_IR_TIMINGS},
         universal::IrUniversalCategory,
     },
 };
+use core::sync::atomic::Ordering;
 use embassy_futures::select::{Either, select};
 use embassy_time::{Duration, Timer};
 use heapless::Vec;
@@ -205,7 +207,9 @@ pub async fn ir_task(mut ir: IrTransceiver) {
                 pending_cmd = run_universal_sweep(&mut ir, category).await;
             }
             IrCommand::SetPinMode(pin_mode) => {
+                let _grove_lock = GROVE_43_44_LOCK.lock().await;
                 ir.set_pin_mode(pin_mode);
+                IR_GROVE_ACTIVE.store(pin_mode != IrPinMode::Onboard, Ordering::Release);
             }
             IrCommand::SendFrame(frame) => {
                 let encoded = encode_ir(&frame);
