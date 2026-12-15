@@ -163,58 +163,61 @@ async fn main(spawner: Spawner) {
     let rmt_subghz = RmtSubGhz::new(gdo0_pin, cc1101_rx);
     let ir_txrx = IrTransceiver::new(ir_tx_pin, ir_rx_pin, ir_grove43_pin, ir_grove44_pin, ir_rx);
 
-    // High-priority preemptive tasks (Priority2 InterruptExecutor)
-    hp_spawner
-        .spawn(input_task(board.encoder))
-        .expect("spawn input_task");
-    hp_spawner
-        .spawn(rf_task(cc1101_radio, rmt_subghz))
-        .expect("spawn rf_task");
-
-    // Thread-mode cooperative tasks
-    spawner
-        .spawn(power_gauge_task(board.power_gauge, wdt0))
-        .expect("spawn power_gauge_task");
-    spawner
-        .spawn(rgb_led_task(rgb_led_pin, rgb_led_tx))
-        .expect("spawn rgb_led_task");
-    spawner
-        .spawn(storage_task(board.sdcard))
-        .expect("spawn storage_task");
-    spawner
-        .spawn(ir_task(ir_txrx))
-        .expect("spawn ir_task");
-    spawner
-        .spawn(nfc_task(board.pn532))
-        .expect("spawn nfc_task");
-    spawner
-        .spawn(wifi_task(wifi_ctrl, peripherals.WIFI, wifi_net_seed))
-        .expect("spawn wifi_task");
-    spawner
-        .spawn(ble_task(wifi_ctrl, peripherals.BT, rng))
-        .expect("spawn ble_task");
-    spawner
-        .spawn(usb_hid_task(board.usb))
-        .expect("spawn usb_hid_task");
-    spawner
-        .spawn(audio_task(board.audio))
-        .expect("spawn audio_task");
-    spawner
-        .spawn(ext_task(board.ext))
-        .expect("spawn ext_task");
-    spawner
-        .spawn(script_task(SCRIPT_VM_STAGING.init(ScriptVm::new())))
-        .expect("spawn script_task");
-
-    let strip_buf = DISPLAY_STRIP_BUF.init([0u8; STRIP_BUF_BYTES]);
-    let dash_state = DASHBOARD_STATE.init(DashboardState::new());
-    spawner
-        .spawn(ui_task(board.display, strip_buf, dash_state))
-        .expect("spawn ui_task");
-
     let _aux_pins = board.aux_pins;
     let mut keep_power = board.power;
     keep_power.latch_on();
+
+    // High-priority preemptive tasks (Priority2 InterruptExecutor)
+    if let Err(e) = hp_spawner.spawn(input_task(board.encoder)) {
+        println!("[boot] spawn input_task failed: {:?}", e);
+        esp_hal::system::software_reset();
+    }
+    if let Err(e) = hp_spawner.spawn(rf_task(cc1101_radio, rmt_subghz)) {
+        println!("[boot] spawn rf_task failed: {:?}", e);
+    }
+
+    // Thread-mode cooperative tasks
+    if let Err(e) = spawner.spawn(power_gauge_task(board.power_gauge, wdt0)) {
+        println!("[boot] spawn power_gauge_task failed: {:?}", e);
+        esp_hal::system::software_reset();
+    }
+    if let Err(e) = spawner.spawn(rgb_led_task(rgb_led_pin, rgb_led_tx)) {
+        println!("[boot] spawn rgb_led_task failed: {:?}", e);
+    }
+    if let Err(e) = spawner.spawn(storage_task(board.sdcard)) {
+        println!("[boot] spawn storage_task failed: {:?}", e);
+    }
+    if let Err(e) = spawner.spawn(ir_task(ir_txrx)) {
+        println!("[boot] spawn ir_task failed: {:?}", e);
+    }
+    if let Err(e) = spawner.spawn(nfc_task(board.pn532)) {
+        println!("[boot] spawn nfc_task failed: {:?}", e);
+    }
+    if let Err(e) = spawner.spawn(wifi_task(wifi_ctrl, peripherals.WIFI, wifi_net_seed)) {
+        println!("[boot] spawn wifi_task failed: {:?}", e);
+    }
+    if let Err(e) = spawner.spawn(ble_task(wifi_ctrl, peripherals.BT, rng)) {
+        println!("[boot] spawn ble_task failed: {:?}", e);
+    }
+    if let Err(e) = spawner.spawn(usb_hid_task(board.usb)) {
+        println!("[boot] spawn usb_hid_task failed: {:?}", e);
+    }
+    if let Err(e) = spawner.spawn(audio_task(board.audio)) {
+        println!("[boot] spawn audio_task failed: {:?}", e);
+    }
+    if let Err(e) = spawner.spawn(ext_task(board.ext)) {
+        println!("[boot] spawn ext_task failed: {:?}", e);
+    }
+    if let Err(e) = spawner.spawn(script_task(SCRIPT_VM_STAGING.init(ScriptVm::new()))) {
+        println!("[boot] spawn script_task failed: {:?}", e);
+    }
+
+    let strip_buf = DISPLAY_STRIP_BUF.init([0u8; STRIP_BUF_BYTES]);
+    let dash_state = DASHBOARD_STATE.init(DashboardState::new());
+    if let Err(e) = spawner.spawn(ui_task(board.display, strip_buf, dash_state)) {
+        println!("[boot] spawn ui_task failed: {:?}", e);
+        esp_hal::system::software_reset();
+    }
 
     SLEEP_READY.wait().await;
     keep_power.power_off();
