@@ -322,6 +322,9 @@ impl St7789 {
         }
 
         let _gate = SPI_TRANSACTION_GATE.lock().await;
+        if crate::sys::bus::AUDIO_SPEAKER_ACTIVE.load(core::sync::atomic::Ordering::Acquire) {
+            return Err(());
+        }
         set_spi_freq_khz(self.spi_bus, SPI_FREQ_DISPLAY_KHZ)
             .await
             .map_err(|_| ())?;
@@ -367,6 +370,9 @@ impl St7789 {
 
     async fn write_cmd(&mut self, c: u8) -> Result<(), ()> {
         let _gate = SPI_TRANSACTION_GATE.lock().await;
+        if crate::sys::bus::AUDIO_SPEAKER_ACTIVE.load(core::sync::atomic::Ordering::Acquire) {
+            return Err(());
+        }
         set_spi_freq_khz(self.spi_bus, SPI_FREQ_DISPLAY_KHZ)
             .await
             .map_err(|_| ())?;

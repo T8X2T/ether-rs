@@ -1691,6 +1691,7 @@ pub async fn ui_task(
     // 0 = active, 1 = dimmed (>=30s), 2 = off (>=60s)
     let mut idle_stage: u8 = 0;
     let mut toast_deadline: Option<Instant> = None;
+    let mut next_marquee_at = Instant::now() + Duration::from_millis(450);
 
     loop {
         let has_long_lfn = matches!(dash.active_view, ActiveView::FileBrowser(_))
@@ -1701,7 +1702,7 @@ pub async fn ui_task(
             dash.active_view,
             ActiveView::AudioMic | ActiveView::AudioPlayer
         );
-        let tick_dur = if audio_live {
+        let mut tick_dur = if audio_live {
             Duration::from_millis(200)
         } else if matches!(
             dash.active_view,
@@ -1709,11 +1710,13 @@ pub async fn ui_task(
         ) || toast_deadline.is_some()
         {
             Duration::from_millis(250)
-        } else if has_long_lfn {
-            Duration::from_millis(450)
         } else {
             Duration::from_secs(2)
         };
+        if has_long_lfn {
+            let marquee_rem = next_marquee_at.saturating_duration_since(Instant::now());
+            tick_dur = tick_dur.min(marquee_rem);
+        }
         let events_fut = select6(
             INPUT_EVENTS.receive(),
             RF_TELEMETRY.receive(),
@@ -1830,12 +1833,13 @@ pub async fn ui_task(
             Either3::Second(()) => {
                 need_display_reinit = true;
             }
-            Either3::Third(()) => {
-                if has_long_lfn {
-                    dash.lfn_marquee_tick = dash.lfn_marquee_tick.wrapping_add(1);
-                    dash.dirty_body = true;
-                }
-            }
+            Either3::Third(()) => {}
+        }
+
+        if has_long_lfn && Instant::now() >= next_marquee_at {
+            dash.lfn_marquee_tick = dash.lfn_marquee_tick.wrapping_add(1);
+            dash.dirty_body = true;
+            next_marquee_at = Instant::now() + Duration::from_millis(450);
         }
 
         if let Some(dl) = toast_deadline
