@@ -128,9 +128,8 @@ pub async fn wifi_task(
                     Ok(mut session) => {
                         _active_mode = WifiMode::Ap;
                         println!(
-                            "[wifi] WebUI SoftAP '{}' WPA2='{}' ch={} up (http://192.168.4.1)",
+                            "[wifi] WebUI SoftAP '{}' ch={} up (http://192.168.4.1)",
                             ap_cfg.ssid.as_str(),
-                            ap_cfg.pass.as_str(),
                             WEBUI_CHANNEL
                         );
                         let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {

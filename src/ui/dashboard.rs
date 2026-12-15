@@ -2606,6 +2606,7 @@ impl DashboardState {
                 };
                 let status_style = if self.webui_running { text_pri } else { text_sec };
                 let ap_cfg = crate::modules::wifi::webui::get_ap_config();
+                let auth_tok = crate::modules::wifi::webui::format_auth_token();
                 let mut l1: String<48> = String::new();
                 let mut l2: String<48> = String::new();
                 let mut l3: String<48> = String::new();
@@ -2615,8 +2616,10 @@ impl DashboardState {
                 let _ = write!(l3, "Pass   : {}", ap_cfg.pass.as_str());
                 let _ = write!(
                     l4,
-                    "Clients: {}   HTTP Req: {}",
-                    self.webui_clients, self.webui_requests
+                    "Tok: {}  Cli:{} Req:{}",
+                    auth_tok.as_str(),
+                    self.webui_clients,
+                    self.webui_requests
                 );
                 let _ = Text::new(&l1, Point::new(14, 46), status_style).draw(display);
                 let _ = Text::new(&l2, Point::new(14, 70), text_sec).draw(display);

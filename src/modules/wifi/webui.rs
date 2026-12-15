@@ -29,7 +29,7 @@ use crate::{
 use core::{
     cell::RefCell,
     fmt::Write as _,
-    sync::atomic::Ordering,
+    sync::atomic::{AtomicU32, Ordering},
 };
 use embassy_futures::yield_now;
 use embassy_net::{Stack, tcp::TcpSocket};
@@ -47,6 +47,42 @@ const SD_XFER_CHUNK: usize = 512;
 
 static ACTIVE_AP_CONFIG: BlockingMutex<CriticalSectionRawMutex, RefCell<Option<ApConfig>>> =
     BlockingMutex::new(RefCell::new(None));
+static WEBUI_AUTH_TOKEN: AtomicU32 = AtomicU32::new(0xA5A5_5A5A);
+
+/// Initializes the per-boot 32-bit hex WebUI auth token from hardware RNG.
+pub fn init_auth_token(seed: u32) {
+    WEBUI_AUTH_TOKEN.store(seed | 0x1000_0001, Ordering::Relaxed);
+}
+
+/// Returns the per-boot 8-char uppercase hex WebUI auth token displayed on `ActiveView::WifiWebUi`.
+pub fn format_auth_token() -> String<8> {
+    let mut s: String<8> = String::new();
+    let _ = write!(s, "{:08X}", WEBUI_AUTH_TOKEN.load(Ordering::Relaxed));
+    s
+}
+
+fn is_authorized(headers: &str, target: &str) -> bool {
+    let expected = format_auth_token();
+    for line in headers.lines() {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("x-auth-token")
+            && v.trim().eq_ignore_ascii_case(expected.as_str())
+        {
+            return true;
+        }
+    }
+    if let Some((_, query)) = target.split_once('?') {
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && k == "token"
+                && v.eq_ignore_ascii_case(expected.as_str())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 /// Returns the active SoftAP SSID and WPA2 password (clean printable ASCII, default `ETHER-AP` / `ether1234`).
 pub fn get_ap_config() -> ApConfig {
@@ -117,7 +153,7 @@ pub async fn save_ap_config_to_sd(cfg: &ApConfig) -> bool {
     ok
 }
 
-const INDEX_HTML: &str = r##"<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Ether-RS WebUI</title><style>body{background:#0d1117;color:#e6edf3;font:14px/1.4 monospace;margin:16px}h1{color:#2dd4bf;font-size:18px;margin:0 0 12px}.card{background:#161b22;border:1px solid #30363d;border-radius:6px;padding:12px;margin-bottom:12px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px}.k{color:#8b949e;font-size:12px}.v{color:#f0f6fc;font-weight:700}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:6px;border-bottom:1px solid #21262d}a,button,input{color:#2dd4bf;background:#0d1117;border:1px solid #30363d;border-radius:4px;padding:3px 8px;font:inherit}a,button{cursor:pointer;text-decoration:none}input{color:#f0f6fc}.del{color:#f85149;border-color:#f85149}.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px}</style></head><body><h1>ETHER-RS // WEBUI</h1><div class=card><div id=st class=grid>Loading...</div></div><div class=card><div class=row><b>SoftAP Config</b><input id=ap_ssid maxlength=32 placeholder="SSID"><input id=ap_pass maxlength=63 placeholder="WPA2 Pass (>=8)"><button onclick="saveAp()">Save AP</button><span id=ap_msg class=k></span></div></div><div class=card><div class=row><b id=cwd>/</b><button onclick="goUp()">Up</button><button onclick="loadDir(cur)">Refresh</button><input id=up type=file><button onclick="upload()">Upload</button></div><table><thead><tr><th>Name</th><th>Size</th><th>Actions</th></tr></thead><tbody id=tb></tbody></table></div><script>let cur="/";function cell(tr,txt){const td=document.createElement("td");td.textContent=txt;tr.appendChild(td);return td;}async function st(){try{const r=await(await fetch("/api/status")).json();const root=document.getElementById("st");root.textContent="";const items=[["Battery",`${r.soc}% (${r.mv}mV ${r.ma}mA)`],["Charge",String(r.chg)],["Free DRAM",`${(r.dram/1024).toFixed(1)} KiB`],["Free PSRAM",`${(r.psram/1024).toFixed(0)} KiB`],["SD Card",r.sd?`${r.sd_mb} MB`:"Not Mounted"],["SoftAP",`${r.ip} (${r.ssid})`]];for(const[k,v]of items){const d=document.createElement("div"),dk=document.createElement("div"),dv=document.createElement("div");dk.className="k";dk.textContent=k;dv.className="v";dv.textContent=v;d.append(dk,dv);root.appendChild(d);}}catch(e){}}async function loadAp(){try{const r=await(await fetch("/api/ap_config")).json();document.getElementById("ap_ssid").value=r.ssid||"";document.getElementById("ap_pass").value=r.pass||"";}catch(e){}}async function saveAp(){const s=document.getElementById("ap_ssid").value,p=document.getElementById("ap_pass").value,m=document.getElementById("ap_msg");const body="ssid="+encodeURIComponent(s)+"&pass="+encodeURIComponent(p);const res=await fetch("/api/ap_config",{method:"POST",body});m.textContent=res.ok?"Saved (applies on next AP start)":"Invalid SSID/Pass (>=8 chars) or SD err";}async function loadDir(p){cur=p||"/";document.getElementById("cwd").textContent=cur;const res=await fetch("/api/list?path="+encodeURIComponent(cur));if(!res.ok)return;const r=await res.json();const tb=document.getElementById("tb");tb.textContent="";for(const e of r.entries){if(e.name==="..")continue;const full=(cur==="/"?"":cur)+"/"+e.name;const tr=document.createElement("tr");const tdName=document.createElement("td");if(e.dir){const a=document.createElement("a");a.href="#";a.textContent=e.name+"/";a.addEventListener("click",ev=>{ev.preventDefault();loadDir(full);});tdName.appendChild(a);tr.appendChild(tdName);cell(tr,"DIR");cell(tr,"-");}else{tdName.textContent=e.name;tr.appendChild(tdName);cell(tr,`${e.size} B`);const tdAct=document.createElement("td");const dl=document.createElement("a");dl.href="/api/download?path="+encodeURIComponent(full);dl.textContent="DL";const sp=document.createTextNode(" ");const btn=document.createElement("button");btn.className="del";btn.textContent="Del";btn.addEventListener("click",()=>del(full));tdAct.append(dl,sp,btn);tr.appendChild(tdAct);}tb.appendChild(tr);}}function goUp(){if(cur==="/")return;const i=cur.lastIndexOf("/");loadDir(i<=0?"/":cur.slice(0,i));}async function del(p){if(!confirm("Delete "+p+"?"))return;await fetch("/api/file?path="+encodeURIComponent(p),{method:"DELETE"});loadDir(cur);}async function upload(){const f=document.getElementById("up").files[0];if(!f)return;const p=(cur==="/"?"":cur)+"/"+f.name.toUpperCase();await fetch("/api/upload?path="+encodeURIComponent(p),{method:"POST",body:f});loadDir(cur);}st();loadAp();setInterval(st,4000);loadDir("/");</script></body></html>"##;
+const INDEX_HTML: &str = r##"<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Ether-RS WebUI</title><style>body{background:#0d1117;color:#e6edf3;font:14px/1.4 monospace;margin:16px}h1{color:#2dd4bf;font-size:18px;margin:0 0 12px}.card{background:#161b22;border:1px solid #30363d;border-radius:6px;padding:12px;margin-bottom:12px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px}.k{color:#8b949e;font-size:12px}.v{color:#f0f6fc;font-weight:700}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:6px;border-bottom:1px solid #21262d}a,button,input{color:#2dd4bf;background:#0d1117;border:1px solid #30363d;border-radius:4px;padding:3px 8px;font:inherit}a,button{cursor:pointer;text-decoration:none}input{color:#f0f6fc}.del{color:#f85149;border-color:#f85149}.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px}</style></head><body><h1>ETHER-RS // WEBUI</h1><div class=card><div id=st class=grid>Loading...</div></div><div class=card><div class=row><b>Auth Token</b><input id=tok maxlength=8 placeholder="8-hex token (on LCD)"><button onclick="saveTok()">Set</button><span id=tok_msg class=k></span></div><div class=row><b>SoftAP Config</b><input id=ap_ssid maxlength=32 placeholder="SSID"><input id=ap_pass maxlength=63 placeholder="New WPA2 Pass (>=8)"><button onclick="saveAp()">Save AP</button><span id=ap_msg class=k></span></div></div><div class=card><div class=row><b id=cwd>/</b><button onclick="goUp()">Up</button><button onclick="loadDir(cur)">Refresh</button><input id=up type=file><button onclick="upload()">Upload</button></div><table><thead><tr><th>Name</th><th>Size</th><th>Actions</th></tr></thead><tbody id=tb></tbody></table></div><script>let cur="/";const tokEl=document.getElementById("tok");tokEl.value=localStorage.getItem("ether_tok")||"";function hdrs(){return{"X-Auth-Token":tokEl.value.trim()};}function saveTok(){localStorage.setItem("ether_tok",tokEl.value.trim());document.getElementById("tok_msg").textContent="Saved";loadAp();}function cell(tr,txt){const td=document.createElement("td");td.textContent=txt;tr.appendChild(td);return td;}async function st(){try{const r=await(await fetch("/api/status")).json();const root=document.getElementById("st");root.textContent="";const items=[["Battery",`${r.soc}% (${r.mv}mV ${r.ma}mA)`],["Charge",String(r.chg)],["Free DRAM",`${(r.dram/1024).toFixed(1)} KiB`],["Free PSRAM",`${(r.psram/1024).toFixed(0)} KiB`],["SD Card",r.sd?`${r.sd_mb} MB`:"Not Mounted"],["SoftAP",`${r.ip} (${r.ssid})`]];for(const[k,v]of items){const d=document.createElement("div"),dk=document.createElement("div"),dv=document.createElement("div");dk.className="k";dk.textContent=k;dv.className="v";dv.textContent=v;d.append(dk,dv);root.appendChild(d);}}catch(e){}}async function loadAp(){try{const res=await fetch("/api/ap_config",{headers:hdrs()});if(!res.ok)return;const r=await res.json();document.getElementById("ap_ssid").value=r.ssid||"";}catch(e){}}async function saveAp(){const s=document.getElementById("ap_ssid").value,p=document.getElementById("ap_pass").value,m=document.getElementById("ap_msg");const body="ssid="+encodeURIComponent(s)+"&pass="+encodeURIComponent(p);const res=await fetch("/api/ap_config",{method:"POST",headers:hdrs(),body});m.textContent=res.status===401?"Unauthorized (set token)":res.ok?"Saved (applies on next AP start)":"Invalid SSID/Pass (>=8 chars) or SD err";}async function loadDir(p){cur=p||"/";document.getElementById("cwd").textContent=cur;const res=await fetch("/api/list?path="+encodeURIComponent(cur));if(!res.ok)return;const r=await res.json();const tb=document.getElementById("tb");tb.textContent="";for(const e of r.entries){if(e.name==="..")continue;const full=(cur==="/"?"":cur)+"/"+e.name;const tr=document.createElement("tr");const tdName=document.createElement("td");if(e.dir){const a=document.createElement("a");a.href="#";a.textContent=e.name+"/";a.addEventListener("click",ev=>{ev.preventDefault();loadDir(full);});tdName.appendChild(a);tr.appendChild(tdName);cell(tr,"DIR");cell(tr,"-");}else{tdName.textContent=e.name;tr.appendChild(tdName);cell(tr,`${e.size} B`);const tdAct=document.createElement("td");const dl=document.createElement("a");dl.href="/api/download?path="+encodeURIComponent(full);dl.textContent="DL";const sp=document.createTextNode(" ");const btn=document.createElement("button");btn.className="del";btn.textContent="Del";btn.addEventListener("click",()=>del(full));tdAct.append(dl,sp,btn);tr.appendChild(tdAct);}tb.appendChild(tr);}}function goUp(){if(cur==="/")return;const i=cur.lastIndexOf("/");loadDir(i<=0?"/":cur.slice(0,i));}async function del(p){if(!confirm("Delete "+p+"?"))return;const res=await fetch("/api/file?path="+encodeURIComponent(p),{method:"DELETE",headers:hdrs()});if(res.status===401)alert("Unauthorized (set token)");loadDir(cur);}async function upload(){const f=document.getElementById("up").files[0];if(!f)return;const p=(cur==="/"?"":cur)+"/"+f.name.toUpperCase();const res=await fetch("/api/upload?path="+encodeURIComponent(p),{method:"POST",headers:hdrs(),body:f});if(res.status===401)alert("Unauthorized (set token)");loadDir(cur);}st();loadAp();setInterval(st,4000);loadDir("/");</script></body></html>"##;
 
 async fn write_all(socket: &mut TcpSocket<'_>, mut data: &[u8]) -> Result<(), ()> {
     while !data.is_empty() {
@@ -319,12 +355,10 @@ async fn handle_status(socket: &mut TcpSocket<'_>) {
 
 async fn handle_get_ap_config(socket: &mut TcpSocket<'_>) {
     let cfg = get_ap_config();
-    let mut json: String<192> = String::new();
+    let mut json: String<128> = String::new();
     let _ = json.push_str("{\"ssid\":\"");
     push_json_escaped(&mut json, cfg.ssid.as_str());
-    let _ = json.push_str("\",\"pass\":\"");
-    push_json_escaped(&mut json, cfg.pass.as_str());
-    let _ = json.push_str("\"}");
+    let _ = json.push_str("\",\"pass_set\":true}");
     send_simple(socket, "200 OK", "application/json", json.as_bytes()).await;
 }
 
@@ -696,18 +730,42 @@ pub async fn run_webui_server(stack: Stack<'_>) {
                     .await;
                 }
                 ("GET", "/api/status") => handle_status(&mut socket).await,
-                ("GET", "/api/ap_config") => handle_get_ap_config(&mut socket).await,
+                ("GET", "/api/ap_config") => {
+                    if !is_authorized(hdr_str, target) {
+                        send_simple(&mut socket, "401 Unauthorized", "text/plain", b"unauthorized")
+                            .await;
+                    } else {
+                        handle_get_ap_config(&mut socket).await;
+                    }
+                }
                 ("POST", "/api/ap_config") => {
-                    let clen = parse_content_length(hdr_str);
-                    handle_post_ap_config(&mut socket, clen, &req_buf[end..total]).await;
+                    if !is_authorized(hdr_str, target) {
+                        send_simple(&mut socket, "401 Unauthorized", "text/plain", b"unauthorized")
+                            .await;
+                    } else {
+                        let clen = parse_content_length(hdr_str);
+                        handle_post_ap_config(&mut socket, clen, &req_buf[end..total]).await;
+                    }
                 }
                 ("GET", "/api/list") => handle_list(&mut socket, target).await,
                 ("GET", "/api/download") => handle_download(&mut socket, target).await,
                 ("POST", "/api/upload") => {
-                    let clen = parse_content_length(hdr_str);
-                    handle_upload(&mut socket, target, clen, &req_buf[end..total]).await;
+                    if !is_authorized(hdr_str, target) {
+                        send_simple(&mut socket, "401 Unauthorized", "text/plain", b"unauthorized")
+                            .await;
+                    } else {
+                        let clen = parse_content_length(hdr_str);
+                        handle_upload(&mut socket, target, clen, &req_buf[end..total]).await;
+                    }
                 }
-                ("DELETE", "/api/file") => handle_delete(&mut socket, target).await,
+                ("DELETE", "/api/file") => {
+                    if !is_authorized(hdr_str, target) {
+                        send_simple(&mut socket, "401 Unauthorized", "text/plain", b"unauthorized")
+                            .await;
+                    } else {
+                        handle_delete(&mut socket, target).await;
+                    }
+                }
                 _ => {
                     send_simple(&mut socket, "404 Not Found", "text/plain", b"not found").await;
                 }
