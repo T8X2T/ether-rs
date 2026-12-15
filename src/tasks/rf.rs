@@ -18,6 +18,7 @@ use crate::{
 };
 use embassy_futures::select::{Either, select};
 use embassy_time::{Duration, Timer};
+use esp_println::println;
 use heapless::Vec;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -211,14 +212,25 @@ async fn transmit_ook_borrowed(
 
     let ch6 = rmt_rf.release_rx();
     let switched_preset = tx_preset != ModulationProfile::Ook650Khz;
-    if switched_preset {
-        let _ = radio.configure_profile(tx_preset).await;
-    }
-    if radio.set_frequency_mhz(tx_freq_mhz).await.is_ok() && radio.enter_tx().await.is_ok() {
-        let (_, returned_ch0) = rmt_rf
+    let profile_ok = if switched_preset {
+        radio.configure_profile(tx_preset).await.is_ok()
+    } else {
+        true
+    };
+    let tx_ok = if profile_ok
+        && radio.set_frequency_mhz(tx_freq_mhz).await.is_ok()
+        && radio.enter_tx().await.is_ok()
+    {
+        let (res, returned_ch0) = rmt_rf
             .transmit_with_ch0(ch0, &pulses, repeats.clamp(1, 10))
             .await;
         ch0 = returned_ch0;
+        res.is_ok()
+    } else {
+        false
+    };
+    if !tx_ok {
+        println!("[rf] TX setup/transmit failed (freq={:.2} MHz)", tx_freq_mhz);
     }
     drop(pulses);
 

@@ -316,6 +316,7 @@ impl Cc1101 {
     pub async fn set_frequency_mhz(&mut self, freq_mhz: f64) -> Result<(), Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>> {
         let band = band_for_freq(freq_mhz).ok_or(Cc1101Error::InvalidFrequency)?;
 
+        self.set_idle().await?;
         if self.current_band != Some(band) {
             let (sw1_hi, sw0_hi) = sw_pins_for_band(band);
             if sw1_hi { self.sw1.set_high(); } else { self.sw1.set_low(); }
@@ -323,8 +324,6 @@ impl Cc1101 {
             self.current_band = Some(band);
             Timer::after(Duration::from_millis(10)).await;
         }
-
-        self.set_idle().await?;
         let (test0, fscal2, fsctrl0) = vco_cal_for_freq(freq_mhz);
         let (f2, f1, f0) = compute_freq_regs(freq_mhz);
         self.write_reg(reg::FSCTRL0, fsctrl0).await?;
