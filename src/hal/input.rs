@@ -36,7 +36,7 @@ impl RapidPressTracker {
         }
     }
 
-    /// Records a short press at `now_ms`. Returns `true` when `threshold`
+    /// Records a press at `now_ms`. Returns `true` when `threshold` or more
     /// consecutive presses occur within `window_ms` of each other.
     pub fn record_press(&mut self, now_ms: u64) -> bool {
         if self.count > 0 && now_ms.saturating_sub(self.last_press_ms) <= self.window_ms {
@@ -50,6 +50,10 @@ impl RapidPressTracker {
 
     pub fn reset(&mut self) {
         self.count = 0;
+    }
+
+    pub const fn count(&self) -> u8 {
+        self.count
     }
 }
 
@@ -178,6 +182,7 @@ mod tests {
         assert!(!tracker.record_press(1500));
         assert!(!tracker.record_press(1750));
         assert!(tracker.record_press(2000));
+        assert!(tracker.record_press(2200)); // 6th press also triggers (>= 5)
 
         // Gap > 600ms resets the sequence
         tracker.reset();

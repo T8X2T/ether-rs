@@ -1,32 +1,56 @@
-//! Priority-2 input task: rotary quadrature encoder, 5x rapid press reset, and 3s deep sleep.
+//! Priority-2 input task: rotary quadrature encoder, 5x+ rapid press reset, and 3s deep sleep.
 
 use crate::{
-    sys::{
-        bus::{INPUT_EVENTS, INPUT_STOP, INPUT_STOPPED},
-        power_ctl::{enter_deep_sleep_rtc, power_cut_immediate},
-    },
     hal::{
         board::EncoderInputs,
         input::{InputEvent, QuadratureDecoder, RapidPressTracker},
     },
+    sys::{
+        bus::{INPUT_EVENTS, INPUT_STOP, INPUT_STOPPED},
+        power_ctl::{enter_deep_sleep_rtc, power_cut_immediate},
+    },
 };
-use embassy_futures::select::{Either3, Either5, Either6, select3, select5, select6};
+use embassy_futures::select::{Either, Either3, Either5, Either6, select, select3, select5, select6};
 use embassy_time::{Duration, Instant, Timer};
 use esp_hal::{peripherals::LPWR, system::software_reset};
+use esp_println::println;
 
 #[embassy_executor::task]
 pub async fn input_task(mut enc: EncoderInputs) {
     let mut decoder = QuadratureDecoder::new(enc.ina.is_high(), enc.inb.is_high());
-    let mut reset_tracker = RapidPressTracker::new(5, 600);
+    let mut reset_tracker = RapidPressTracker::new(5, 1200);
     let mut sel_down_ms: Option<u64> = None;
     let mut sel_long_sent = false;
     let mut sel_suppressed = false;
 
     loop {
         if enc.back.is_low() {
-            // Hang-proof active 3-second hold race: runs on Priority2 without Thread-Mode cooperation.
+            // 10 ms press debounce: confirm real press before counting.
+            match select(Timer::after(Duration::from_millis(10)), INPUT_STOP.wait()).await {
+                Either::First(()) => {
+                    if !enc.back.is_low() {
+                        continue;
+                    }
+                }
+                Either::Second(()) => {
+                    INPUT_STOPPED.signal(());
+                    return;
+                }
+            }
+
             let hold_start = Instant::now();
+
+            // Count immediately on press so 5 or more rapid presses always trigger hard reset.
+            let triggered = reset_tracker.record_press(hold_start.as_millis());
+            println!("[INPUT] back down: streak={}/5", reset_tracker.count());
+            if triggered {
+                println!("[RESET] 5x+ Back triggered -> software_reset()");
+                software_reset();
+            }
+
+            // Hang-proof active 3-second hold race: runs on Priority2 without Thread-Mode cooperation.
             let mut last_cd: u8 = 0;
+            let mut release_at: Option<Instant> = None;
             let held_3s = loop {
                 let elapsed = hold_start.elapsed();
                 if elapsed >= Duration::from_secs(3) {
@@ -43,7 +67,23 @@ pub async fn input_task(mut enc: EncoderInputs) {
                 let tick = remaining.min(Duration::from_millis(100));
                 match select3(enc.back.wait_for_high(), Timer::after(tick), INPUT_STOP.wait()).await
                 {
-                    Either3::First(()) => break false,
+                    Either3::First(()) => {
+                        let candidate_release = Instant::now();
+                        match select(Timer::after(Duration::from_millis(8)), INPUT_STOP.wait()).await
+                        {
+                            Either::First(()) => {
+                                if enc.back.is_low() {
+                                    continue;
+                                }
+                                release_at = Some(candidate_release);
+                                break false;
+                            }
+                            Either::Second(()) => {
+                                INPUT_STOPPED.signal(());
+                                return;
+                            }
+                        }
+                    }
                     Either3::Second(()) => {}
                     Either3::Third(()) => {
                         INPUT_STOPPED.signal(());
@@ -63,17 +103,17 @@ pub async fn input_task(mut enc: EncoderInputs) {
                 // SAFETY: Terminal deep sleep from Priority2; LPWR is exclusively used for sleep.
                 enter_deep_sleep_rtc(unsafe { LPWR::steal() });
             } else {
-                let held_ms = hold_start.elapsed().as_millis();
+                let held_ms = release_at
+                    .unwrap_or_else(Instant::now)
+                    .duration_since(hold_start)
+                    .as_millis();
                 if last_cd != 0 {
                     let _ = INPUT_EVENTS.try_send(InputEvent::SleepCountdown(0));
                 }
-                if (12..500).contains(&held_ms) {
-                    if reset_tracker.record_press(Instant::now().as_millis()) {
-                        software_reset();
-                    }
-                    let _ = INPUT_EVENTS.try_send(InputEvent::BackShort);
-                } else {
+                if held_ms >= 1500 {
                     reset_tracker.reset();
+                } else {
+                    let _ = INPUT_EVENTS.try_send(InputEvent::BackShort);
                 }
             }
             continue;
@@ -84,7 +124,7 @@ pub async fn input_task(mut enc: EncoderInputs) {
                 enc.ina.wait_for_any_edge(),
                 enc.inb.wait_for_any_edge(),
                 enc.key.wait_for_any_edge(),
-                enc.back.wait_for_any_edge(),
+                enc.back.wait_for_low(),
                 INPUT_STOP.wait(),
             )
             .await;
@@ -108,7 +148,7 @@ pub async fn input_task(mut enc: EncoderInputs) {
                 enc.ina.wait_for_any_edge(),
                 enc.inb.wait_for_any_edge(),
                 enc.key.wait_for_any_edge(),
-                enc.back.wait_for_any_edge(),
+                enc.back.wait_for_low(),
                 Timer::after(Duration::from_millis(20)),
                 INPUT_STOP.wait(),
             )
