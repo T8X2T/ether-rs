@@ -44,6 +44,7 @@ pub async fn rf_task(mut radio: Cc1101, mut rmt_rf: RmtSubGhz) {
         match mode {
             RfMode::Rx => match select(RF_COMMANDS.receive(), rmt_rf.capture_pulses(&mut pulse_buf)).await {
                 Either::First(cmd) => {
+                    rmt_rf.reset_rx();
                     mode = handle_rf_cmd(&mut radio, &mut rmt_rf, &mut active_freq_mhz, cmd, mode)
                         .await;
                 }
@@ -67,6 +68,8 @@ pub async fn rf_task(mut radio: Cc1101, mut rmt_rf: RmtSubGhz) {
                             pulse_count: total_pulses,
                             decoded,
                         });
+                    } else {
+                        Timer::after(Duration::from_millis(5)).await;
                     }
                 }
             },

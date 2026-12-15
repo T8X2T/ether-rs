@@ -140,14 +140,22 @@ impl RmtSubGhz {
             .map(|ch| ch.degrade());
     }
 
+    pub fn reset_rx(&mut self) {
+        if let Some(rx_creator) = self.release_rx() {
+            self.reattach_rx(rx_creator);
+        }
+    }
+
     pub async fn capture_pulses(&mut self, out: &mut Vec<i32, MAX_PULSE_TIMINGS>) -> usize {
         out.clear();
         let Some(rx) = &mut self.rx else {
+            embassy_time::Timer::after(embassy_time::Duration::from_millis(10)).await;
             return 0;
         };
 
         let mut raw: [u32; RMT_RX_CODES] = [PulseCode::empty(); RMT_RX_CODES];
         if rx.receive(&mut raw).await.is_err() {
+            embassy_time::Timer::after(embassy_time::Duration::from_millis(5)).await;
             return 0;
         }
 
