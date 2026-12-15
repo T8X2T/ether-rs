@@ -83,6 +83,12 @@ pub struct SubGhzRawFile {
     pub raw_data: Vec<i32, 512>,
 }
 
+impl SubGhzRawFile {
+    pub const fn is_truncated(&self) -> bool {
+        (self.extra & 0x04) != 0
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IrSignalFile {
     pub is_raw: bool,
@@ -203,8 +209,10 @@ pub fn parse_sub_line(line: &str, out: &mut SubGhzRawFile) {
         }
     } else if let Some(val) = line.strip_prefix("RAW_Data:") {
         for tok in val.split_whitespace() {
-            if let Ok(dur) = tok.parse::<i32>() {
-                let _ = out.raw_data.push(dur);
+            if let Ok(dur) = tok.parse::<i32>()
+                && out.raw_data.push(dur).is_err()
+            {
+                out.extra |= 0x04;
             }
         }
     }

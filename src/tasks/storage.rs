@@ -334,8 +334,8 @@ async fn load_sub_chunked(
             if b == b'\n' {
                 parse_sub_line(line.trim(), &mut out);
                 line.clear();
-            } else if b != b'\r' {
-                let _ = line.push(b as char);
+            } else if b != b'\r' && line.push(b as char).is_err() {
+                out.extra |= 0x04;
             }
         }
         if eof {
@@ -344,6 +344,10 @@ async fn load_sub_chunked(
             }
             break;
         }
+    }
+    if out.is_truncated() {
+        println!("[sd] .sub truncated: {}", filename);
+        let _ = APP_EVENTS.try_send(AppEvent::SavedFile("SUB TRUNCATED"));
     }
     Ok(out)
 }
