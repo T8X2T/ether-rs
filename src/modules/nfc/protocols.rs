@@ -391,6 +391,9 @@ pub struct NfcDump {
     pub ats: Vec<u8, 24>,
     pub blocks: Vec<[u8; 16], 256>,
     pub pages: Vec<[u8; 4], 231>,
+    pub valid_blocks: [u32; 8],
+    pub valid_pages: [u32; 8],
+    pub incomplete: bool,
     pub emv: Option<EmvCardInfo>,
 }
 
@@ -404,8 +407,56 @@ impl NfcDump {
             ats: Vec::new(),
             blocks: Vec::new(),
             pages: Vec::new(),
+            valid_blocks: [u32::MAX; 8],
+            valid_pages: [u32::MAX; 8],
+            incomplete: false,
             emv: None,
         }
+    }
+
+    pub fn reset_validity(&mut self, default_valid: bool) {
+        let fill = if default_valid { u32::MAX } else { 0 };
+        self.valid_blocks = [fill; 8];
+        self.valid_pages = [fill; 8];
+        self.incomplete = false;
+    }
+
+    pub fn mark_block_valid(&mut self, idx: usize, valid: bool) {
+        let word = idx >> 5;
+        let bit = 1u32 << (idx & 31);
+        if word < self.valid_blocks.len() {
+            if valid {
+                self.valid_blocks[word] |= bit;
+            } else {
+                self.valid_blocks[word] &= !bit;
+                self.incomplete = true;
+            }
+        }
+    }
+
+    pub fn is_block_valid(&self, idx: usize) -> bool {
+        let word = idx >> 5;
+        let bit = 1u32 << (idx & 31);
+        word < self.valid_blocks.len() && (self.valid_blocks[word] & bit) != 0
+    }
+
+    pub fn mark_page_valid(&mut self, idx: usize, valid: bool) {
+        let word = idx >> 5;
+        let bit = 1u32 << (idx & 31);
+        if word < self.valid_pages.len() {
+            if valid {
+                self.valid_pages[word] |= bit;
+            } else {
+                self.valid_pages[word] &= !bit;
+                self.incomplete = true;
+            }
+        }
+    }
+
+    pub fn is_page_valid(&self, idx: usize) -> bool {
+        let word = idx >> 5;
+        let bit = 1u32 << (idx & 31);
+        word < self.valid_pages.len() && (self.valid_pages[word] & bit) != 0
     }
 
     pub fn amiibo_info(&self) -> Option<AmiiboInfo> {

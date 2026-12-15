@@ -341,6 +341,7 @@ impl Pn532 {
         let _ = out.ats.extend_from_slice(&tag.ats);
         out.blocks.clear();
         out.pages.clear();
+        out.reset_validity(false);
         out.emv = None;
 
         let mut target_num = tag.target_num;
@@ -355,15 +356,23 @@ impl Pn532 {
                         .await;
                     if authed {
                         for b in 0..block_count {
-                            let blk = self
-                                .mifare_read_block(target_num, first_block + b)
-                                .await
-                                .unwrap_or([0u8; 16]);
-                            let _ = out.blocks.push(blk);
+                            let blk_idx = out.blocks.len();
+                            match self.mifare_read_block(target_num, first_block + b).await {
+                                Ok(blk) => {
+                                    let _ = out.blocks.push(blk);
+                                    out.mark_block_valid(blk_idx, true);
+                                }
+                                Err(_) => {
+                                    let _ = out.blocks.push([0u8; 16]);
+                                    out.mark_block_valid(blk_idx, false);
+                                }
+                            }
                         }
                     } else {
                         for _ in 0..block_count {
+                            let blk_idx = out.blocks.len();
                             let _ = out.blocks.push([0u8; 16]);
+                            out.mark_block_valid(blk_idx, false);
                         }
                     }
                 }
@@ -382,10 +391,19 @@ impl Pn532 {
                             }
                             let mut pg = [0u8; 4];
                             pg.copy_from_slice(&chunk[p * 4..(p + 1) * 4]);
+                            let pg_idx = out.pages.len();
                             let _ = out.pages.push(pg);
+                            out.mark_page_valid(pg_idx, true);
                         }
                     } else {
-                        break;
+                        for p in 0..4usize {
+                            if page as usize + p >= total_pages as usize {
+                                break;
+                            }
+                            let pg_idx = out.pages.len();
+                            let _ = out.pages.push([0u8; 4]);
+                            out.mark_page_valid(pg_idx, false);
+                        }
                     }
                     page = page.saturating_add(4);
                 }
@@ -638,21 +656,30 @@ impl Pn532 {
         out.ats.clear();
         out.blocks.clear();
         out.pages.clear();
+        out.reset_validity(false);
         out.emv = None;
 
         for blk in 0..128u8 {
-            let data = self.srix_read_block(blk).await.unwrap_or([0xFF; 4]);
-            let _ = out.pages.push(data);
+            match self.srix_read_block(blk).await {
+                Some(data) => {
+                    let _ = out.pages.push(data);
+                    out.mark_page_valid(blk as usize, true);
+                }
+                None => {
+                    let _ = out.pages.push([0xFF; 4]);
+                    out.mark_page_valid(blk as usize, false);
+                }
+            }
         }
     }
 
-    /// Writes safe SRIX4K EEPROM blocks (`7..128`, skipping OTP/counter blocks `0..=6`).
+    /// Writes safe SRIX4K EEPROM blocks (`7..128`, skipping OTP/counter blocks `0..=6` and invalid blocks).
     pub async fn write_srix_dump(&mut self, dump: &NfcDump) -> (u16, u16) {
         let mut written: u16 = 0;
         let mut skipped: u16 = 0;
         for (idx, data) in dump.pages.iter().enumerate() {
             let blk = idx as u8;
-            if !is_writable_ntag_page(NfcDeviceType::Srix4k, blk) {
+            if !dump.is_page_valid(idx) || !is_writable_ntag_page(NfcDeviceType::Srix4k, blk) {
                 skipped = skipped.saturating_add(1);
                 continue;
             }
@@ -696,7 +723,7 @@ impl Pn532 {
                     let Some(data) = dump.blocks.get(blk_idx as usize) else {
                         break;
                     };
-                    if !is_writable_mifare_block(blk_idx) {
+                    if !dump.is_block_valid(blk_idx as usize) || !is_writable_mifare_block(blk_idx) {
                         skipped = skipped.saturating_add(1);
                         continue;
                     }
@@ -714,7 +741,7 @@ impl Pn532 {
         } else if !dump.pages.is_empty() {
             for (idx, data) in dump.pages.iter().enumerate() {
                 let page = idx as u8;
-                if !is_writable_ntag_page(dump.device_type, page) {
+                if !dump.is_page_valid(idx) || !is_writable_ntag_page(dump.device_type, page) {
                     skipped = skipped.saturating_add(1);
                     continue;
                 }
