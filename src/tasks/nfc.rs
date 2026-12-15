@@ -380,8 +380,19 @@ pub async fn nfc_task(dev: Pn532Device) {
                                                 0,
                                             )
                                         });
-                                        if dump {
-                                            pn532.dump_tag_into(&tag, &custom_keys, out).await;
+                                        let cancelled_cmd = if dump {
+                                            match select(
+                                                NFC_COMMANDS.receive(),
+                                                pn532.dump_tag_into(&tag, &custom_keys, out),
+                                            )
+                                            .await
+                                            {
+                                                Either::First(cmd) => {
+                                                    out.incomplete = true;
+                                                    Some(cmd)
+                                                }
+                                                Either::Second(()) => None,
+                                            }
                                         } else {
                                             let dev_type =
                                                 classify_iso14443a(tag.atqa, tag.sak, None);
@@ -395,6 +406,29 @@ pub async fn nfc_task(dev: Pn532Device) {
                                             out.blocks.clear();
                                             out.pages.clear();
                                             out.emv = None;
+                                            None
+                                        };
+                                        if let Some(cmd) = cancelled_cmd {
+                                            drop(slot);
+                                            drop(custom_keys);
+                                            match cmd {
+                                                NfcCommand::StopPoll => {
+                                                    let _ = pn532.sam_configuration().await;
+                                                    let _ = LED_COMMANDS
+                                                        .try_send(LedCommand::RestoreUser);
+                                                    mode = NfcMode::Idle;
+                                                }
+                                                NfcCommand::PowerDown => {
+                                                    let _ = pn532.power_down().await;
+                                                    NFC_SLEEP_DONE.signal(());
+                                                    mode = NfcMode::Idle;
+                                                }
+                                                other => {
+                                                    let _ = NFC_COMMANDS.try_send(other);
+                                                    mode = NfcMode::Idle;
+                                                }
+                                            }
+                                            continue;
                                         }
                                         let blocks = out.blocks.len() as u16;
                                         let pages = out.pages.len() as u16;

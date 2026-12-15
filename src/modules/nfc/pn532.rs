@@ -305,11 +305,15 @@ impl Pn532 {
                 {
                     return true;
                 }
-                // Failed MIFARE Classic auth halts the card; re-activate before next key.
-                if let Ok(Some(relisted)) = self.in_list_passive_target_once(60).await {
-                    *target_num = relisted.target_num;
-                } else {
-                    return false;
+                // Failed MIFARE Classic auth halts the card; re-activate with brief retry before next key.
+                for retry in 0..2 {
+                    if let Ok(Some(relisted)) = self.in_list_passive_target_once(60).await {
+                        *target_num = relisted.target_num;
+                        break;
+                    }
+                    if retry == 0 {
+                        Timer::after(Duration::from_millis(10)).await;
+                    }
                 }
             }
         }
