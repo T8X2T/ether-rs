@@ -842,53 +842,80 @@ async fn copy_or_move_entry_chunked(
     })
     .await?;
 
-    let mut work: Vec<(String<128>, String<128>), 8> = Vec::new();
-    let mut dirs_to_delete: Vec<(String<128>, String<16>), 8> = Vec::new();
-    let _ = work.push((src_root_dir, dst_root_dir));
+    let mut work: Vec<(String<128>, String<128>), 32> = Vec::new();
+    let mut dirs_to_delete: Vec<(String<128>, String<16>), 32> = Vec::new();
+    work.push((src_root_dir, dst_root_dir))
+        .map_err(|_| StorageError::EndOfFile)?;
     if is_move {
         let mut p: String<128> = String::new();
-        let _ = p.push_str(src_path);
+        p.push_str(src_path).map_err(|_| StorageError::EndOfFile)?;
         let mut n: String<16> = String::new();
-        let _ = n.push_str(src_name);
-        let _ = dirs_to_delete.push((p, n));
+        n.push_str(src_name).map_err(|_| StorageError::EndOfFile)?;
+        dirs_to_delete
+            .push((p, n))
+            .map_err(|_| StorageError::EndOfFile)?;
     }
 
     while let Some((cur_src, cur_dst)) = work.pop() {
-        let children = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
-            storage.list_raw_children(cur_src.as_str())
-        })
-        .await?;
-        for (child_name, child_is_dir) in children {
-            if child_is_dir {
-                sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
-                    storage.make_dir(cur_dst.as_str(), child_name.as_str())
-                })
-                .await?;
-                let mut next_s = cur_src.clone();
-                push_path_segment(&mut next_s, child_name.as_str());
-                let mut next_d = cur_dst.clone();
-                push_path_segment(&mut next_d, child_name.as_str());
-                if is_move {
-                    let _ = dirs_to_delete.push((cur_src.clone(), child_name));
-                }
-                let _ = work.push((next_s, next_d));
-            } else {
-                copy_single_file_chunked(
-                    storage,
-                    spi_bus,
-                    cur_src.as_str(),
-                    child_name.as_str(),
-                    cur_dst.as_str(),
-                    child_name.as_str(),
-                )
-                .await?;
-                if is_move {
+        let mut skip = 0usize;
+        loop {
+            let mut children: Vec<(String<16>, bool), 32> = Vec::new();
+            let more = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+                storage.list_raw_children_page(cur_src.as_str(), skip, &mut children)
+            })
+            .await?;
+            let page_len = children.len();
+
+            // Queue subdirectories first so any DFS stack/path overflow aborts before deleting files.
+            for (child_name, child_is_dir) in &children {
+                if *child_is_dir {
                     sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
-                        storage.delete_entry(cur_src.as_str(), child_name.as_str())
+                        storage.make_dir(cur_dst.as_str(), child_name.as_str())
                     })
                     .await?;
+                    if cur_src.len() + 1 + child_name.len() > 128
+                        || cur_dst.len() + 1 + child_name.len() > 128
+                    {
+                        return Err(StorageError::EndOfFile);
+                    }
+                    let mut next_s = cur_src.clone();
+                    push_path_segment(&mut next_s, child_name.as_str());
+                    let mut next_d = cur_dst.clone();
+                    push_path_segment(&mut next_d, child_name.as_str());
+                    if is_move {
+                        dirs_to_delete
+                            .push((cur_src.clone(), child_name.clone()))
+                            .map_err(|_| StorageError::EndOfFile)?;
+                    }
+                    work.push((next_s, next_d))
+                        .map_err(|_| StorageError::EndOfFile)?;
                 }
             }
+
+            for (child_name, child_is_dir) in children {
+                if !child_is_dir {
+                    copy_single_file_chunked(
+                        storage,
+                        spi_bus,
+                        cur_src.as_str(),
+                        child_name.as_str(),
+                        cur_dst.as_str(),
+                        child_name.as_str(),
+                    )
+                    .await?;
+                    if is_move {
+                        sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+                            storage.delete_entry(cur_src.as_str(), child_name.as_str())
+                        })
+                        .await?;
+                    }
+                }
+            }
+
+            if !more || page_len == 0 {
+                break;
+            }
+            skip = skip.saturating_add(page_len);
         }
     }
 

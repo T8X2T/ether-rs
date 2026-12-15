@@ -1985,11 +1985,15 @@ impl StorageManager {
         Ok(found)
     }
 
-    /// Lists up to 32 raw `(short_83_name, is_dir)` child entries inside `path` for directory Copy/Move.
-    pub fn list_raw_children(
+    /// Lists up to 32 raw `(short_83_name, is_dir)` child entries starting at `skip`.
+    /// Returns `Ok(true)` if more entries remain beyond this page, `Ok(false)` otherwise.
+    pub fn list_raw_children_page(
         &mut self,
         path: &str,
-    ) -> Result<Vec<(String<16>, bool), 32>, StorageError> {
+        skip: usize,
+        out: &mut Vec<(String<16>, bool), 32>,
+    ) -> Result<bool, StorageError> {
+        out.clear();
         if !is_safe_sd_path(path) {
             return Err(SdmmcError::EndOfFile);
         }
@@ -1999,15 +2003,33 @@ impl StorageManager {
             let next = dir.open_dir(seg)?;
             dir = next;
         }
-        let mut out: Vec<(String<16>, bool), 32> = Vec::new();
+        let mut seen = 0usize;
+        let mut more = false;
         dir.iterate_dir(|entry| {
             let mut nm: String<16> = String::new();
             let _ = write!(nm, "{}", entry.name);
             if nm.as_str() != "." && nm.as_str() != ".." {
-                let _ = out.push((nm, entry.attributes.is_directory()));
+                if seen < skip {
+                    seen += 1;
+                } else if out.push((nm, entry.attributes.is_directory())).is_err() {
+                    more = true;
+                    return core::ops::ControlFlow::Break(());
+                }
             }
             core::ops::ControlFlow::Continue(())
         })?;
+        Ok(more)
+    }
+
+    /// Lists raw `(short_83_name, is_dir)` child entries inside `path`; errors if >32 entries.
+    pub fn list_raw_children(
+        &mut self,
+        path: &str,
+    ) -> Result<Vec<(String<16>, bool), 32>, StorageError> {
+        let mut out: Vec<(String<16>, bool), 32> = Vec::new();
+        if self.list_raw_children_page(path, 0, &mut out)? {
+            return Err(SdmmcError::EndOfFile);
+        }
         Ok(out)
     }
 
