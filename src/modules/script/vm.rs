@@ -26,6 +26,8 @@ pub enum ScriptError {
     TooManyFuncs,
     StackOverflow,
     StepLimitExceeded,
+    UnsupportedCall,
+    InvalidArg,
     Aborted,
 }
 
@@ -50,6 +52,12 @@ impl ScriptError {
             }
             Self::StepLimitExceeded => {
                 let _ = out.push_str("STEP LIMIT HIT");
+            }
+            Self::UnsupportedCall => {
+                let _ = out.push_str("UNSUPPORTED CALL");
+            }
+            Self::InvalidArg => {
+                let _ = out.push_str("INVALID ARG");
             }
             Self::Aborted => {
                 let _ = out.push_str("ABORTED");
@@ -1400,7 +1408,7 @@ impl ScriptVm {
                 host.print(msg.as_str(), name == "println").await;
                 Ok(ScriptVal::Null)
             }
-            _ => Ok(ScriptVal::Null),
+            _ => Err(ScriptError::UnsupportedCall),
         }
     }
 
@@ -1462,7 +1470,9 @@ impl ScriptVm {
                     .first()
                     .map(|v| v.to_str64())
                     .unwrap_or_else(String::new);
-                let bssid = parse_bssid_str(bssid_str.as_str()).unwrap_or([0xFF; 6]);
+                let Some(bssid) = parse_bssid_str(bssid_str.as_str()) else {
+                    return Err(ScriptError::InvalidArg);
+                };
                 let ch = args.get(1).map(|v| v.as_i32().clamp(1, 14) as u8).unwrap_or(1);
                 let ms = args.get(2).map(|v| v.as_i32().max(50) as u32).unwrap_or(500);
                 host.wifi_deauth(bssid, ch, ms).await;
@@ -1563,7 +1573,7 @@ impl ScriptVm {
                 host.audio_rtttl(s.as_str()).await;
                 Ok(ScriptVal::Null)
             }
-            _ => Ok(ScriptVal::Null),
+            _ => Err(ScriptError::UnsupportedCall),
         }
     }
 }

@@ -35,7 +35,10 @@ use crate::{
     },
 };
 use core::sync::atomic::Ordering;
-use embassy_futures::yield_now;
+use embassy_futures::{
+    select::{Either, select},
+    yield_now,
+};
 use embassy_time::{Duration, Timer};
 use esp_println::println;
 use heapless::{String, Vec};
@@ -63,6 +66,24 @@ impl DeviceScriptHost {
             used_nfc: false,
             used_usb: false,
             used_audio: false,
+        }
+    }
+
+    async fn send_ducky_abortable(&self, msg: DuckyStreamMsg) -> bool {
+        let abort_poll = async {
+            loop {
+                if SCRIPT_ABORT.load(Ordering::Acquire) {
+                    break;
+                }
+                Timer::after(Duration::from_millis(25)).await;
+            }
+        };
+        match select(DUCKY_STREAM.send(msg), abort_poll).await {
+            Either::First(()) => true,
+            Either::Second(()) => {
+                DUCKY_ABORT.signal(());
+                false
+            }
         }
     }
 
@@ -118,14 +139,17 @@ impl DeviceScriptHost {
         }
         let _ = USB_COMMANDS.try_send(UsbCommand::RunStream);
         for &ev in &events {
-            if SCRIPT_ABORT.load(Ordering::Acquire) {
-                DUCKY_ABORT.signal(());
+            if !self.send_ducky_abortable(DuckyStreamMsg::Event(ev)).await {
                 return;
             }
-            let _ = DUCKY_STREAM.send(DuckyStreamMsg::Event(ev)).await;
         }
         let _ = DUCKY_STREAM.try_send(DuckyStreamMsg::LineDone);
-        let _ = DUCKY_STREAM.send(DuckyStreamMsg::EndOfScript).await;
+        if !self
+            .send_ducky_abortable(DuckyStreamMsg::EndOfScript)
+            .await
+        {
+            return;
+        }
         self.abortable_delay(60).await;
     }
 }
