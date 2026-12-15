@@ -56,7 +56,8 @@ use {
         clock::CpuClock,
         interrupt::{Priority, software::SoftwareInterruptControl},
         rng::Rng,
-        timer::timg::TimerGroup,
+        time::Duration as HalDuration,
+        timer::timg::{MwdtStage, TimerGroup},
     },
     esp_hal_embassy::InterruptExecutor,
     esp_println::println,
@@ -75,6 +76,10 @@ async fn main(spawner: Spawner) {
 
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     esp_hal_embassy::init(timg0.timer0);
+    let mut wdt0 = timg0.wdt;
+    wdt0.set_timeout(MwdtStage::Stage0, HalDuration::from_secs(10));
+    wdt0.enable();
+    wdt0.feed();
 
     // 64 KiB in reclaimed .dram2_uninit (dram2_seg is ~72 KiB) + 24 KiB in primary dram_seg = 88 KiB internal DRAM heap
     // (registered first so esp-wifi / DMA allocations stay in internal RAM), followed by external OPI PSRAM.
@@ -167,7 +172,7 @@ async fn main(spawner: Spawner) {
 
     // Thread-mode cooperative tasks
     spawner
-        .spawn(power_gauge_task(board.power_gauge))
+        .spawn(power_gauge_task(board.power_gauge, wdt0))
         .expect("spawn power_gauge_task");
     spawner
         .spawn(rgb_led_task(rgb_led_pin, rgb_led_tx))

@@ -14,11 +14,17 @@ use crate::{
 };
 use embassy_futures::select::{Either, select};
 use embassy_time::{Duration, Timer};
-use esp_hal::{Async, peripherals::GPIO14, rmt::ChannelCreator};
+use esp_hal::{
+    Async,
+    peripherals::{GPIO14, TIMG0},
+    rmt::ChannelCreator,
+    timer::timg::Wdt,
+};
 use esp_println::println;
 
 #[embassy_executor::task]
-pub async fn power_gauge_task(devs: PowerGaugeDevices) {
+pub async fn power_gauge_task(devs: PowerGaugeDevices, mut wdt: Wdt<TIMG0<'static>>) {
+    wdt.feed();
     let mut mon = BatteryMonitor::new(devs);
     let _ = mon.init().await;
     Timer::after(Duration::from_millis(50)).await;
@@ -40,6 +46,7 @@ pub async fn power_gauge_task(devs: PowerGaugeDevices) {
     let mut consecutive_i2c_errs: u8 = 0;
 
     loop {
+        wdt.feed();
         match select(
             Timer::after(Duration::from_secs(2)),
             POWER_COMMANDS.receive(),
