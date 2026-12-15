@@ -302,6 +302,8 @@ pub async fn usb_hid_task(usb_res: UsbOtgResources) {
                                     break 'quick;
                                 }
                             }
+                        } else {
+                            esp_println::println!("[ducky] quick test parse err");
                         }
                     }
                 }

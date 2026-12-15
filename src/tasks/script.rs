@@ -129,12 +129,17 @@ impl DeviceScriptHost {
         DUCKY_ABORT.reset();
         let mut parser = DuckyParser::with_layout(active_keymap());
         let mut events: Vec<DuckyEvent, 128> = Vec::new();
+        let mut ev_overflow = false;
         if parser
             .parse_line_with(line, |ev| {
-                let _ = events.push(ev);
+                if events.push(ev).is_err() {
+                    ev_overflow = true;
+                }
             })
             .is_err()
+            || ev_overflow
         {
+            println!("[ducky] line overflow/parse err");
             return;
         }
         let _ = USB_COMMANDS.try_send(UsbCommand::RunStream);

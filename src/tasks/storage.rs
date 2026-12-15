@@ -1202,6 +1202,7 @@ pub async fn storage_task(dev: SdCardDevice) {
                 let mut line_raw: Vec<u8, 160> = Vec::new();
                 let mut chunk = [0u8; 256];
                 let mut line_events: Vec<DuckyEvent, 64> = Vec::new();
+                let mut line_overflow = false;
                 let mut aborted = false;
 
                 'stream: loop {
@@ -1226,13 +1227,20 @@ pub async fn storage_task(dev: SdCardDevice) {
                     for &b in &chunk[..n] {
                         if b == b'\n' {
                             line_events.clear();
-                            if let Ok(line_str) = core::str::from_utf8(line_raw.as_slice())
-                                && parser
-                                    .parse_line_with(line_str, |ev| {
-                                        let _ = line_events.push(ev);
-                                    })
-                                    .is_ok()
-                            {
+                            let mut ev_overflow = false;
+                            let parsed_ok = !line_overflow
+                                && core::str::from_utf8(line_raw.as_slice())
+                                    .ok()
+                                    .is_some_and(|line_str| {
+                                        parser
+                                            .parse_line_with(line_str, |ev| {
+                                                if line_events.push(ev).is_err() {
+                                                    ev_overflow = true;
+                                                }
+                                            })
+                                            .is_ok()
+                                    });
+                            if parsed_ok && !ev_overflow {
                                 for &ev in &line_events {
                                     match select(
                                         DUCKY_STREAM.send(DuckyStreamMsg::Event(ev)),
@@ -1248,23 +1256,34 @@ pub async fn storage_task(dev: SdCardDevice) {
                                     }
                                 }
                                 let _ = DUCKY_STREAM.try_send(DuckyStreamMsg::LineDone);
+                            } else {
+                                println!("[ducky] line overflow/parse err");
+                                let _ = APP_EVENTS.try_send(AppEvent::SavedFile("DUCKY LINE ERR"));
                             }
                             line_raw.clear();
-                        } else if b != b'\r' {
-                            let _ = line_raw.push(b);
+                            line_overflow = false;
+                        } else if b != b'\r' && line_raw.push(b).is_err() {
+                            line_overflow = true;
                         }
                     }
 
                     if eof {
                         if !line_raw.is_empty() {
                             line_events.clear();
-                            if let Ok(line_str) = core::str::from_utf8(line_raw.as_slice())
-                                && parser
-                                    .parse_line_with(line_str, |ev| {
-                                        let _ = line_events.push(ev);
-                                    })
-                                    .is_ok()
-                            {
+                            let mut ev_overflow = false;
+                            let parsed_ok = !line_overflow
+                                && core::str::from_utf8(line_raw.as_slice())
+                                    .ok()
+                                    .is_some_and(|line_str| {
+                                        parser
+                                            .parse_line_with(line_str, |ev| {
+                                                if line_events.push(ev).is_err() {
+                                                    ev_overflow = true;
+                                                }
+                                            })
+                                            .is_ok()
+                                    });
+                            if parsed_ok && !ev_overflow {
                                 for &ev in &line_events {
                                     match select(
                                         DUCKY_STREAM.send(DuckyStreamMsg::Event(ev)),
