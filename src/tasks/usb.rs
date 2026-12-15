@@ -11,7 +11,7 @@ use crate::{
     },
     sys::bus::{
         APP_EVENTS, AppEvent, DUCKY_ABORT, DUCKY_STREAM, DuckyStreamMsg, LED_COMMANDS, LedCommand,
-        STORAGE_COMMANDS, StorageCommand, UI_FIRST_FRAME, USB_COMMANDS, USB_JIGGLER_ACTIVE,
+        STORAGE_COMMANDS, StorageCommand, UI_FIRST_FRAME_USB, USB_COMMANDS, USB_JIGGLER_ACTIVE,
         USB_MSC_ACTIVE, USB_MSC_READ_SECTORS, USB_MSC_WRITE_SECTORS, UsbCommand, active_keymap,
         set_active_keymap,
     },
@@ -141,7 +141,7 @@ async fn send_ducky_event<'d>(
 
 #[embassy_executor::task]
 pub async fn usb_hid_task(usb_res: UsbOtgResources) {
-    UI_FIRST_FRAME.wait().await;
+    UI_FIRST_FRAME_USB.wait().await;
 
     let first_cmd = loop {
         match USB_COMMANDS.receive().await {

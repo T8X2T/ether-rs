@@ -18,7 +18,7 @@ use crate::{
     sys::{
         bus::{
             APP_EVENTS, AppEvent, EXT_COMMANDS, ExtCommand, GROVE_43_44_LOCK, IR_GROVE_ACTIVE,
-            LED_COMMANDS, LedCommand, NRF24_COMMANDS, Nrf24Command, UI_FIRST_FRAME,
+            LED_COMMANDS, LedCommand, NRF24_COMMANDS, Nrf24Command, UI_FIRST_FRAME_EXT,
             WebUiSdRequest, WebUiSdResponse, webui_sd_rpc, webui_sd_rpc_write,
         },
         staging::{
@@ -388,7 +388,7 @@ async fn run_sensors_monitor(dev: &mut ExtDevices) -> Option<AnyCmd> {
 
 #[embassy_executor::task]
 pub async fn ext_task(mut dev: ExtDevices) {
-    UI_FIRST_FRAME.wait().await;
+    UI_FIRST_FRAME_EXT.wait().await;
     let mut pending: Option<AnyCmd> = None;
 
     loop {

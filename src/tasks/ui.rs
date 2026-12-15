@@ -11,7 +11,7 @@ use crate::{
             Nrf24Command, POWER_COMMANDS, PowerCommand, RF_COMMANDS, RF_SLEEP_DONE, RF_TELEMETRY,
             RfCommand, RfTelemetry, SCRIPT_ABORT, SCRIPT_COMMANDS, SCRIPT_INPUT, SD_STATUS,
             SLEEP_READY, STORAGE_COMMANDS, ScriptCommand, StorageCommand, UI_CONFIG_READY,
-            UI_FIRST_FRAME, USB_COMMANDS, USB_JIGGLER_ACTIVE, USB_MSC_ACTIVE, USB_MSC_READ_SECTORS,
+            UI_FIRST_FRAME_EXT, UI_FIRST_FRAME_USB, USB_COMMANDS, USB_JIGGLER_ACTIVE, USB_MSC_ACTIVE, USB_MSC_READ_SECTORS,
             USB_MSC_WRITE_SECTORS, UsbCommand, WIFI_COMMANDS, WIFI_PCAP_ACTIVE_CHANNEL,
             WIFI_PCAP_BEACON_COUNT, WIFI_PCAP_EAPOL_COUNT, WIFI_TX_BEACON_COUNT,
             WIFI_TX_DEAUTH_COUNT, WifiCommand, set_active_keymap,
@@ -1660,7 +1660,8 @@ pub async fn ui_task(
 
     dash.render_dirty(&mut display).await;
     display.set_brightness(dash.display_brightness);
-    UI_FIRST_FRAME.signal(());
+    UI_FIRST_FRAME_USB.signal(());
+    UI_FIRST_FRAME_EXT.signal(());
 
     let mut last_activity = Instant::now();
     // 0 = active, 1 = dimmed (>=30s), 2 = off (>=60s)

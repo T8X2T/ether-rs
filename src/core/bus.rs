@@ -695,7 +695,8 @@ pub static RF_SLEEP_DONE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 pub static NFC_SLEEP_DONE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 pub static SLEEP_READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
-pub static UI_FIRST_FRAME: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+pub static UI_FIRST_FRAME_USB: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+pub static UI_FIRST_FRAME_EXT: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 pub static LED_CONFIG_READY: Signal<CriticalSectionRawMutex, (LedColor, LedBrightness)> =
     Signal::new();
 pub static UI_CONFIG_READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
