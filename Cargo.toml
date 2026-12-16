@@ -26,6 +26,7 @@ board-t-embed-cc1101 = [
     "has-power-hold",
     "has-grove-sensors",
 ]
+board-minimal-esp32s3 = ["has-usb", "has-wifi", "has-ble"]
 has-cc1101 = []
 has-pn532 = []
 has-ir = []

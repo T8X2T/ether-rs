@@ -8,7 +8,7 @@ fn main() {
         .filter(|(name, _)| name.starts_with("CARGO_FEATURE_BOARD_"))
         .count();
 
-    if selected > 0 {
+    if selected == 1 {
         println!("cargo:rustc-cfg=has_board_feature");
     }
     if selected > 1 {

@@ -1,6 +1,4 @@
 #[cfg(target_arch = "xtensa")]
-use super::DisplayDevice;
-#[cfg(target_arch = "xtensa")]
 use crate::{
     boards::api::{AudioDisplayMuxContract, SpiFrequencyProfile},
     hal::{
@@ -53,19 +51,29 @@ mod cmd {
 }
 
 #[cfg(target_arch = "xtensa")]
-pub struct St7789 {
+pub struct DisplayDevice<M: AudioDisplayMuxContract> {
+    pub spi: SharedSpiDevice,
+    pub spi_bus: &'static SharedSpiBus,
+    pub dc: Output<'static>,
+    pub bl: ledc_channel::Channel<'static, LowSpeed>,
+    pub spi_profile: SpiFrequencyProfile,
+    pub audio_display_mux: M,
+}
+
+#[cfg(target_arch = "xtensa")]
+pub struct St7789<M: AudioDisplayMuxContract> {
     spi: SharedSpiDevice,
     spi_bus: &'static SharedSpiBus,
     dc: Output<'static>,
     bl: ledc_channel::Channel<'static, LowSpeed>,
     canvas: StripCanvas,
     spi_profile: SpiFrequencyProfile,
-    audio_mux: super::TEmbedAudioDisplayMux,
+    audio_mux: M,
 }
 
 #[cfg(target_arch = "xtensa")]
-impl St7789 {
-    pub fn new(dev: DisplayDevice, strip_buf: &'static mut [u8]) -> Self {
+impl<M: AudioDisplayMuxContract> St7789<M> {
+    pub fn new(dev: DisplayDevice<M>, strip_buf: &'static mut [u8]) -> Self {
         Self {
             spi: dev.spi,
             spi_bus: dev.spi_bus,
@@ -279,14 +287,14 @@ impl St7789 {
 }
 
 #[cfg(target_arch = "xtensa")]
-impl OriginDimensions for St7789 {
+impl<M: AudioDisplayMuxContract> OriginDimensions for St7789<M> {
     fn size(&self) -> Size {
         Size::new(SCREEN_WIDTH as u32, SCREEN_HEIGHT as u32)
     }
 }
 
 #[cfg(target_arch = "xtensa")]
-impl DrawTarget for St7789 {
+impl<M: AudioDisplayMuxContract> DrawTarget for St7789<M> {
     type Color = Rgb565;
     type Error = core::convert::Infallible;
 
@@ -307,8 +315,8 @@ fn rotation_madctl(rotation: ScreenRotation) -> u8 {
 }
 
 #[cfg(target_arch = "xtensa")]
-impl DisplayPort for St7789 {
-    type AudioMux = super::TEmbedAudioDisplayMux;
+impl<M: AudioDisplayMuxContract> DisplayPort for St7789<M> {
+    type AudioMux = M;
 
     fn begin_strip(&mut self, y: u16, bg: Rgb565) {
         St7789::begin_strip(self, y, bg);

@@ -4,18 +4,28 @@
 #[cfg(all(target_arch = "xtensa", has_board_feature))]
 extern crate alloc;
 
+#[cfg_attr(feature = "board-minimal-esp32s3", allow(dead_code, unused_imports))]
 mod boards;
+#[cfg_attr(feature = "board-minimal-esp32s3", allow(dead_code, unused_imports))]
 #[cfg(has_board_feature)]
 mod hal;
+#[cfg_attr(feature = "board-minimal-esp32s3", allow(dead_code, unused_imports))]
 #[cfg(has_board_feature)]
 mod modules;
+#[cfg_attr(feature = "board-minimal-esp32s3", allow(dead_code, unused_imports))]
 #[cfg(has_board_feature)]
 mod storage;
 #[cfg(all(target_arch = "xtensa", has_board_feature))]
 #[path = "core/mod.rs"]
+#[cfg_attr(feature = "board-minimal-esp32s3", allow(dead_code, unused_imports))]
 mod sys;
 #[cfg(all(target_arch = "xtensa", has_board_feature))]
+#[cfg_attr(
+    feature = "board-minimal-esp32s3",
+    allow(dead_code, unused_imports, unused_variables)
+)]
 mod tasks;
+#[cfg_attr(feature = "board-minimal-esp32s3", allow(dead_code, unused_imports))]
 #[cfg(has_board_feature)]
 mod ui;
 

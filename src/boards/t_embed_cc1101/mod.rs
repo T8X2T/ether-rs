@@ -48,8 +48,12 @@ pub const SPI_FREQ_CC1101_KHZ: u32 = 4_000;
 pub const SPI_FREQ_NRF24_KHZ: u32 = 4_000;
 
 #[cfg(target_arch = "xtensa")]
+#[path = "../common/display.rs"]
+mod common_display;
+
+#[cfg(target_arch = "xtensa")]
 mod xtensa_impl {
-    use super::*;
+    use super::{*, common_display as display};
     use crate::boards::api::{
         AudioDisplayMuxContract, BoardResourceContract, DisplaySpec, SdSpiProfile,
         SpiFrequencyProfile,
@@ -90,12 +94,11 @@ mod xtensa_impl {
     };
     use static_cell::StaticCell;
 
-    #[path = "display.rs"]
-    mod display;
     #[path = "led.rs"]
     mod led;
 
-    pub type DisplayDriver = display::St7789;
+    pub type DisplayDevice = display::DisplayDevice<TEmbedAudioDisplayMux>;
+    pub type DisplayDriver = display::St7789<TEmbedAudioDisplayMux>;
     pub type LedDevice = led::Ws2812Ring;
     pub type LedTxChannel = ChannelCreator<Async, 0>;
     pub type IrRxChannel = ChannelCreator<Async, 4>;
@@ -110,15 +113,6 @@ mod xtensa_impl {
     pub type RfGdoPin = GPIO3<'static>;
 
     static LEDC_TIMER: StaticCell<ledc_timer::Timer<'static, LowSpeed>> = StaticCell::new();
-
-    pub struct DisplayDevice {
-        pub spi: SharedSpiDevice,
-        pub spi_bus: &'static SharedSpiBus,
-        pub dc: Output<'static>,
-        pub bl: ledc_channel::Channel<'static, LowSpeed>,
-        pub spi_profile: SpiFrequencyProfile,
-        pub audio_display_mux: TEmbedAudioDisplayMux,
-    }
 
     pub struct Cc1101Device {
         pub spi: SharedSpiDevice,

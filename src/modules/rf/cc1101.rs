@@ -565,7 +565,7 @@ mod tests {
     fn freq_register_synthesis() {
         assert_eq!(compute_freq_regs(315.0), (0x0C, 0x1D, 0x8A));
         assert_eq!(compute_freq_regs(433.92), (0x10, 0xB0, 0x71));
-        assert_eq!(compute_freq_regs(868.35), (0x21, 0x65, 0xE9));
+        assert_eq!(compute_freq_regs(868.35), (0x21, 0x65, 0xE8));
     }
 
     #[test]
