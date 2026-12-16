@@ -1,5 +1,6 @@
 pub mod ducky;
-#[cfg(target_arch = "xtensa")]
+#[cfg(all(target_arch = "xtensa", feature = "has-usb"))]
 pub mod hid;
 pub mod keymap;
+#[cfg(feature = "has-usb")]
 pub mod msc;

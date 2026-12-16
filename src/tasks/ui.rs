@@ -1,12 +1,13 @@
 //! UI controller task: board display renderer, logical input dispatch, and idle dimming.
 
+#[cfg(feature = "has-led")]
+use crate::hal::led::LedBrightness;
 use crate::{
     boards::api::AudioDisplayMuxContract,
     hal::{
         board::{DisplayDevice, DisplayDriver},
         display::{DisplayPort, ScreenRotation},
         input::{InputEvent, NavigationDirection},
-        led::LedBrightness,
         power::ChargeState,
     },
     modules::{
@@ -1435,47 +1436,83 @@ async fn handle_input_event(
         InputEvent::DeepSleepRequested => {
             let generation = SLEEP_QUIESCE_SEQ.fetch_add(1, Ordering::AcqRel);
             INPUT_STOPPED.reset();
+            #[cfg(feature = "has-cc1101")]
             RF_SLEEP_DONE.reset();
+            #[cfg(feature = "has-pn532")]
             NFC_SLEEP_DONE.reset();
+            #[cfg(feature = "has-cc1101")]
             let _ = RF_COMMANDS.try_send(RfCommand::Sleep);
+            #[cfg(feature = "has-ir")]
             let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
+            #[cfg(feature = "has-pn532")]
             let _ = NFC_COMMANDS.try_send(NfcCommand::PowerDown);
+            #[cfg(feature = "has-wifi")]
             let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
+            #[cfg(feature = "has-ble")]
             let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
+            #[cfg(feature = "has-usb")]
             let _ = USB_COMMANDS.try_send(UsbCommand::Abort);
+            #[cfg(feature = "has-audio")]
             let _ = AUDIO_COMMANDS.try_send(AudioCommand::Stop);
+            #[cfg(feature = "has-nrf24")]
             let _ = NRF24_COMMANDS.try_send(Nrf24Command::Stop);
+            #[cfg(any(
+                feature = "has-nrf24",
+                feature = "has-gps",
+                feature = "has-grove-sensors"
+            ))]
             let ext_stop_queued = EXT_COMMANDS
                 .try_send(ExtCommand::Quiesce { generation })
                 .is_ok();
+            #[cfg(feature = "has-cc1101")]
             let rf_stopped =
                 embassy_time::with_timeout(Duration::from_secs(1), RF_SLEEP_DONE.wait())
                     .await
                     .is_ok();
+            #[cfg(not(feature = "has-cc1101"))]
+            let rf_stopped = true;
+            #[cfg(feature = "has-pn532")]
             let nfc_stopped =
                 embassy_time::with_timeout(Duration::from_secs(1), NFC_SLEEP_DONE.wait())
                     .await
                     .is_ok();
+            #[cfg(not(feature = "has-pn532"))]
+            let nfc_stopped = true;
+            #[cfg(any(
+                feature = "has-nrf24",
+                feature = "has-gps",
+                feature = "has-grove-sensors"
+            ))]
             let ext_stopped = ext_stop_queued
                 && wait_for_quiesce_ack(&EXT_SLEEP_DONE, generation, Duration::from_secs(6)).await;
+            #[cfg(not(any(
+                feature = "has-nrf24",
+                feature = "has-gps",
+                feature = "has-grove-sensors"
+            )))]
+            let ext_stopped = true;
             if !rf_stopped || !nfc_stopped || !ext_stopped {
                 show_shutdown_error(dash, toast_deadline, "SLEEP STOP ERR");
                 return;
             }
 
+            #[cfg(feature = "has-sd")]
             SD_QUIESCING.store(true, Ordering::Release);
+            #[cfg(feature = "has-sd")]
             let rpc_gates_quiesced = embassy_time::with_timeout(Duration::from_secs(5), async {
                 let _webui_gate = WEBUI_SD_RPC_GATE.lock().await;
                 let _msc_gate = MSC_SD_RPC_GATE.lock().await;
             })
             .await
             .is_ok();
+            #[cfg(feature = "has-sd")]
             if !rpc_gates_quiesced {
                 SD_QUIESCING.store(false, Ordering::Release);
                 show_shutdown_error(dash, toast_deadline, "SLEEP SD ERR");
                 return;
             }
 
+            #[cfg(feature = "has-sd")]
             let storage_quiesced = embassy_time::with_timeout(
                 Duration::from_secs(5),
                 STORAGE_COMMANDS.send(StorageCommand::Quiesce { generation }),
@@ -1484,7 +1521,10 @@ async fn handle_input_event(
             .is_ok()
                 && wait_for_quiesce_ack(&STORAGE_SLEEP_DONE, generation, Duration::from_secs(5))
                     .await;
+            #[cfg(not(feature = "has-sd"))]
+            let storage_quiesced = true;
             if !storage_quiesced {
+                #[cfg(feature = "has-sd")]
                 SD_QUIESCING.store(false, Ordering::Release);
                 show_shutdown_error(dash, toast_deadline, "SLEEP SD ERR");
                 return;
@@ -1495,11 +1535,13 @@ async fn handle_input_event(
                 .await
                 .is_err()
             {
+                #[cfg(feature = "has-sd")]
                 SD_QUIESCING.store(false, Ordering::Release);
                 show_shutdown_error(dash, toast_deadline, "SLEEP STOP ERR");
                 return;
             }
             Timer::after(Duration::from_millis(80)).await;
+            #[cfg(feature = "has-led")]
             let _ = LED_COMMANDS.try_send(LedCommand::SetUser {
                 color: dash.led_color,
                 brightness: LedBrightness::Pct0,

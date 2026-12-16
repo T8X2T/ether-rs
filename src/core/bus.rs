@@ -9,7 +9,7 @@ use crate::{
     modules::{
         ble::advert::BleScanRecord,
         ext::gps::GpsBaud,
-        ir::{protocols::IrFrame, rmt_ir::IrPinMode, universal::IrUniversalCategory},
+        ir::{protocols::IrFrame, types::IrPinMode, universal::IrUniversalCategory},
         nfc::protocols::NfcDeviceType,
         nrf24::driver::Nrf24DataRate,
         rf::{cc1101::ModulationProfile, protocols::DecodedSubGhz},

@@ -1,3 +1,4 @@
+use crate::boards::board::{BOARD_CAPABILITIES, BOARD_INFO};
 #[cfg(target_arch = "xtensa")]
 use crate::hal::display::{DisplayPort, SCREEN_HEIGHT, SCREEN_WIDTH, STRIP_HEIGHT};
 use crate::hal::{
@@ -10,7 +11,7 @@ use crate::modules::{
     audio::rtttl::BUILTIN_RTTTLS,
     ble::advert::BleScanTable,
     ext::gps::GpsBaud,
-    ir::{protocols::IrFrame, rmt_ir::IrPinMode, universal::IrUniversalCategory},
+    ir::{protocols::IrFrame, types::IrPinMode, universal::IrUniversalCategory},
     nfc::protocols::NfcDeviceType,
     nrf24::driver::Nrf24DataRate,
     rf::{
@@ -1762,29 +1763,33 @@ impl DashboardState {
         } else {
             let _ = Text::new(self.active_title, Point::new(6, 14), text_pri).draw(display);
 
-            let sd_style = if self.sd_mounted { text_pri } else { text_warn };
-            let _ = Text::new(
-                if self.sd_mounted { "SD:OK" } else { "NO SD" },
-                Point::new(164, 14),
-                sd_style,
-            )
-            .draw(display);
+            if BOARD_CAPABILITIES.sd {
+                let sd_style = if self.sd_mounted { text_pri } else { text_warn };
+                let _ = Text::new(
+                    if self.sd_mounted { "SD:OK" } else { "NO SD" },
+                    Point::new(164, 14),
+                    sd_style,
+                )
+                .draw(display);
+            }
 
-            let mut bat: String<24> = String::new();
-            let v_whole = self.battery_mv / 1000;
-            let v_frac = (self.battery_mv % 1000) / 10;
-            let bolt = if self.battery_charging { "+" } else { "" };
-            let _ = write!(
-                bat,
-                "{}{}% {}.{:02}V",
-                bolt, self.battery_soc, v_whole, v_frac
-            );
-            let bat_style = if self.battery_charging {
-                text_chg
-            } else {
-                text_sec
-            };
-            let _ = Text::new(&bat, Point::new(204, 14), bat_style).draw(display);
+            if BOARD_CAPABILITIES.battery_gauge {
+                let mut bat: String<24> = String::new();
+                let v_whole = self.battery_mv / 1000;
+                let v_frac = (self.battery_mv % 1000) / 10;
+                let bolt = if self.battery_charging { "+" } else { "" };
+                let _ = write!(
+                    bat,
+                    "{}{}% {}.{:02}V",
+                    bolt, self.battery_soc, v_whole, v_frac
+                );
+                let bat_style = if self.battery_charging {
+                    text_chg
+                } else {
+                    text_sec
+                };
+                let _ = Text::new(&bat, Point::new(204, 14), bat_style).draw(display);
+            }
         }
 
         let _ = Line::new(Point::new(0, 21), Point::new(SCREEN_WIDTH as i32 - 1, 21))
@@ -3337,7 +3342,7 @@ impl DashboardState {
                 );
                 let _ = Text::new(&info, Point::new(12, 66), text_sec).draw(display);
 
-                // Live VU meter bar (GPIO40 stays HIGH during PDM RX so LCD refreshes live!)
+                // Live VU meter bar.
                 let _ = Rectangle::new(Point::new(12, 86), Size::new(296, 18))
                     .into_styled(PrimitiveStyle::with_stroke(dim, 1))
                     .draw(display);
@@ -3354,12 +3359,8 @@ impl DashboardState {
                                 .draw(display);
                     }
                 }
-                let _ = Text::new(
-                    "PDM Mic: CLK=GPIO39  DATA=GPIO42",
-                    Point::new(12, 124),
-                    text_chg,
-                )
-                .draw(display);
+                let _ =
+                    Text::new("PDM Mic: available", Point::new(12, 124), text_chg).draw(display);
                 let _ = Text::new(
                     "[SEL: Rec / Stop   BACK: Save & Exit]",
                     Point::new(12, 152),
@@ -3548,28 +3549,25 @@ impl DashboardState {
             }
             ActiveView::SdInfo => {
                 let mut status: String<48> = String::new();
-                if self.sd_mounted {
+                if !BOARD_CAPABILITIES.sd {
+                    let _ = status.push_str("SD storage not supported");
+                } else if self.sd_mounted {
                     let _ = write!(status, "SD Status : MOUNTED ({})", self.sd_cap_label);
                 } else {
                     let _ = status.push_str("SD Status : NO SD / MOUNT FAIL");
                 }
-                let st = if self.sd_mounted { text_pri } else { text_warn };
+                let st = if self.sd_mounted && BOARD_CAPABILITIES.sd {
+                    text_pri
+                } else {
+                    text_warn
+                };
                 let _ = Text::new(&status, Point::new(12, 46), st).draw(display);
-                let _ = Text::new(
-                    "Bus       : SPI2 SCK=11 MISO=10",
-                    Point::new(12, 68),
-                    text_sec,
-                )
-                .draw(display);
-                let _ = Text::new(
-                    "CS Pin    : GPIO13 (TFT=41 CC=12)",
-                    Point::new(12, 90),
-                    text_sec,
-                )
-                .draw(display);
+                let mut board_line: String<52> = String::new();
+                let _ = write!(board_line, "Board : {}", BOARD_INFO.name);
+                let _ = Text::new(&board_line, Point::new(12, 68), text_sec).draw(display);
                 let _ = Text::new(
                     "Root Dirs : /ether/{subghz,ir,nfc,scripts}",
-                    Point::new(12, 112),
+                    Point::new(12, 90),
                     text_sec,
                 )
                 .draw(display);
@@ -3577,29 +3575,34 @@ impl DashboardState {
                     .draw(display);
             }
             ActiveView::BatteryPmic => {
-                let mut line1: String<40> = String::new();
-                let mut line2: String<40> = String::new();
-                let mut line3: String<40> = String::new();
-                let _ = write!(line1, "BQ27220 SoC : {}%", self.battery_soc);
-                let _ = write!(line2, "Voltage     : {} mV", self.battery_mv);
-                let _ = write!(line3, "Current     : {} mA", self.battery_ma);
-                let _ = Text::new(&line1, Point::new(14, 48), text_pri).draw(display);
-                let _ = Text::new(&line2, Point::new(14, 70), text_sec).draw(display);
-                let _ = Text::new(&line3, Point::new(14, 92), text_sec).draw(display);
-                let chg_str = if self.battery_charging {
-                    "BQ25896     : CHARGING"
+                if !BOARD_CAPABILITIES.battery_gauge {
+                    let _ = Text::new("Battery gauge unavailable", Point::new(14, 48), text_warn)
+                        .draw(display);
                 } else {
-                    "BQ25896     : DISCHARGING"
-                };
-                let _ = Text::new(chg_str, Point::new(14, 114), text_chg).draw(display);
+                    let mut line1: String<40> = String::new();
+                    let mut line2: String<40> = String::new();
+                    let mut line3: String<40> = String::new();
+                    let _ = write!(line1, "Battery SoC : {}%", self.battery_soc);
+                    let _ = write!(line2, "Voltage     : {} mV", self.battery_mv);
+                    let _ = write!(line3, "Current     : {} mA", self.battery_ma);
+                    let _ = Text::new(&line1, Point::new(14, 48), text_pri).draw(display);
+                    let _ = Text::new(&line2, Point::new(14, 70), text_sec).draw(display);
+                    let _ = Text::new(&line3, Point::new(14, 92), text_sec).draw(display);
+                    let chg_str = if self.battery_charging {
+                        "Charge      : CHARGING"
+                    } else {
+                        "Charge      : DISCHARGING"
+                    };
+                    let _ = Text::new(chg_str, Point::new(14, 114), text_chg).draw(display);
+                }
             }
             ActiveView::DeviceInfo => {
-                let _ = Text::new(
-                    "Board : LilyGO T-Embed CC1101",
-                    Point::new(14, 42),
-                    text_pri,
-                )
-                .draw(display);
+                let mut board_line: String<52> = String::new();
+                let _ = write!(board_line, "Board : {}", BOARD_INFO.name);
+                let _ = Text::new(&board_line, Point::new(14, 42), text_pri).draw(display);
+                let mut soc_line: String<44> = String::new();
+                let _ = write!(soc_line, "SoC   : {}", BOARD_INFO.soc);
+                let _ = Text::new(&soc_line, Point::new(14, 58), text_sec).draw(display);
                 let mut ui_line: String<48> = String::new();
                 let _ = write!(
                     ui_line,
@@ -3608,7 +3611,7 @@ impl DashboardState {
                     self.rotation.label(),
                     self.screen_timeout_s.label()
                 );
-                let _ = Text::new(&ui_line, Point::new(14, 64), text_sec).draw(display);
+                let _ = Text::new(&ui_line, Point::new(14, 76), text_sec).draw(display);
                 let mut cfg_line: String<48> = String::new();
                 let _ = write!(
                     cfg_line,
@@ -3617,20 +3620,68 @@ impl DashboardState {
                     self.keymap.label(),
                     self.volume
                 );
-                let _ = Text::new(&cfg_line, Point::new(14, 86), text_sec).draw(display);
+                let _ = Text::new(&cfg_line, Point::new(14, 94), text_sec).draw(display);
                 let mut io_line: String<44> = String::new();
                 let _ = write!(
                     io_line,
                     "Input : {} (ticks: {})",
                     self.last_input_label, self.encoder_ticks
                 );
-                let _ = Text::new(&io_line, Point::new(14, 108), text_chg).draw(display);
-                let _ = Text::new(
-                    "Power : GPIO15 HOLD | GPIO6 Sleep",
-                    Point::new(14, 132),
-                    text_sec,
-                )
-                .draw(display);
+                let _ = Text::new(&io_line, Point::new(14, 112), text_chg).draw(display);
+                let mut hardware: String<42> = String::new();
+                let mut radios: String<42> = String::new();
+                let _ = hardware.push_str("HW:");
+                let _ = radios.push_str("EXT:");
+                if BOARD_CAPABILITIES.cc1101 {
+                    let _ = hardware.push_str(" CC");
+                }
+                if BOARD_CAPABILITIES.pn532 {
+                    let _ = hardware.push_str(" NFC");
+                }
+                if BOARD_CAPABILITIES.ir {
+                    let _ = hardware.push_str(" IR");
+                }
+                if BOARD_CAPABILITIES.sd {
+                    let _ = hardware.push_str(" SD");
+                }
+                if BOARD_CAPABILITIES.audio {
+                    let _ = hardware.push_str(" AUD");
+                }
+                if BOARD_CAPABILITIES.led {
+                    let _ = hardware.push_str(" LED");
+                }
+                if BOARD_CAPABILITIES.battery_gauge {
+                    let _ = hardware.push_str(" BAT");
+                }
+                if BOARD_CAPABILITIES.nrf24 {
+                    let _ = radios.push_str(" N24");
+                }
+                if BOARD_CAPABILITIES.gps {
+                    let _ = radios.push_str(" GPS");
+                }
+                if BOARD_CAPABILITIES.usb {
+                    let _ = radios.push_str(" USB");
+                }
+                if BOARD_CAPABILITIES.wifi {
+                    let _ = radios.push_str(" WIFI");
+                }
+                if BOARD_CAPABILITIES.ble {
+                    let _ = radios.push_str(" BLE");
+                }
+                if BOARD_CAPABILITIES.power_hold {
+                    let _ = radios.push_str(" PWR");
+                }
+                if BOARD_CAPABILITIES.grove_sensors {
+                    let _ = radios.push_str(" GRV");
+                }
+                if hardware.len() == 3 {
+                    let _ = hardware.push_str(" none");
+                }
+                if radios.len() == 4 {
+                    let _ = radios.push_str(" none");
+                }
+                let _ = Text::new(&hardware, Point::new(14, 132), text_sec).draw(display);
+                let _ = Text::new(&radios, Point::new(14, 148), text_sec).draw(display);
             }
             ActiveView::Nrf24Scanner
             | ActiveView::Nrf24Sniffer
@@ -3644,19 +3695,23 @@ impl DashboardState {
     async fn draw_ext_frame(&self, display: &mut impl DisplayPort, strip_y: u16) {
         self.draw_frame(display, strip_y, None, None, None);
 
-        let ((pr, pg, pb), (dr, dg, db), (ar, ag, ab)) = self.theme.palette_rgb565();
+        let ((pr, pg, pb), _dim_rgb, (ar, ag, ab)) = self.theme.palette_rgb565();
         let pri = Rgb565::new(pr, pg, pb);
         let sec = Rgb565::WHITE;
-        let dim = Rgb565::new(dr, dg, db);
+        #[cfg(feature = "has-nrf24")]
+        let dim = Rgb565::new(_dim_rgb.0, _dim_rgb.1, _dim_rgb.2);
+        #[cfg(any(feature = "has-nrf24", feature = "has-gps"))]
         let warn = Rgb565::RED;
         let chg = Rgb565::new(ar, ag, ab);
 
         let text_pri = MonoTextStyle::new(&FONT_6X10, pri);
         let text_sec = MonoTextStyle::new(&FONT_6X10, sec);
+        #[cfg(any(feature = "has-nrf24", feature = "has-gps"))]
         let text_warn = MonoTextStyle::new(&FONT_6X10, warn);
         let text_chg = MonoTextStyle::new(&FONT_6X10, chg);
 
         match self.active_view {
+            #[cfg(feature = "has-nrf24")]
             ActiveView::Nrf24Scanner => {
                 if self.nrf24_detected == Some(false) {
                     let _ = Text::new("nRF24 NOT DETECTED", Point::new(16, 56), text_warn)
@@ -3716,6 +3771,7 @@ impl DashboardState {
                 )
                 .draw(display);
             }
+            #[cfg(feature = "has-nrf24")]
             ActiveView::Nrf24Sniffer => {
                 if self.nrf24_detected == Some(false) {
                     let _ = Text::new("nRF24 NOT DETECTED", Point::new(16, 56), text_warn)
@@ -3773,6 +3829,7 @@ impl DashboardState {
                 )
                 .draw(display);
             }
+            #[cfg(feature = "has-gps")]
             ActiveView::ExtGps => {
                 let fix = *crate::sys::staging::GPS_FIX_STAGING.lock().await;
                 let mut l1: String<52> = String::new();
@@ -3797,7 +3854,7 @@ impl DashboardState {
                 );
                 let _ = write!(
                     l4,
-                    "UART1 {}bps (RX44/TX43)  GPX:{} ({})",
+                    "GPS {}bps  GPX:{} ({})",
                     self.gps_baud.label(),
                     if self.gps_logging { "REC" } else { "OFF" },
                     self.gps_points
@@ -3814,6 +3871,7 @@ impl DashboardState {
                 )
                 .draw(display);
             }
+            #[cfg(feature = "has-grove-sensors")]
             ActiveView::ExtSensors => {
                 let s = *crate::sys::staging::EXT_SENSORS_STAGING.lock().await;
                 let mut l1: String<52> = String::new();

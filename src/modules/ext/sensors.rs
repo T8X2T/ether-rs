@@ -155,7 +155,7 @@ pub struct ExtSensorSnapshot {
     pub grove_b_high: bool,
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(all(target_arch = "xtensa", feature = "has-grove-sensors"))]
 mod xtensa_impl {
     use super::*;
     use crate::{boards::board::GrovePinLease, hal::bus::SharedI2cDevice};
@@ -296,7 +296,7 @@ mod xtensa_impl {
     }
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(all(target_arch = "xtensa", feature = "has-grove-sensors"))]
 pub use xtensa_impl::*;
 
 #[cfg(test)]

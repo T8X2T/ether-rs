@@ -1,13 +1,17 @@
 //! Static resource cells and cross-task staging buffers (zero heap allocation).
 
+#[cfg(feature = "has-gps")]
+use crate::modules::ext::gps::GpsFix;
+#[cfg(feature = "has-grove-sensors")]
+use crate::modules::ext::sensors::ExtSensorSnapshot;
+#[cfg(feature = "has-nrf24")]
+use crate::modules::nrf24::driver::{Nrf24SniffTable, Nrf24Spectrum};
 use crate::{
     boards::api::strip_buffer_bytes,
     modules::{
-        ext::{gps::GpsFix, sensors::ExtSensorSnapshot},
-        ir::rmt_ir::MAX_IR_TIMINGS,
+        ir::types::MAX_IR_TIMINGS,
         nfc::protocols::NfcDump,
-        nrf24::driver::{Nrf24SniffTable, Nrf24Spectrum},
-        rf::rmt_subghz::MAX_PULSE_TIMINGS,
+        rf::protocols::MAX_PULSE_TIMINGS,
         script::{
             api::{ScriptCanvas, ScriptSourceBuf},
             vm::ScriptVm,
@@ -25,6 +29,7 @@ use embassy_sync::{
     mutex::{Mutex, MutexGuard},
 };
 use esp_hal_embassy::InterruptExecutor;
+#[cfg(any(feature = "has-wifi", feature = "has-ble"))]
 use esp_wifi::EspWifiController;
 use heapless::Vec;
 use static_cell::StaticCell;
@@ -86,6 +91,7 @@ impl<T: 'static> StagingSlot<T> {
 }
 
 pub static HP_EXECUTOR: StaticCell<InterruptExecutor<0>> = StaticCell::new();
+#[cfg(any(feature = "has-wifi", feature = "has-ble"))]
 pub static ESP_WIFI_CTRL: StaticCell<EspWifiController<'static>> = StaticCell::new();
 pub static DISPLAY_STRIP_BUF: StaticCell<[u8; DISPLAY_STRIP_BUF_BYTES]> = StaticCell::new();
 pub static DASHBOARD_STATE: StaticCell<DashboardState> = StaticCell::new();
@@ -106,11 +112,15 @@ pub static NFC_CUSTOM_KEYS: Mutex<CriticalSectionRawMutex, Vec<[u8; 6], MAX_CUST
 pub static WEBUI_SD_BUF: Mutex<CriticalSectionRawMutex, [u8; 512]> = Mutex::new([0u8; 512]);
 pub static WEBUI_DIR_STAGING: StagingSlot<DirPage> = StagingSlot::new();
 pub static MSC_SECTOR_BUF: Mutex<CriticalSectionRawMutex, [u8; 512]> = Mutex::new([0u8; 512]);
+#[cfg(feature = "has-nrf24")]
 pub static NRF24_SPECTRUM_STAGING: Mutex<CriticalSectionRawMutex, Nrf24Spectrum> =
     Mutex::new(Nrf24Spectrum::new());
+#[cfg(feature = "has-nrf24")]
 pub static NRF24_SNIFF_STAGING: Mutex<CriticalSectionRawMutex, Nrf24SniffTable> =
     Mutex::new(Nrf24SniffTable::new());
+#[cfg(feature = "has-gps")]
 pub static GPS_FIX_STAGING: Mutex<CriticalSectionRawMutex, GpsFix> = Mutex::new(GpsFix::empty());
+#[cfg(feature = "has-grove-sensors")]
 pub static EXT_SENSORS_STAGING: Mutex<CriticalSectionRawMutex, ExtSensorSnapshot> =
     Mutex::new(ExtSensorSnapshot {
         has_bme280: false,

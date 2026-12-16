@@ -2,13 +2,11 @@
 
 use crate::{
     hal::{board::UsbOtgResources, led::Rgb},
-    modules::usb::{
-        ducky::{
-            DuckyEvent, DuckyParser, HidConsumerReport, HidMouseReport, RELEASE_REPORT,
-            keyboard_report_to_wire,
-        },
-        hid::{UsbCompositeDevice, init_usb_composite},
+    modules::usb::ducky::{
+        DuckyEvent, DuckyParser, HidConsumerReport, HidMouseReport, RELEASE_REPORT,
+        keyboard_report_to_wire,
     },
+    modules::usb_hid::{UsbCompositeDevice, init_usb_composite},
     sys::bus::{
         APP_EVENTS, AppEvent, DUCKY_ABORT, DUCKY_STREAM, DuckyStreamMsg, LED_COMMANDS, LedCommand,
         STORAGE_COMMANDS, StorageCommand, UI_FIRST_FRAME_USB, USB_COMMANDS, USB_JIGGLER_ACTIVE,
@@ -297,11 +295,8 @@ pub async fn usb_hid_task(usb_res: UsbOtgResources) {
 
             match cmd {
                 UsbCommand::RunQuickTest => {
-                    const QUICK_LINES: [&str; 3] = [
-                        "DELAY 300",
-                        "STRING Ether-RS HID OK @123/:",
-                        "ENTER",
-                    ];
+                    const QUICK_LINES: [&str; 3] =
+                        ["DELAY 300", "STRING Ether-RS HID OK @123/:", "ENTER"];
                     let mut parser = DuckyParser::with_layout(active_keymap());
                     let mut line_evs: Vec<DuckyEvent, 64> = Vec::new();
                     'quick: for line in QUICK_LINES {

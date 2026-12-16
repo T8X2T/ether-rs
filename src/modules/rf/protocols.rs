@@ -1,5 +1,7 @@
 use heapless::Vec;
 
+pub const MAX_PULSE_TIMINGS: usize = 512;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubGhzProtocol {
     Princeton,
@@ -113,13 +115,7 @@ impl DecodedSubGhz {
         }
     }
 
-    pub const fn somfy_telis(
-        key_byte: u8,
-        btn: u8,
-        cnt: u16,
-        addr: u32,
-        te_us: u16,
-    ) -> Self {
+    pub const fn somfy_telis(key_byte: u8, btn: u8, cnt: u16, addr: u32, te_us: u16) -> Self {
         let a = addr & 0x00FF_FFFF;
         let b = btn & 0x0F;
         let raw0 = key_byte;
@@ -505,7 +501,11 @@ fn decode_somfy_telis(timings: &[i32]) -> Option<DecodedSubGhz> {
             continue;
         }
 
-        let total_bits = if half_bits.len() >= 160 { 80usize } else { 56usize };
+        let total_bits = if half_bits.len() >= 160 {
+            80usize
+        } else {
+            56usize
+        };
         let mut frame = [0u8; 7];
         let mut manchester_ok = true;
         for bit_idx in 0..total_bits {
@@ -615,8 +615,7 @@ fn decode_linear(timings: &[i32]) -> Option<DecodedSubGhz> {
         }
 
         let te = (te_sum / 10) as u16;
-        let (Some(&sync_h), Some(&sync_l_raw)) =
-            (timings.get(start + 20), timings.get(start + 21))
+        let (Some(&sync_h), Some(&sync_l_raw)) = (timings.get(start + 20), timings.get(start + 21))
         else {
             continue;
         };

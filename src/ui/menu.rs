@@ -143,43 +143,64 @@ pub fn build_menu(id: MenuId) -> OptionList<16> {
     let mut list = OptionList::new(id.title());
     match id {
         MenuId::Root => {
-            list.push("Sub-GHz", MenuAction::OpenSubmenu(MenuId::SubGhz))
-                .push("Infrared", MenuAction::OpenSubmenu(MenuId::Infrared))
-                .push("RFID / NFC", MenuAction::OpenSubmenu(MenuId::Nfc))
-                .push("Wi-Fi", MenuAction::OpenSubmenu(MenuId::Wifi))
-                .push("BLE", MenuAction::OpenSubmenu(MenuId::Ble))
-                .push("USB HID", MenuAction::OpenSubmenu(MenuId::UsbHid))
-                .push("Files (SD)", MenuAction::OpenSubmenu(MenuId::Files))
-                .push("LED Color", MenuAction::ConfigLedColor)
-                .push("LED Brightness", MenuAction::ConfigLedBrightness)
-                .push("Audio (I2S/PDM)", MenuAction::OpenSubmenu(MenuId::Audio))
-                .push("External / 2.4G", MenuAction::OpenSubmenu(MenuId::External))
-                .push("Scripts (.js)", MenuAction::OpenSubmenu(MenuId::Scripts))
+            #[cfg(feature = "has-cc1101")]
+            list.push("Sub-GHz", MenuAction::OpenSubmenu(MenuId::SubGhz));
+            #[cfg(feature = "has-ir")]
+            list.push("Infrared", MenuAction::OpenSubmenu(MenuId::Infrared));
+            #[cfg(feature = "has-pn532")]
+            list.push("RFID / NFC", MenuAction::OpenSubmenu(MenuId::Nfc));
+            #[cfg(feature = "has-wifi")]
+            list.push("Wi-Fi", MenuAction::OpenSubmenu(MenuId::Wifi));
+            #[cfg(feature = "has-ble")]
+            list.push("BLE", MenuAction::OpenSubmenu(MenuId::Ble));
+            #[cfg(feature = "has-usb")]
+            list.push("USB HID", MenuAction::OpenSubmenu(MenuId::UsbHid));
+            #[cfg(feature = "has-sd")]
+            list.push("Files (SD)", MenuAction::OpenSubmenu(MenuId::Files));
+            #[cfg(feature = "has-led")]
+            list.push("LED Color", MenuAction::ConfigLedColor)
+                .push("LED Brightness", MenuAction::ConfigLedBrightness);
+            #[cfg(feature = "has-audio")]
+            list.push("Audio (I2S/PDM)", MenuAction::OpenSubmenu(MenuId::Audio));
+            #[cfg(any(
+                feature = "has-nrf24",
+                feature = "has-gps",
+                feature = "has-grove-sensors"
+            ))]
+            list.push("External / 2.4G", MenuAction::OpenSubmenu(MenuId::External));
+            list.push("Scripts (.js)", MenuAction::OpenSubmenu(MenuId::Scripts))
                 .push("Config / Info", MenuAction::OpenSubmenu(MenuId::Config));
         }
         MenuId::SubGhz => {
+            #[cfg(feature = "has-cc1101")]
             list.push("Read / Sniff", MenuAction::SubGhzRead)
                 .push("Freq Analyzer", MenuAction::SubGhzFreqAnalyzer)
                 .push("Spectrum Waterfall", MenuAction::SubGhzWaterfall)
                 .push("Custom TX Builder", MenuAction::SubGhzCustomTx)
-                .push("Cycle Freq", MenuAction::SubGhzCycleFreq)
-                .push("Saved .sub Files", MenuAction::SubGhzSaved);
+                .push("Cycle Freq", MenuAction::SubGhzCycleFreq);
+            #[cfg(all(feature = "has-cc1101", feature = "has-sd"))]
+            list.push("Saved .sub Files", MenuAction::SubGhzSaved);
         }
         MenuId::Infrared => {
+            #[cfg(feature = "has-ir")]
             list.push("Read IR", MenuAction::IrRead)
                 .push("TV-B-Gone", MenuAction::IrTvBGone)
                 .push("Universal Remotes", MenuAction::IrUniversal)
-                .push("IR Pins (Grove)", MenuAction::IrCyclePins)
-                .push("Saved .ir Files", MenuAction::IrSaved);
+                .push("IR Pins (Grove)", MenuAction::IrCyclePins);
+            #[cfg(all(feature = "has-ir", feature = "has-sd"))]
+            list.push("Saved .ir Files", MenuAction::IrSaved);
         }
         MenuId::Nfc => {
+            #[cfg(feature = "has-pn532")]
             list.push("Read Tag", MenuAction::NfcReadTag)
                 .push("MIFARE / NTAG Dump", MenuAction::NfcMifareDump)
                 .push("EMV Card Reader", MenuAction::NfcEmvRead)
-                .push("SRIX4K / ST25TB", MenuAction::NfcSrixRead)
-                .push("Saved .nfc Files", MenuAction::NfcSaved);
+                .push("SRIX4K / ST25TB", MenuAction::NfcSrixRead);
+            #[cfg(all(feature = "has-pn532", feature = "has-sd"))]
+            list.push("Saved .nfc Files", MenuAction::NfcSaved);
         }
         MenuId::Wifi => {
+            #[cfg(feature = "has-wifi")]
             list.push("Scan APs", MenuAction::WifiScanAps)
                 .push("Hop Mode: All / 1-6-11", MenuAction::WifiToggleHopMode)
                 .push("WebUI (SoftAP)", MenuAction::WifiWebUi)
@@ -189,6 +210,7 @@ pub fn build_menu(id: MenuId) -> OptionList<16> {
                 .push("Wi-Fi STA Connect", MenuAction::WifiStaConnect);
         }
         MenuId::Ble => {
+            #[cfg(feature = "has-ble")]
             list.push("BLE Scan", MenuAction::BleScan)
                 .push("Advert: iBeacon", MenuAction::BleAdvertIBeacon)
                 .push("Advert: SwiftPair", MenuAction::BleAdvertSwiftPair)
@@ -197,6 +219,7 @@ pub fn build_menu(id: MenuId) -> OptionList<16> {
                 .push("Advert: Samsung", MenuAction::BleAdvertSamsung);
         }
         MenuId::UsbHid => {
+            #[cfg(feature = "has-usb")]
             list.push("Run /scripts/*.txt", MenuAction::UsbRunScript)
                 .push("Quick Test Payload", MenuAction::UsbQuickTest)
                 .push("Jiggler / Media", MenuAction::UsbRemote)
@@ -204,6 +227,7 @@ pub fn build_menu(id: MenuId) -> OptionList<16> {
                 .push("Keymap Layout", MenuAction::ConfigKeymap);
         }
         MenuId::Files => {
+            #[cfg(feature = "has-sd")]
             list.push("Browse Root /", MenuAction::FilesRoot)
                 .push("Browse /ether/subghz", MenuAction::FilesSubghz)
                 .push("Browse /ether/infrared", MenuAction::FilesInfrared)
@@ -213,36 +237,50 @@ pub fn build_menu(id: MenuId) -> OptionList<16> {
                 .push("SD Card Info / Refresh", MenuAction::FilesSdInfo);
         }
         MenuId::Audio => {
+            #[cfg(feature = "has-audio")]
             list.push("RTTTL Synth Player", MenuAction::AudioRtttlPlayer)
-                .push("PDM Mic Recorder", MenuAction::AudioMicRecorder)
-                .push("Saved /ether/audio", MenuAction::FilesAudio);
+                .push("PDM Mic Recorder", MenuAction::AudioMicRecorder);
+            #[cfg(all(feature = "has-audio", feature = "has-sd"))]
+            list.push("Saved /ether/audio", MenuAction::FilesAudio);
         }
         MenuId::External => {
+            #[cfg(feature = "has-nrf24")]
             list.push("nRF24 2.4G Scanner", MenuAction::Nrf24Scanner)
-                .push("nRF24 ESB Sniffer", MenuAction::Nrf24Sniffer)
-                .push("GPS NMEA Tracker", MenuAction::ExtGps)
-                .push("Grove I2C Sensors", MenuAction::ExtSensors);
+                .push("nRF24 ESB Sniffer", MenuAction::Nrf24Sniffer);
+            #[cfg(feature = "has-gps")]
+            list.push("GPS NMEA Tracker", MenuAction::ExtGps);
+            #[cfg(feature = "has-grove-sensors")]
+            list.push("Grove I2C Sensors", MenuAction::ExtSensors);
         }
         MenuId::Scripts => {
-            list.push("Browse /scripts", MenuAction::ScriptsBrowse)
-                .push("Demo: LED Rainbow", MenuAction::ScriptRunBuiltin(0))
-                .push("Demo: IR TV Power", MenuAction::ScriptRunBuiltin(1))
-                .push("Demo: Canvas+Input", MenuAction::ScriptRunBuiltin(2));
+            #[cfg(feature = "has-sd")]
+            list.push("Browse /scripts", MenuAction::ScriptsBrowse);
+            #[cfg(feature = "has-led")]
+            list.push("Demo: LED Rainbow", MenuAction::ScriptRunBuiltin(0));
+            #[cfg(feature = "has-ir")]
+            list.push("Demo: IR TV Power", MenuAction::ScriptRunBuiltin(1));
+            list.push("Demo: Canvas+Input", MenuAction::ScriptRunBuiltin(2));
         }
         MenuId::Config => {
-            list.push("Battery & PMIC", MenuAction::ConfigBatteryPmic)
-                .push("Display Brightness", MenuAction::ConfigDisplayBrightness)
+            #[cfg(feature = "has-battery-gauge")]
+            list.push("Battery & PMIC", MenuAction::ConfigBatteryPmic);
+            list.push("Display Brightness", MenuAction::ConfigDisplayBrightness)
                 .push("UI Theme", MenuAction::ConfigTheme)
                 .push("Screen Rotation", MenuAction::ConfigRotation)
                 .push("Screen Timeout", MenuAction::ConfigScreenTimeout)
-                .push("Boot App", MenuAction::ConfigBootApp)
-                .push("Keymap Layout", MenuAction::ConfigKeymap)
-                .push("Audio Volume", MenuAction::ConfigVolume)
-                .push("USB 5V OTG Boost", MenuAction::ConfigOtgBoost)
-                .push("LED Color", MenuAction::ConfigLedColor)
-                .push("LED Brightness", MenuAction::ConfigLedBrightness)
-                .push("Device Info & I/O", MenuAction::ConfigDeviceInfo)
-                .push("Deep Sleep (GPIO6)", MenuAction::ConfigDeepSleep);
+                .push("Boot App", MenuAction::ConfigBootApp);
+            #[cfg(feature = "has-usb")]
+            list.push("Keymap Layout", MenuAction::ConfigKeymap);
+            #[cfg(feature = "has-audio")]
+            list.push("Audio Volume", MenuAction::ConfigVolume);
+            #[cfg(all(feature = "has-usb", feature = "has-battery-gauge"))]
+            list.push("USB 5V OTG Boost", MenuAction::ConfigOtgBoost);
+            #[cfg(feature = "has-led")]
+            list.push("LED Color", MenuAction::ConfigLedColor)
+                .push("LED Brightness", MenuAction::ConfigLedBrightness);
+            list.push("Device Info & I/O", MenuAction::ConfigDeviceInfo);
+            #[cfg(feature = "has-power-hold")]
+            list.push("Deep Sleep", MenuAction::ConfigDeepSleep);
         }
     }
     list
@@ -301,6 +339,22 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(all(
+        feature = "has-cc1101",
+        feature = "has-pn532",
+        feature = "has-ir",
+        feature = "has-sd",
+        feature = "has-audio",
+        feature = "has-led",
+        feature = "has-battery-gauge",
+        feature = "has-nrf24",
+        feature = "has-gps",
+        feature = "has-usb",
+        feature = "has-wifi",
+        feature = "has-ble",
+        feature = "has-power-hold",
+        feature = "has-grove-sensors"
+    ))]
     fn option_list_builder_and_navigator() {
         let mut nav = MenuNavigator::new();
         assert_eq!(nav.current, MenuId::Root);
@@ -415,5 +469,43 @@ mod tests {
         assert_eq!(scr.as_slice()[1].action, MenuAction::ScriptRunBuiltin(0));
 
         assert!(!nav.pop());
+    }
+
+    #[test]
+    fn root_only_exposes_nonempty_supported_submenus() {
+        let root = build_menu(MenuId::Root);
+        let root_has = |id| {
+            root.as_slice()
+                .iter()
+                .any(|item| item.action == MenuAction::OpenSubmenu(id))
+        };
+        let submenus = [
+            (MenuId::SubGhz, cfg!(feature = "has-cc1101")),
+            (MenuId::Infrared, cfg!(feature = "has-ir")),
+            (MenuId::Nfc, cfg!(feature = "has-pn532")),
+            (MenuId::Wifi, cfg!(feature = "has-wifi")),
+            (MenuId::Ble, cfg!(feature = "has-ble")),
+            (MenuId::UsbHid, cfg!(feature = "has-usb")),
+            (MenuId::Files, cfg!(feature = "has-sd")),
+            (MenuId::Audio, cfg!(feature = "has-audio")),
+            (
+                MenuId::External,
+                cfg!(any(
+                    feature = "has-nrf24",
+                    feature = "has-gps",
+                    feature = "has-grove-sensors"
+                )),
+            ),
+        ];
+
+        for (id, supported) in submenus {
+            assert_eq!(root_has(id), supported, "submenu {id:?}");
+            if supported {
+                assert!(
+                    !build_menu(id).as_slice().is_empty(),
+                    "supported submenu {id:?} has no actions"
+                );
+            }
+        }
     }
 }

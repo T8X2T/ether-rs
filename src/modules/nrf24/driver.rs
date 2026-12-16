@@ -295,7 +295,7 @@ pub fn build_test_esb_raw(addr: [u8; 5], pid: u8, no_ack: bool, payload: &[u8]) 
     out
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(all(target_arch = "xtensa", feature = "has-nrf24"))]
 mod xtensa_impl {
     use super::*;
     use crate::{
@@ -500,7 +500,7 @@ mod xtensa_impl {
     }
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(all(target_arch = "xtensa", feature = "has-nrf24"))]
 pub use xtensa_impl::*;
 
 #[cfg(test)]

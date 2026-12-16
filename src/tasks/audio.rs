@@ -6,10 +6,12 @@ use crate::{
     boards::active::AudioResources,
     boards::api::AudioDisplayMuxContract,
     hal::bus::SPI_TRANSACTION_GATE,
-    modules::audio::{
-        mic::{MIC_PCM_RATE_HZ, PDM_BYTES_PER_SAMPLE, PdmDecimator, compute_vu_pct},
-        rtttl::{BUILTIN_RTTTLS, RtttlIter, ToneSynth, WaveShape},
-        wav::{build_wav_header, parse_wav_header, pcm_chunk_to_i2s_stereo},
+    modules::{
+        audio::{
+            rtttl::{BUILTIN_RTTTLS, RtttlIter, ToneSynth, WaveShape},
+            wav::{build_wav_header, parse_wav_header, pcm_chunk_to_i2s_stereo},
+        },
+        audio_mic::{MIC_PCM_RATE_HZ, PDM_BYTES_PER_SAMPLE, PdmDecimator, compute_vu_pct},
     },
     sys::bus::{
         APP_EVENTS, AUDIO_BUSY, AUDIO_COMMANDS, AUDIO_REC_SECS, AUDIO_VU_PCT, AppEvent,

@@ -9,9 +9,9 @@ use crate::{
         net::{WIFI_NET_RESOURCES, WifiMode, WifiNetSession},
         pcap,
         scan::{WIFI_ALL_CHANNELS, WIFI_PRIORITY_CHANNELS},
-        sniffer::{WIFI_SNIFFER_QUEUE, WifiScanner},
         webui::{WEBUI_CHANNEL, load_ap_config_from_sd, run_webui_server},
     },
+    modules::wifi_sniffer::{WIFI_SNIFFER_QUEUE, WifiScanner},
     sys::bus::{
         APP_EVENTS, AppEvent, LED_COMMANDS, LedCommand, WIFI_COMMANDS, WIFI_PCAP_ACTIVE_CHANNEL,
         WIFI_PCAP_BEACON_COUNT, WIFI_PCAP_EAPOL_COUNT, WIFI_TX_BEACON_COUNT, WIFI_TX_DEAUTH_COUNT,
@@ -258,8 +258,8 @@ pub async fn wifi_task(
                                 }
                                 Err(_) => {
                                     println!("[wifi] STA connect timeout");
-                                    let _ = APP_EVENTS
-                                        .try_send(AppEvent::WifiOpError("STA TIMEOUT"));
+                                    let _ =
+                                        APP_EVENTS.try_send(AppEvent::WifiOpError("STA TIMEOUT"));
                                 }
                             }
                         };
@@ -313,8 +313,8 @@ pub async fn wifi_task(
                                 }
                                 Either::First(Err(e)) => {
                                     println!("[wifi] deauth tx error: {:?}", e);
-                                    let _ = APP_EVENTS
-                                        .try_send(AppEvent::WifiOpError("DEAUTH TX ERR"));
+                                    let _ =
+                                        APP_EVENTS.try_send(AppEvent::WifiOpError("DEAUTH TX ERR"));
                                     break 'deauth;
                                 }
                                 Either::Second(next) => {
@@ -358,8 +358,8 @@ pub async fn wifi_task(
                                 }
                                 Either::First(Err(e)) => {
                                     println!("[wifi] beacon spam tx error: {:?}", e);
-                                    let _ = APP_EVENTS
-                                        .try_send(AppEvent::WifiOpError("BEACON TX ERR"));
+                                    let _ =
+                                        APP_EVENTS.try_send(AppEvent::WifiOpError("BEACON TX ERR"));
                                     break 'spam;
                                 }
                                 Either::Second(next) => {
@@ -419,12 +419,9 @@ pub async fn wifi_task(
                                         Ordering::Relaxed,
                                     );
                                     WIFI_PCAP_BEACON_COUNT.store(
-                                        s.beacons
-                                            .saturating_sub(base.beacons)
-                                            .saturating_add(
-                                                s.probe_responses
-                                                    .saturating_sub(base.probe_responses),
-                                            ),
+                                        s.beacons.saturating_sub(base.beacons).saturating_add(
+                                            s.probe_responses.saturating_sub(base.probe_responses),
+                                        ),
                                         Ordering::Relaxed,
                                     );
                                     while let Ok(next) = WIFI_COMMANDS.try_receive() {

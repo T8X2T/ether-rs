@@ -22,37 +22,17 @@ mod ui;
 #[cfg(all(target_arch = "xtensa", has_board_feature))]
 use {
     crate::{
-        boards::board::{
-            BOARD_INFO, BoardStartup, RmtChannels, init as init_board, initialize_board,
-        },
-        modules::{
-            ir::rmt_ir::IrTransceiver,
-            rf::{cc1101::Cc1101, rmt_subghz::RmtSubGhz},
-            script::vm::ScriptVm,
-        },
+        boards::board::{BOARD_INFO, BoardStartup, init as init_board, initialize_board},
+        modules::script::vm::ScriptVm,
         sys::{
             bus::SLEEP_READY,
-            power_ctl::{enter_deep_sleep_rtc, power_cut_immediate},
+            power_ctl::enter_deep_sleep_rtc,
             staging::{
-                DASHBOARD_STATE, DISPLAY_STRIP_BUF, DISPLAY_STRIP_BUF_BYTES, ESP_WIFI_CTRL,
-                HP_EXECUTOR, SCRIPT_VM_STAGING,
+                DASHBOARD_STATE, DISPLAY_STRIP_BUF, DISPLAY_STRIP_BUF_BYTES, HP_EXECUTOR,
+                SCRIPT_VM_STAGING,
             },
         },
-        tasks::{
-            audio::audio_task,
-            ble::ble_task,
-            ext::ext_task,
-            input::input_task,
-            ir::ir_task,
-            nfc::nfc_task,
-            rf::rf_task,
-            script::script_task,
-            storage::storage_task,
-            system::{power_gauge_task, rgb_led_task},
-            ui::ui_task,
-            usb::usb_hid_task,
-            wifi::wifi_task,
-        },
+        tasks::{input::input_task, script::script_task, ui::ui_task},
         ui::dashboard::DashboardState,
     },
     embassy_executor::Spawner,
@@ -61,14 +41,80 @@ use {
     esp_hal::{
         clock::CpuClock,
         interrupt::{Priority, software::SoftwareInterruptControl},
-        rng::Rng,
-        time::Duration as HalDuration,
-        timer::timg::{MwdtStage, TimerGroup},
+        timer::timg::TimerGroup,
     },
     esp_hal_embassy::InterruptExecutor,
     esp_println::println,
-    esp_wifi::EspWifiController,
 };
+
+#[cfg(all(target_arch = "xtensa", has_board_feature, feature = "has-ir"))]
+use crate::modules::ir_rmt::IrTransceiver;
+#[cfg(all(target_arch = "xtensa", has_board_feature, feature = "has-cc1101"))]
+use crate::modules::{rf::cc1101::Cc1101, subghz_rmt::RmtSubGhz};
+#[cfg(all(target_arch = "xtensa", has_board_feature, feature = "has-power-hold"))]
+use crate::sys::power_ctl::power_cut_immediate;
+#[cfg(all(
+    target_arch = "xtensa",
+    has_board_feature,
+    any(feature = "has-wifi", feature = "has-ble")
+))]
+use crate::sys::staging::ESP_WIFI_CTRL;
+#[cfg(all(target_arch = "xtensa", has_board_feature, feature = "has-audio"))]
+use crate::tasks::audio::audio_task;
+#[cfg(all(target_arch = "xtensa", has_board_feature, feature = "has-ble"))]
+use crate::tasks::ble::ble_task;
+#[cfg(all(
+    target_arch = "xtensa",
+    has_board_feature,
+    any(
+        feature = "has-nrf24",
+        feature = "has-gps",
+        feature = "has-grove-sensors"
+    )
+))]
+use crate::tasks::ext::ext_task;
+#[cfg(all(target_arch = "xtensa", has_board_feature, feature = "has-ir"))]
+use crate::tasks::ir::ir_task;
+#[cfg(all(target_arch = "xtensa", has_board_feature, feature = "has-pn532"))]
+use crate::tasks::nfc::nfc_task;
+#[cfg(all(target_arch = "xtensa", has_board_feature, feature = "has-cc1101"))]
+use crate::tasks::rf::rf_task;
+#[cfg(all(target_arch = "xtensa", has_board_feature, feature = "has-sd"))]
+use crate::tasks::storage::storage_task;
+#[cfg(all(
+    target_arch = "xtensa",
+    has_board_feature,
+    any(feature = "has-led", feature = "has-battery-gauge")
+))]
+use crate::tasks::system;
+#[cfg(all(target_arch = "xtensa", has_board_feature, feature = "has-usb"))]
+use crate::tasks::usb::usb_hid_task;
+#[cfg(all(target_arch = "xtensa", has_board_feature, feature = "has-wifi"))]
+use crate::tasks::wifi::wifi_task;
+#[cfg(all(
+    target_arch = "xtensa",
+    has_board_feature,
+    any(feature = "has-wifi", feature = "has-ble")
+))]
+use esp_hal::rng::Rng;
+#[cfg(all(
+    target_arch = "xtensa",
+    has_board_feature,
+    feature = "has-battery-gauge"
+))]
+use esp_hal::time::Duration as HalDuration;
+#[cfg(all(
+    target_arch = "xtensa",
+    has_board_feature,
+    feature = "has-battery-gauge"
+))]
+use esp_hal::timer::timg::MwdtStage;
+#[cfg(all(
+    target_arch = "xtensa",
+    has_board_feature,
+    any(feature = "has-wifi", feature = "has-ble")
+))]
+use esp_wifi::EspWifiController;
 
 #[cfg(all(target_arch = "xtensa", has_board_feature))]
 esp_bootloader_esp_idf::esp_app_desc!();
@@ -82,20 +128,29 @@ async fn main(spawner: Spawner) {
     let BoardStartup {
         board_resources,
         timg0,
+        #[cfg(any(feature = "has-wifi", feature = "has-ble"))]
         timg1,
+        #[cfg(any(feature = "has-wifi", feature = "has-ble"))]
         rng,
         sw_interrupt,
+        #[cfg(feature = "has-wifi")]
         wifi,
+        #[cfg(feature = "has-ble")]
         bt,
         psram,
         lpwr,
+        ..
     } = startup;
 
     let timg0 = TimerGroup::new(timg0);
     esp_hal_embassy::init(timg0.timer0);
+    #[cfg(feature = "has-battery-gauge")]
     let mut wdt0 = timg0.wdt;
+    #[cfg(feature = "has-battery-gauge")]
     wdt0.set_timeout(MwdtStage::Stage0, HalDuration::from_secs(10));
+    #[cfg(feature = "has-battery-gauge")]
     wdt0.enable();
+    #[cfg(feature = "has-battery-gauge")]
     wdt0.feed();
 
     // 64 KiB in reclaimed .dram2_uninit (dram2_seg is ~72 KiB) + 24 KiB in primary dram_seg = 88 KiB internal DRAM heap
@@ -108,16 +163,22 @@ async fn main(spawner: Spawner) {
     }
     println!("[boot] PSRAM: {} KiB", psram_bytes / 1024);
 
+    #[cfg(any(feature = "has-wifi", feature = "has-ble"))]
     let timg1 = TimerGroup::new(timg1);
+    #[cfg(any(feature = "has-wifi", feature = "has-ble"))]
     let mut rng = Rng::new(rng);
+    #[cfg(feature = "has-wifi")]
     crate::modules::wifi::webui::init_auth_token(rng.random());
+    #[cfg(feature = "has-wifi")]
     crate::modules::wifi::webui::init_default_ap_config([
         rng.random(),
         rng.random(),
         rng.random(),
         rng.random(),
     ]);
+    #[cfg(feature = "has-wifi")]
     let wifi_net_seed = ((rng.random() as u64) << 32) | (rng.random() as u64);
+    #[cfg(any(feature = "has-wifi", feature = "has-ble"))]
     let wifi_ctrl: &'static EspWifiController<'static> =
         ESP_WIFI_CTRL.init(esp_wifi::init(timg1.timer0, rng).expect("esp-wifi init"));
 
@@ -127,23 +188,41 @@ async fn main(spawner: Spawner) {
 
     let board = initialize_board(board_resources).await;
 
-    let RmtChannels {
-        rgb_led_tx,
+    #[cfg(any(feature = "has-led", feature = "has-ir", feature = "has-cc1101"))]
+    let crate::boards::board::RmtChannels {
+        #[cfg(any(feature = "has-led", feature = "has-cc1101"))]
+        shared_tx,
+        #[cfg(feature = "has-ir")]
         ir_rx,
+        #[cfg(feature = "has-cc1101")]
         cc1101_rx,
+        #[cfg(feature = "has-ir")]
         ir_tx_pin,
+        #[cfg(feature = "has-ir")]
         ir_rx_pin,
+        #[cfg(feature = "has-ir")]
         ir_grove43_pin,
+        #[cfg(feature = "has-ir")]
         ir_grove44_pin,
+        #[cfg(feature = "has-led")]
         rgb_led_pin,
+        ..
     } = board.rmt;
 
+    #[cfg(feature = "has-cc1101")]
     let (cc1101_radio, gdo0_pin) = Cc1101::from_board(board.cc1101);
+    #[cfg(all(feature = "has-cc1101", feature = "has-led"))]
     let rmt_subghz = RmtSubGhz::new(gdo0_pin, cc1101_rx);
+    #[cfg(all(feature = "has-cc1101", not(feature = "has-led")))]
+    let rmt_subghz = RmtSubGhz::new(gdo0_pin, cc1101_rx, shared_tx);
+    #[cfg(feature = "has-ir")]
     let ir_txrx = IrTransceiver::new(ir_tx_pin, ir_rx_pin, ir_grove43_pin, ir_grove44_pin, ir_rx);
 
+    #[cfg(feature = "has-power-hold")]
     let _aux_pins = board.aux_pins;
+    #[cfg(feature = "has-power-hold")]
     let mut keep_power = board.power;
+    #[cfg(feature = "has-power-hold")]
     keep_power.latch_on();
 
     // High-priority preemptive tasks (Priority2 InterruptExecutor)
@@ -151,39 +230,54 @@ async fn main(spawner: Spawner) {
         println!("[boot] spawn input_task failed: {:?}", e);
         esp_hal::system::software_reset();
     }
+    #[cfg(feature = "has-cc1101")]
     if let Err(e) = hp_spawner.spawn(rf_task(cc1101_radio, rmt_subghz)) {
         println!("[boot] spawn rf_task failed: {:?}", e);
     }
 
     // Thread-mode cooperative tasks
-    if let Err(e) = spawner.spawn(power_gauge_task(board.power_gauge, wdt0)) {
+    #[cfg(feature = "has-battery-gauge")]
+    if let Err(e) = spawner.spawn(system::power_gauge_task(board.power_gauge, wdt0)) {
         println!("[boot] spawn power_gauge_task failed: {:?}", e);
         esp_hal::system::software_reset();
     }
-    if let Err(e) = spawner.spawn(rgb_led_task(rgb_led_pin, rgb_led_tx)) {
+    #[cfg(feature = "has-led")]
+    if let Err(e) = spawner.spawn(system::rgb_led_task(rgb_led_pin, shared_tx)) {
         println!("[boot] spawn rgb_led_task failed: {:?}", e);
     }
+    #[cfg(feature = "has-sd")]
     if let Err(e) = spawner.spawn(storage_task(board.sdcard)) {
         println!("[boot] spawn storage_task failed: {:?}", e);
     }
+    #[cfg(feature = "has-ir")]
     if let Err(e) = spawner.spawn(ir_task(ir_txrx)) {
         println!("[boot] spawn ir_task failed: {:?}", e);
     }
+    #[cfg(feature = "has-pn532")]
     if let Err(e) = spawner.spawn(nfc_task(board.pn532)) {
         println!("[boot] spawn nfc_task failed: {:?}", e);
     }
+    #[cfg(feature = "has-wifi")]
     if let Err(e) = spawner.spawn(wifi_task(wifi_ctrl, wifi, wifi_net_seed)) {
         println!("[boot] spawn wifi_task failed: {:?}", e);
     }
+    #[cfg(feature = "has-ble")]
     if let Err(e) = spawner.spawn(ble_task(wifi_ctrl, bt, rng)) {
         println!("[boot] spawn ble_task failed: {:?}", e);
     }
+    #[cfg(feature = "has-usb")]
     if let Err(e) = spawner.spawn(usb_hid_task(board.usb)) {
         println!("[boot] spawn usb_hid_task failed: {:?}", e);
     }
+    #[cfg(feature = "has-audio")]
     if let Err(e) = spawner.spawn(audio_task(board.audio)) {
         println!("[boot] spawn audio_task failed: {:?}", e);
     }
+    #[cfg(any(
+        feature = "has-nrf24",
+        feature = "has-gps",
+        feature = "has-grove-sensors"
+    ))]
     if let Err(e) = spawner.spawn(ext_task(board.ext)) {
         println!("[boot] spawn ext_task failed: {:?}", e);
     }
@@ -199,8 +293,11 @@ async fn main(spawner: Spawner) {
     }
 
     SLEEP_READY.wait().await;
+    #[cfg(feature = "has-power-hold")]
     keep_power.power_off();
+    #[cfg(feature = "has-power-hold")]
     power_cut_immediate();
+    #[cfg(feature = "has-power-hold")]
     keep_power.wait_for_power_button_release().await;
     Timer::after(Duration::from_millis(50)).await;
     enter_deep_sleep_rtc(lpwr);

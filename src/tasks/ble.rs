@@ -2,14 +2,12 @@
 
 use crate::{
     hal::led::Rgb,
-    modules::ble::{
-        advert::{
-            BleAdvBuilder, BleScanRecord, build_android_fastpair_adv, build_apple_continuity_adv,
-            build_ibeacon_adv, build_samsung_easysetup_adv, build_swiftpair_adv,
-            format_ble_static_random_mac,
-        },
-        hci::BleRadio,
+    modules::ble::advert::{
+        BleAdvBuilder, BleScanRecord, build_android_fastpair_adv, build_apple_continuity_adv,
+        build_ibeacon_adv, build_samsung_easysetup_adv, build_swiftpair_adv,
+        format_ble_static_random_mac,
     },
+    modules::ble_hci::BleRadio,
     sys::bus::{APP_EVENTS, AppEvent, BLE_COMMANDS, BleCommand, LED_COMMANDS, LedCommand},
 };
 use embassy_futures::{
@@ -101,11 +99,8 @@ pub async fn ble_task(
                             }
                         }
                         let mut batch: Vec<BleScanRecord, 8> = Vec::new();
-                        match select(
-                            radio.poll_adv_reports(&mut batch),
-                            BLE_COMMANDS.receive(),
-                        )
-                        .await
+                        match select(radio.poll_adv_reports(&mut batch), BLE_COMMANDS.receive())
+                            .await
                         {
                             Either::First(()) => {
                                 for dev in batch {

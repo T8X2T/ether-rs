@@ -4,7 +4,8 @@ use crate::{
     hal::led::Rgb,
     modules::ir::{
         protocols::{TVBGONE_CODES, encode_ir},
-        rmt_ir::{IrPinMode, IrTransceiver, MAX_IR_TIMINGS},
+        rmt_ir::IrTransceiver,
+        types::{IrPinMode, MAX_IR_TIMINGS},
         universal::IrUniversalCategory,
     },
     sys::{

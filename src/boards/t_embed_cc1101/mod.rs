@@ -169,7 +169,7 @@ mod xtensa_impl {
     }
 
     pub struct RmtChannels {
-        pub rgb_led_tx: LedTxChannel,
+        pub shared_tx: LedTxChannel,
         pub ir_rx: IrRxChannel,
         pub cc1101_rx: Cc1101RxChannel,
         pub ir_tx_pin: IrTxPin,
@@ -639,7 +639,7 @@ mod xtensa_impl {
                 back: Input::new(res.back_btn, InputConfig::default().with_pull(Pull::Up)),
             },
             rmt: RmtChannels {
-                rgb_led_tx: rmt.channel0,
+                shared_tx: rmt.channel0,
                 ir_rx: rmt.channel4,
                 cc1101_rx: rmt.channel6,
                 ir_tx_pin: res.ir_tx,

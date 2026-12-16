@@ -7,14 +7,17 @@ use crate::hal::{
     display::{DisplayBrightness, ScreenRotation},
     led::{LedBrightness, LedColor},
 };
-use core::fmt::Write;
+#[cfg(target_arch = "xtensa")]
+use crate::modules::usb::ducky::{DuckyEvent, DuckyParser};
 use crate::modules::{
-    ir::{protocols::{IrFrame, IrProtocol}, rmt_ir::IrPinMode},
+    ir::{
+        protocols::{IrFrame, IrProtocol},
+        types::IrPinMode,
+    },
     nfc::protocols::{NfcDeviceType, NfcDump},
     rf::protocols::{DecodedSubGhz, SubGhzProtocol},
 };
-#[cfg(target_arch = "xtensa")]
-use crate::modules::usb::ducky::{DuckyEvent, DuckyParser};
+use core::fmt::Write;
 #[cfg(target_arch = "xtensa")]
 use embassy_futures::block_on;
 #[cfg(target_arch = "xtensa")]
@@ -547,10 +550,7 @@ pub fn build_preview_from_text(
                 preview.line_count = preview.line_count.saturating_add(1);
                 parse_sub_line(line.trim(), &mut sub);
             }
-            let proto_str = sub
-                .protocol
-                .map(|p| p.flipper_name())
-                .unwrap_or("RAW");
+            let proto_str = sub.protocol.map(|p| p.flipper_name()).unwrap_or("RAW");
             let mut l1: String<44> = String::new();
             let _ = write!(l1, "Proto: {}", proto_str);
             let mut l2: String<44> = String::new();
@@ -625,7 +625,12 @@ pub fn build_preview_from_text(
                 nfc.atqa[0], nfc.atqa[1], nfc.sak
             );
             let mut l4: String<44> = String::new();
-            let _ = write!(l4, "Dump : {} blks, {} pgs", nfc.blocks.len(), nfc.pages.len());
+            let _ = write!(
+                l4,
+                "Dump : {} blks, {} pgs",
+                nfc.blocks.len(),
+                nfc.pages.len()
+            );
             let _ = preview.lines.push(l1);
             let _ = preview.lines.push(l2);
             let _ = preview.lines.push(l3);
@@ -1227,7 +1232,11 @@ pub fn parse_config_text(text: &str) -> DeviceConfig {
                 }
             }
             "rotation" => {
-                if let Some(rot) = val.parse::<u16>().ok().and_then(ScreenRotation::from_degrees) {
+                if let Some(rot) = val
+                    .parse::<u16>()
+                    .ok()
+                    .and_then(ScreenRotation::from_degrees)
+                {
                     cfg.rotation = rot;
                 }
             }
@@ -1632,8 +1641,7 @@ impl StorageManager {
                             done = true;
                             break;
                         }
-                    } else if cur_idx == Some(target_idx)
-                        || (cur_idx.is_none() && target_idx == 0)
+                    } else if cur_idx == Some(target_idx) || (cur_idx.is_none() && target_idx == 0)
                     {
                         parse_ir_line(trimmed, &mut sig);
                     }
@@ -1889,8 +1897,7 @@ impl StorageManager {
         buf: &mut [u8],
     ) -> Result<(usize, bool), StorageError> {
         let is_short = super::sd_browser::is_valid_fat_name(filename);
-        if !is_safe_sd_path(path)
-            || (!is_short && !super::sd_browser::is_valid_lfn_name(filename))
+        if !is_safe_sd_path(path) || (!is_short && !super::sd_browser::is_valid_lfn_name(filename))
         {
             return Err(SdmmcError::EndOfFile);
         }
@@ -1919,14 +1926,9 @@ impl StorageManager {
     }
 
     /// Returns the length in bytes of `(path, filename)` (supports 8.3 and VFAT LFN).
-    pub fn file_length_at_path(
-        &mut self,
-        path: &str,
-        filename: &str,
-    ) -> Result<u32, StorageError> {
+    pub fn file_length_at_path(&mut self, path: &str, filename: &str) -> Result<u32, StorageError> {
         let is_short = super::sd_browser::is_valid_fat_name(filename);
-        if !is_safe_sd_path(path)
-            || (!is_short && !super::sd_browser::is_valid_lfn_name(filename))
+        if !is_safe_sd_path(path) || (!is_short && !super::sd_browser::is_valid_lfn_name(filename))
         {
             return Err(SdmmcError::EndOfFile);
         }
@@ -2006,8 +2008,7 @@ impl StorageManager {
         let mut seen = 0usize;
         let mut more = false;
         dir.iterate_dir(|entry| {
-            if entry.name == ShortFileName::this_dir()
-                || entry.name == ShortFileName::parent_dir()
+            if entry.name == ShortFileName::this_dir() || entry.name == ShortFileName::parent_dir()
             {
                 return core::ops::ControlFlow::Continue(());
             }
@@ -2452,7 +2453,11 @@ impl StorageManager {
         Ok(browser.page(page, page_size))
     }
 
-    pub fn inspect_path(&mut self, path: &str, filename: &str) -> Result<FilePreview, StorageError> {
+    pub fn inspect_path(
+        &mut self,
+        path: &str,
+        filename: &str,
+    ) -> Result<FilePreview, StorageError> {
         let volume = self.vol_mgr.open_volume(VolumeIdx(0))?;
         let mut dir = volume.open_root_dir()?;
         for seg in path.split('/').filter(|s| !s.is_empty()) {
@@ -2754,7 +2759,8 @@ mod tests {
         assert_eq!(nfc_p.lines[1].as_str(), "UID  : 04 A1 B2 C3");
 
         let ducky = "REM demo\nGUI r\nDELAY 250\nSTRING calc\nENTER\n";
-        let d_p = build_preview_from_text(EtherFolder::Scripts, "RUN.TXT", ducky.len() as u32, ducky);
+        let d_p =
+            build_preview_from_text(EtherFolder::Scripts, "RUN.TXT", ducky.len() as u32, ducky);
         assert_eq!(d_p.line_count, 5);
         assert_eq!(d_p.lines.len(), 4);
         assert_eq!(d_p.lines[0].as_str(), "REM demo");
@@ -2921,7 +2927,12 @@ A0A1A2A3A4A5
         // Full 4K (256 blocks) serialize/parse roundtrip
         let mut uid: Vec<u8, 10> = Vec::new();
         let _ = uid.extend_from_slice(&[0x04, 0x11, 0x22, 0x33]);
-        let mut dump4k = NfcDump::new(NfcDeviceType::MifareClassic4K, uid.clone(), [0x00, 0x02], 0x18);
+        let mut dump4k = NfcDump::new(
+            NfcDeviceType::MifareClassic4K,
+            uid.clone(),
+            [0x00, 0x02],
+            0x18,
+        );
         for i in 0..256usize {
             let _ = dump4k.blocks.push([i as u8; 16]);
         }

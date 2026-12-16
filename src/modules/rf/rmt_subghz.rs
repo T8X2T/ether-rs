@@ -1,3 +1,4 @@
+use super::protocols::MAX_PULSE_TIMINGS;
 #[cfg(target_arch = "xtensa")]
 use crate::boards::board::{Cc1101RxChannel, LedTxChannel, RfGdoPin};
 #[cfg(target_arch = "xtensa")]
@@ -13,7 +14,6 @@ use esp_hal::{
 };
 use heapless::Vec;
 
-pub const MAX_PULSE_TIMINGS: usize = 512;
 const GLITCH_THRESHOLD_US: i32 = 100;
 #[cfg(target_arch = "xtensa")]
 const RMT_RX_CODES: usize = 96;
@@ -102,6 +102,8 @@ pub fn encode_rmt_frames(timings: &[i32]) -> Vec<u32, 192> {
 pub struct RmtSubGhz {
     gdo0_pin: RfGdoPin,
     rx: Option<Channel<Async, DynChannelAccess<Rx>>>,
+    #[cfg(not(feature = "has-led"))]
+    tx_creator: Option<LedTxChannel>,
 }
 
 #[cfg(target_arch = "xtensa")]
@@ -109,8 +111,20 @@ unsafe impl Send for RmtSubGhz {}
 
 #[cfg(target_arch = "xtensa")]
 impl RmtSubGhz {
+    #[cfg(feature = "has-led")]
     pub fn new(gdo0_pin: RfGdoPin, rx_creator: Cc1101RxChannel) -> Self {
         let mut rf = Self { gdo0_pin, rx: None };
+        rf.reattach_rx(rx_creator);
+        rf
+    }
+
+    #[cfg(not(feature = "has-led"))]
+    pub fn new(gdo0_pin: RfGdoPin, rx_creator: Cc1101RxChannel, tx_creator: LedTxChannel) -> Self {
+        let mut rf = Self {
+            gdo0_pin,
+            rx: None,
+            tx_creator: Some(tx_creator),
+        };
         rf.reattach_rx(rx_creator);
         rf
     }
@@ -163,6 +177,7 @@ impl RmtSubGhz {
         decode_rmt_frames(&raw, out)
     }
 
+    #[cfg(feature = "has-led")]
     pub async fn transmit_with_ch0(
         &mut self,
         tx_creator: LedTxChannel,
@@ -208,6 +223,53 @@ impl RmtSubGhz {
         flex.set_input_enable(true);
         // SAFETY: `tx` was just dropped, returning CH0 blocks 0..4 to Unconfigured.
         (res, unsafe { LedTxChannel::steal() })
+    }
+
+    #[cfg(not(feature = "has-led"))]
+    pub async fn transmit_dedicated(
+        &mut self,
+        timings: &[i32],
+        repeats: u8,
+    ) -> Option<Result<(), esp_hal::rmt::Error>> {
+        let tx_cfg = TxChannelConfig::default()
+            .with_clk_divider(80)
+            .with_carrier_modulation(false)
+            .with_idle_output(true)
+            .with_idle_output_level(Level::Low)
+            .with_memsize(4);
+        let tx_creator = self.tx_creator.take()?;
+        let mut tx = match tx_creator.configure_tx(self.gdo0_pin.reborrow(), tx_cfg) {
+            Ok(ch) => ch.degrade(),
+            Err(e) => {
+                self.tx_creator = Some(unsafe { LedTxChannel::steal() });
+                return Some(Err(e));
+            }
+        };
+
+        let mut res = Ok(());
+        let reps = repeats.max(1);
+        for rep in 0..reps {
+            for chunk in timings.chunks(382) {
+                let codes = encode_rmt_frames(chunk);
+                if let Err(e) = tx.transmit(&codes).await {
+                    res = Err(e);
+                    break;
+                }
+            }
+            if res.is_err() {
+                break;
+            }
+            if rep + 1 < reps {
+                Timer::after(Duration::from_millis(8)).await;
+            }
+        }
+        drop(tx);
+
+        let mut flex = Flex::new(self.gdo0_pin.reborrow());
+        flex.set_output_enable(false);
+        flex.set_input_enable(true);
+        self.tx_creator = Some(unsafe { LedTxChannel::steal() });
+        Some(res)
     }
 }
 

@@ -1,19 +1,20 @@
 //! Priority-2 Sub-GHz RF task: CC1101 + RMT OOK capture, analyzer sweep, and borrowed-CH0 TX.
 
+#[cfg(feature = "has-led")]
 use crate::{
-    sys::{
-        bus::{
-            LED_COMMANDS, LedCommand, RF_COMMANDS, RF_SLEEP_DONE, RF_TELEMETRY, RMT_TX_BORROW_GATE,
-            RfCommand, RfTelemetry, acquire_led_ch0, release_led_ch0,
-        },
-        staging::{RF_TX_STAGING, SUB_SAVE_STAGING},
-    },
     hal::led::Rgb,
+    sys::bus::{LED_COMMANDS, LedCommand, RMT_TX_BORROW_GATE, acquire_led_ch0, release_led_ch0},
+};
+use crate::{
     modules::rf::{
         cc1101::{Cc1101, ISM_SCAN_FREQS_MHZ, ModulationProfile, analyzer_bar_for_freq},
-        protocols::{decode_ook, encode_ook},
-        rmt_subghz::{MAX_PULSE_TIMINGS, RmtSubGhz},
+        protocols::{MAX_PULSE_TIMINGS, decode_ook, encode_ook},
+        rmt_subghz::RmtSubGhz,
         waterfall::{WATERFALL_BANDS, WATERFALL_BINS, WATERFALL_STATE},
+    },
+    sys::{
+        bus::{RF_COMMANDS, RF_SLEEP_DONE, RF_TELEMETRY, RfCommand, RfTelemetry},
+        staging::{RF_TX_STAGING, SUB_SAVE_STAGING},
     },
 };
 use embassy_futures::select::{Either, Either3, select, select3};
@@ -66,14 +67,9 @@ pub async fn rf_task(mut radio: Cc1101, mut rmt_rf: RmtSubGhz) {
                 match ev {
                     Either3::First(cmd) => {
                         rmt_rf.reset_rx();
-                        mode = handle_rf_cmd(
-                            &mut radio,
-                            &mut rmt_rf,
-                            &mut active_freq_mhz,
-                            cmd,
-                            mode,
-                        )
-                        .await;
+                        mode =
+                            handle_rf_cmd(&mut radio, &mut rmt_rf, &mut active_freq_mhz, cmd, mode)
+                                .await;
                     }
                     Either3::Second(count) => {
                         if count > 0 {
@@ -114,14 +110,9 @@ pub async fn rf_task(mut radio: Cc1101, mut rmt_rf: RmtSubGhz) {
                 .await
                 {
                     Either::First(cmd) => {
-                        mode = handle_rf_cmd(
-                            &mut radio,
-                            &mut rmt_rf,
-                            &mut active_freq_mhz,
-                            cmd,
-                            mode,
-                        )
-                        .await;
+                        mode =
+                            handle_rf_cmd(&mut radio, &mut rmt_rf, &mut active_freq_mhz, cmd, mode)
+                                .await;
                     }
                     Either::Second(()) => {
                         let mut rssi = [-120i16; 7];
@@ -162,14 +153,9 @@ pub async fn rf_task(mut radio: Cc1101, mut rmt_rf: RmtSubGhz) {
                 .await
                 {
                     Either::First(cmd) => {
-                        mode = handle_rf_cmd(
-                            &mut radio,
-                            &mut rmt_rf,
-                            &mut active_freq_mhz,
-                            cmd,
-                            mode,
-                        )
-                        .await;
+                        mode =
+                            handle_rf_cmd(&mut radio, &mut rmt_rf, &mut active_freq_mhz, cmd, mode)
+                                .await;
                     }
                     Either::Second(()) => {
                         let band = &WATERFALL_BANDS[(band_idx as usize) % WATERFALL_BANDS.len()];
@@ -206,10 +192,8 @@ pub async fn rf_task(mut radio: Cc1101, mut rmt_rf: RmtSubGhz) {
                                     (best_b, best_v)
                                 }
                             };
-                            let _ = RF_TELEMETRY.try_send(RfTelemetry::WaterfallRow {
-                                peak_bin,
-                                peak_dbm,
-                            });
+                            let _ = RF_TELEMETRY
+                                .try_send(RfTelemetry::WaterfallRow { peak_bin, peak_dbm });
                         }
                     }
                 }
@@ -232,12 +216,14 @@ async fn transmit_ook_borrowed(
     return_to_rx: bool,
     repeats: u8,
 ) {
+    #[cfg(feature = "has-led")]
     let _tx_gate = RMT_TX_BORROW_GATE.lock().await;
     let pulses = RF_TX_STAGING.lock().await;
     if pulses.is_empty() {
         return;
     }
 
+    #[cfg(feature = "has-led")]
     let Some(mut ch0) = acquire_led_ch0().await else {
         return;
     };
@@ -253,16 +239,39 @@ async fn transmit_ook_borrowed(
         && radio.set_frequency_mhz(tx_freq_mhz).await.is_ok()
         && radio.enter_tx().await.is_ok()
     {
-        let (res, returned_ch0) = rmt_rf
-            .transmit_with_ch0(ch0, &pulses, repeats.clamp(1, 10))
-            .await;
-        ch0 = returned_ch0;
-        res.is_ok()
+        #[cfg(feature = "has-led")]
+        {
+            let (res, returned_ch0) = rmt_rf
+                .transmit_with_ch0(ch0, &pulses, repeats.clamp(1, 10))
+                .await;
+            ch0 = returned_ch0;
+            res.is_ok()
+        }
+        #[cfg(not(feature = "has-led"))]
+        {
+            match rmt_rf
+                .transmit_dedicated(&pulses, repeats.clamp(1, 10))
+                .await
+            {
+                Some(Ok(())) => true,
+                Some(Err(e)) => {
+                    println!("[rf] TX failed: {:?}", e);
+                    false
+                }
+                None => {
+                    println!("[rf] dedicated TX channel unavailable");
+                    false
+                }
+            }
+        }
     } else {
         false
     };
     if !tx_ok {
-        println!("[rf] TX setup/transmit failed (freq={:.2} MHz)", tx_freq_mhz);
+        println!(
+            "[rf] TX setup/transmit failed (freq={:.2} MHz)",
+            tx_freq_mhz
+        );
     }
     drop(pulses);
 
@@ -279,6 +288,7 @@ async fn transmit_ook_borrowed(
     if let Some(ch6) = ch6 {
         rmt_rf.reattach_rx(ch6);
     }
+    #[cfg(feature = "has-led")]
     release_led_ch0(ch0).await;
 }
 
@@ -301,6 +311,7 @@ async fn handle_rf_cmd(
         RfCommand::StartRx => {
             let _ = radio.set_frequency_mhz(*active_freq_mhz).await;
             let _ = radio.enter_rx().await;
+            #[cfg(feature = "has-led")]
             let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
                 r: 0,
                 g: 180,
@@ -309,6 +320,7 @@ async fn handle_rf_cmd(
             RfMode::Rx
         }
         RfCommand::StartAnalyzer => {
+            #[cfg(feature = "has-led")]
             let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
                 r: 0,
                 g: 180,
@@ -317,6 +329,7 @@ async fn handle_rf_cmd(
             RfMode::Analyzer
         }
         RfCommand::StartWaterfall { band_idx } => {
+            #[cfg(feature = "has-led")]
             let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
                 r: 0,
                 g: 180,
@@ -341,6 +354,7 @@ async fn handle_rf_cmd(
         RfCommand::StopRx => {
             let _ = radio.set_idle().await;
             let _ = radio.set_frequency_mhz(*active_freq_mhz).await;
+            #[cfg(feature = "has-led")]
             let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
             RfMode::Idle
         }
@@ -399,6 +413,7 @@ async fn handle_rf_cmd(
                     let _ = tx_buf.push(-(31 * te));
                 }
             }
+            #[cfg(feature = "has-led")]
             let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
                 r: 255,
                 g: 90,
@@ -414,6 +429,7 @@ async fn handle_rf_cmd(
                 repeats,
             )
             .await;
+            #[cfg(feature = "has-led")]
             let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
             mode
         }

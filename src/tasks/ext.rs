@@ -5,38 +5,56 @@
 //! and board-provided alternate-pin arbitration.
 
 use crate::{
-    hal::{board::ExtDevices, led::Rgb},
-    modules::{
-        ext::{
-            gps::{GPX_FOOTER, GPX_HEADER, GpsBaud, GpsFix, format_gpx_trkpt, parse_nmea_line},
-            sensors::probe_and_read_sensors,
-        },
-        nrf24::driver::{Nrf24DataRate, Nrf24Radio, Nrf24Spectrum, parse_promiscuous_esb_frame},
-    },
-    sys::{
-        bus::{
-            APP_EVENTS, AppEvent, EXT_COMMANDS, EXT_SLEEP_DONE, ExtCommand, GROVE_PINS_LOCK,
-            IR_ALT_PINS_ACTIVE, LED_COMMANDS, LedCommand, NRF24_COMMANDS, Nrf24Command,
-            UI_FIRST_FRAME_EXT, WebUiSdRequest, WebUiSdResponse, webui_sd_rpc, webui_sd_rpc_write,
-        },
-        staging::{
-            EXT_SENSORS_STAGING, GPS_FIX_STAGING, NRF24_SNIFF_STAGING, NRF24_SPECTRUM_STAGING,
-        },
+    hal::board::ExtDevices,
+    sys::bus::{
+        APP_EVENTS, AppEvent, EXT_COMMANDS, EXT_SLEEP_DONE, ExtCommand, GROVE_PINS_LOCK,
+        IR_ALT_PINS_ACTIVE, UI_FIRST_FRAME_EXT,
     },
 };
+#[cfg(any(feature = "has-nrf24", feature = "has-gps"))]
+use crate::{
+    hal::led::Rgb,
+    sys::bus::{LED_COMMANDS, LedCommand},
+};
+#[cfg(feature = "has-gps")]
+use crate::{
+    modules::ext::gps::{
+        GPX_FOOTER, GPX_HEADER, GpsBaud, GpsFix, format_gpx_trkpt, parse_nmea_line,
+    },
+    sys::bus::{WebUiSdRequest, WebUiSdResponse, webui_sd_rpc, webui_sd_rpc_write},
+    sys::staging::GPS_FIX_STAGING,
+};
+#[cfg(feature = "has-grove-sensors")]
+use crate::{modules::ext::sensors::probe_and_read_sensors, sys::staging::EXT_SENSORS_STAGING};
+#[cfg(feature = "has-nrf24")]
+use crate::{
+    modules::nrf24::driver::{
+        Nrf24DataRate, Nrf24Radio, Nrf24Spectrum, parse_promiscuous_esb_frame,
+    },
+    sys::bus::{NRF24_COMMANDS, Nrf24Command},
+    sys::staging::{NRF24_SNIFF_STAGING, NRF24_SPECTRUM_STAGING},
+};
+#[cfg(feature = "has-gps")]
 use core::fmt::Write as _;
 use core::sync::atomic::Ordering;
-use embassy_futures::select::{Either, Either3, select, select3};
+#[cfg(any(feature = "has-nrf24", feature = "has-grove-sensors"))]
+use embassy_futures::select::{Either, select};
+#[cfg(feature = "has-gps")]
+use embassy_futures::select::{Either3, select3};
 use embassy_time::{Duration, Instant, Timer};
+#[cfg(feature = "has-gps")]
 use esp_hal::uart::{Config as UartConfig, Uart};
+#[cfg(feature = "has-gps")]
 use heapless::String;
 
 #[derive(Clone, Copy)]
 enum AnyCmd {
+    #[cfg(feature = "has-nrf24")]
     Nrf24(Nrf24Command),
     Ext(ExtCommand),
 }
 
+#[cfg(feature = "has-nrf24")]
 async fn next_cmd() -> AnyCmd {
     match select(NRF24_COMMANDS.receive(), EXT_COMMANDS.receive()).await {
         Either::First(c) => AnyCmd::Nrf24(c),
@@ -44,6 +62,12 @@ async fn next_cmd() -> AnyCmd {
     }
 }
 
+#[cfg(not(feature = "has-nrf24"))]
+async fn next_cmd() -> AnyCmd {
+    AnyCmd::Ext(EXT_COMMANDS.receive().await)
+}
+
+#[cfg(feature = "has-nrf24")]
 async fn run_nrf24_scanner(dev: &mut ExtDevices) -> Option<AnyCmd> {
     if IR_ALT_PINS_ACTIVE.load(Ordering::Acquire) {
         let _ = APP_EVENTS.try_send(AppEvent::SavedFile("SET IR PINS ONBOARD"));
@@ -97,6 +121,7 @@ async fn run_nrf24_scanner(dev: &mut ExtDevices) -> Option<AnyCmd> {
     ret
 }
 
+#[cfg(feature = "has-nrf24")]
 async fn run_nrf24_sniffer(
     dev: &mut ExtDevices,
     mut channel: u8,
@@ -168,6 +193,7 @@ async fn run_nrf24_sniffer(
     ret
 }
 
+#[cfg(feature = "has-gps")]
 async fn run_gps_reader(dev: &mut ExtDevices, baud: GpsBaud) -> Option<AnyCmd> {
     if IR_ALT_PINS_ACTIVE.load(Ordering::Acquire) {
         let _ = APP_EVENTS.try_send(AppEvent::SavedFile("SET IR PINS ONBOARD"));
@@ -369,6 +395,7 @@ async fn run_gps_reader(dev: &mut ExtDevices, baud: GpsBaud) -> Option<AnyCmd> {
     ret
 }
 
+#[cfg(feature = "has-grove-sensors")]
 async fn run_sensors_monitor(dev: &mut ExtDevices) -> Option<AnyCmd> {
     loop {
         let can_sample_gpio = !IR_ALT_PINS_ACTIVE.load(Ordering::Acquire);
@@ -405,21 +432,31 @@ pub async fn ext_task(mut dev: ExtDevices) {
         };
 
         pending = match cmd {
+            #[cfg(feature = "has-nrf24")]
             AnyCmd::Nrf24(Nrf24Command::StartScanner) => run_nrf24_scanner(&mut dev).await,
+            #[cfg(feature = "has-nrf24")]
             AnyCmd::Nrf24(Nrf24Command::StartSniffer { channel, rate }) => {
                 run_nrf24_sniffer(&mut dev, channel, rate).await
             }
+            #[cfg(feature = "has-gps")]
             AnyCmd::Ext(ExtCommand::StartGps { baud }) => run_gps_reader(&mut dev, baud).await,
+            #[cfg(feature = "has-grove-sensors")]
             AnyCmd::Ext(ExtCommand::StartSensors) => run_sensors_monitor(&mut dev).await,
             AnyCmd::Ext(ExtCommand::Stop) => None,
             AnyCmd::Ext(ExtCommand::Quiesce { generation }) => {
                 EXT_SLEEP_DONE.store(generation, Ordering::Release);
                 None
             }
+            #[cfg(feature = "has-nrf24")]
             AnyCmd::Nrf24(
                 Nrf24Command::Stop | Nrf24Command::SetChannel(_) | Nrf24Command::SetRate(_),
-            )
-            | AnyCmd::Ext(ExtCommand::ToggleGpsLog) => None,
+            ) => None,
+            #[cfg(feature = "has-gps")]
+            AnyCmd::Ext(ExtCommand::ToggleGpsLog) => None,
+            #[cfg(not(feature = "has-grove-sensors"))]
+            AnyCmd::Ext(ExtCommand::StartSensors) => None,
+            #[cfg(not(feature = "has-gps"))]
+            AnyCmd::Ext(ExtCommand::StartGps { .. } | ExtCommand::ToggleGpsLog) => None,
         };
     }
 }

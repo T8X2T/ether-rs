@@ -10,7 +10,6 @@ use crate::{
     boards::board::SdCardDevice,
     hal::bus::{SPI_TRANSACTION_GATE, SharedSpiBus, set_spi_freq_khz},
     modules::{
-        ext::gps::format_gps_tag_comment,
         ir::protocols::{IrFrame, IrProtocol},
         nfc::protocols::{NfcDeviceType, NfcDump},
         rf::{
@@ -46,12 +45,13 @@ use crate::{
         },
         staging::{
             DEVICE_CONFIG_STAGING, DIR_PAGE_STAGING, FILE_PREVIEW_STAGING, FILE_VIEWER_STAGING,
-            GPS_FIX_STAGING, IR_RAW_STAGING, MSC_SECTOR_BUF, NFC_CUSTOM_KEYS, NFC_SAVE_STAGING,
-            RF_TX_STAGING, SCRIPT_SOURCE_STAGING, SUB_SAVE_STAGING, WEBUI_DIR_STAGING,
-            WEBUI_SD_BUF,
+            IR_RAW_STAGING, MSC_SECTOR_BUF, NFC_CUSTOM_KEYS, NFC_SAVE_STAGING, RF_TX_STAGING,
+            SCRIPT_SOURCE_STAGING, SUB_SAVE_STAGING, WEBUI_DIR_STAGING, WEBUI_SD_BUF,
         },
     },
 };
+#[cfg(feature = "has-gps")]
+use crate::{modules::ext::gps::format_gps_tag_comment, sys::staging::GPS_FIX_STAGING};
 use core::fmt::Write as _;
 use core::sync::atomic::Ordering;
 use embassy_futures::{
@@ -1471,12 +1471,15 @@ pub async fn storage_task(dev: SdCardDevice) {
                     save_sub_raw_chunked(&mut storage, spi_bus, fname.as_str(), freq_hz).await
                 };
                 if saved.is_ok() {
+                    #[cfg(feature = "has-gps")]
                     let gps_tag = {
                         let fix = GPS_FIX_STAGING.lock().await;
                         let mut tag: String<64> = String::new();
                         format_gps_tag_comment(&fix, &mut tag);
                         tag
                     };
+                    #[cfg(not(feature = "has-gps"))]
+                    let gps_tag: String<64> = String::new();
                     if !gps_tag.is_empty() {
                         let _ = sd_step(spi_bus, spi_bus.profile.data_khz, || {
                             storage.write_file_chunk_at_path(

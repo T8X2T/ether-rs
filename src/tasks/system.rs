@@ -1,23 +1,30 @@
 //! System background tasks: PMIC/fuel gauge monitor and board RGB LED controller.
 
+#[cfg(feature = "has-battery-gauge")]
+use crate::{
+    boards::board::PowerGaugeDevices,
+    hal::{board::recover_i2c0_runtime, power::BatteryMonitor},
+    sys::bus::{BATTERY_TELEMETRY, POWER_COMMANDS, PowerCommand, TELEMETRY_SNAPSHOT},
+};
+#[cfg(feature = "has-led")]
 use crate::{
     boards::board::{LED_COUNT, LedDevice, LedPin, LedTxChannel},
-    hal::{
-        board::{PowerGaugeDevices, recover_i2c0_runtime},
-        led::{LedBrightness, LedColor, Rgb},
-        power::BatteryMonitor,
-    },
+    hal::led::{LedBrightness, LedColor, Rgb},
     sys::bus::{
-        BATTERY_TELEMETRY, LED_COMMANDS, LED_CONFIG_READY, LED_RMT_RELEASED, LED_RMT_RETURN,
-        LedCommand, POWER_COMMANDS, PowerCommand, RMT_BORROW_STATE, RmtBorrowState, SendCh0,
-        TELEMETRY_SNAPSHOT,
+        LED_COMMANDS, LED_CONFIG_READY, LED_RMT_RELEASED, LED_RMT_RETURN, LedCommand,
+        RMT_BORROW_STATE, RmtBorrowState, SendCh0,
     },
 };
+#[cfg(feature = "has-battery-gauge")]
 use embassy_futures::select::{Either, select};
+#[cfg(feature = "has-battery-gauge")]
 use embassy_time::{Duration, Timer};
+#[cfg(feature = "has-battery-gauge")]
 use esp_hal::{peripherals::TIMG0, timer::timg::Wdt};
+#[cfg(any(feature = "has-battery-gauge", feature = "has-led"))]
 use esp_println::println;
 
+#[cfg(feature = "has-battery-gauge")]
 #[embassy_executor::task]
 pub async fn power_gauge_task(devs: PowerGaugeDevices, mut wdt: Wdt<TIMG0<'static>>) {
     wdt.feed();
@@ -86,6 +93,7 @@ pub async fn power_gauge_task(devs: PowerGaugeDevices, mut wdt: Wdt<TIMG0<'stati
     }
 }
 
+#[cfg(feature = "has-led")]
 #[embassy_executor::task]
 pub async fn rgb_led_task(pin: LedPin, tx_creator: LedTxChannel) {
     let mut ring = LedDevice::new(pin, tx_creator);
