@@ -137,6 +137,7 @@ pub enum WifiCommand {
     StartPcapCapture {
         hop_all: bool,
     },
+    StartEvilPortal,
     Stop,
 }
 
