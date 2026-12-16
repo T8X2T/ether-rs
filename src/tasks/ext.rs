@@ -2,7 +2,7 @@
 //!
 //! Combines all three external modules into a single cooperative `embassy-executor` task
 //! to conserve `task-arena-size-65536` slots while strictly enforcing `SPI_TRANSACTION_GATE`
-//! and `GROVE_43_44_LOCK` / `IR_GROVE_ACTIVE` arbitration.
+//! and board-provided alternate-pin arbitration.
 
 use crate::{
     hal::{board::ExtDevices, led::Rgb},
@@ -15,8 +15,8 @@ use crate::{
     },
     sys::{
         bus::{
-            APP_EVENTS, AppEvent, EXT_COMMANDS, EXT_SLEEP_DONE, ExtCommand, GROVE_43_44_LOCK,
-            IR_GROVE_ACTIVE, LED_COMMANDS, LedCommand, NRF24_COMMANDS, Nrf24Command,
+            APP_EVENTS, AppEvent, EXT_COMMANDS, EXT_SLEEP_DONE, ExtCommand, GROVE_PINS_LOCK,
+            IR_ALT_PINS_ACTIVE, LED_COMMANDS, LedCommand, NRF24_COMMANDS, Nrf24Command,
             UI_FIRST_FRAME_EXT, WebUiSdRequest, WebUiSdResponse, webui_sd_rpc, webui_sd_rpc_write,
         },
         staging::{
@@ -45,18 +45,19 @@ async fn next_cmd() -> AnyCmd {
 }
 
 async fn run_nrf24_scanner(dev: &mut ExtDevices) -> Option<AnyCmd> {
-    if IR_GROVE_ACTIVE.load(Ordering::Acquire) {
+    if IR_ALT_PINS_ACTIVE.load(Ordering::Acquire) {
         let _ = APP_EVENTS.try_send(AppEvent::SavedFile("SET IR PINS ONBOARD"));
         let _ = APP_EVENTS.try_send(AppEvent::Nrf24Status { detected: false });
         return None;
     }
-    let _grove_lock = GROVE_43_44_LOCK.lock().await;
-    if IR_GROVE_ACTIVE.load(Ordering::Acquire) {
+    let _grove_lock = GROVE_PINS_LOCK.lock().await;
+    if IR_ALT_PINS_ACTIVE.load(Ordering::Acquire) {
         let _ = APP_EVENTS.try_send(AppEvent::Nrf24Status { detected: false });
         return None;
     }
 
-    let mut radio = unsafe { Nrf24Radio::acquire(dev.spi_bus) };
+    let mut radio =
+        unsafe { Nrf24Radio::acquire(dev.spi_bus, &dev.grove_pins, dev.nrf24_spi_profile) };
     if !radio.probe().await {
         radio.park_idle().await;
         let _ = APP_EVENTS.try_send(AppEvent::Nrf24Status { detected: false });
@@ -101,18 +102,19 @@ async fn run_nrf24_sniffer(
     mut channel: u8,
     mut rate: Nrf24DataRate,
 ) -> Option<AnyCmd> {
-    if IR_GROVE_ACTIVE.load(Ordering::Acquire) {
+    if IR_ALT_PINS_ACTIVE.load(Ordering::Acquire) {
         let _ = APP_EVENTS.try_send(AppEvent::SavedFile("SET IR PINS ONBOARD"));
         let _ = APP_EVENTS.try_send(AppEvent::Nrf24Status { detected: false });
         return None;
     }
-    let _grove_lock = GROVE_43_44_LOCK.lock().await;
-    if IR_GROVE_ACTIVE.load(Ordering::Acquire) {
+    let _grove_lock = GROVE_PINS_LOCK.lock().await;
+    if IR_ALT_PINS_ACTIVE.load(Ordering::Acquire) {
         let _ = APP_EVENTS.try_send(AppEvent::Nrf24Status { detected: false });
         return None;
     }
 
-    let mut radio = unsafe { Nrf24Radio::acquire(dev.spi_bus) };
+    let mut radio =
+        unsafe { Nrf24Radio::acquire(dev.spi_bus, &dev.grove_pins, dev.nrf24_spi_profile) };
     if !radio.probe().await {
         radio.park_idle().await;
         let _ = APP_EVENTS.try_send(AppEvent::Nrf24Status { detected: false });
@@ -167,12 +169,12 @@ async fn run_nrf24_sniffer(
 }
 
 async fn run_gps_reader(dev: &mut ExtDevices, baud: GpsBaud) -> Option<AnyCmd> {
-    if IR_GROVE_ACTIVE.load(Ordering::Acquire) {
+    if IR_ALT_PINS_ACTIVE.load(Ordering::Acquire) {
         let _ = APP_EVENTS.try_send(AppEvent::SavedFile("SET IR PINS ONBOARD"));
         return None;
     }
-    let _grove_lock = GROVE_43_44_LOCK.lock().await;
-    if IR_GROVE_ACTIVE.load(Ordering::Acquire) {
+    let _grove_lock = GROVE_PINS_LOCK.lock().await;
+    if IR_ALT_PINS_ACTIVE.load(Ordering::Acquire) {
         return None;
     }
 
@@ -369,13 +371,13 @@ async fn run_gps_reader(dev: &mut ExtDevices, baud: GpsBaud) -> Option<AnyCmd> {
 
 async fn run_sensors_monitor(dev: &mut ExtDevices) -> Option<AnyCmd> {
     loop {
-        let can_sample_gpio = !IR_GROVE_ACTIVE.load(Ordering::Acquire);
+        let can_sample_gpio = !IR_ALT_PINS_ACTIVE.load(Ordering::Acquire);
         let snap = if can_sample_gpio {
-            let _grove_lock = GROVE_43_44_LOCK.lock().await;
-            let ok_gpio = !IR_GROVE_ACTIVE.load(Ordering::Acquire);
-            probe_and_read_sensors(&mut dev.i2c, ok_gpio).await
+            let _grove_lock = GROVE_PINS_LOCK.lock().await;
+            let ok_gpio = !IR_ALT_PINS_ACTIVE.load(Ordering::Acquire);
+            probe_and_read_sensors(&mut dev.i2c, ok_gpio.then_some(&dev.grove_pins)).await
         } else {
-            probe_and_read_sensors(&mut dev.i2c, false).await
+            probe_and_read_sensors(&mut dev.i2c, None).await
         };
         {
             let mut slot = EXT_SENSORS_STAGING.lock().await;

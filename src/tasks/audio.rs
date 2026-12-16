@@ -1,27 +1,20 @@
 //! I2S Speaker (RTTTL & PCM WAV player) and PDM Microphone `.WAV` recorder task.
 //!
-//! Hardware arbitration on LilyGO T-Embed CC1101:
-//! - `GPIO40` is shared between ST7789 `TFT_RST` (active-LOW) and I2S Speaker `WS` (`LRCK`).
-//!   Before driving `I2sTx` with `WS = GPIO40`, `audio_task` locks `AUDIO_GPIO40_LOCK`, sets
-//!   `AUDIO_SPEAKER_ACTIVE = true`, waits for any in-flight `SPI_TRANSACTION_GATE` LCD strip
-//!   flush to complete, and runs I2S TX. Immediately after TX finishes, `GPIO40` is driven
-//!   back `HIGH` as a push-pull GPIO output and `DISPLAY_REINIT_NEEDED` wakes `ui_task` to
-//!   re-initialize ST7789 registers and redraw the screen.
-//! - PDM Microphone uses `CLK = GPIO39` and `DATA = GPIO42` (omitting `WS`), so `GPIO40`
-//!   remains solidly `HIGH` and the ST7789 LCD renders a live VU meter throughout recording.
+//! Board-owned audio/display mux arbitration keeps speaker playback from racing display updates.
 
 use crate::{
     boards::active::AudioResources,
-    hal::board::SPI_TRANSACTION_GATE,
+    boards::api::AudioDisplayMuxContract,
+    hal::bus::SPI_TRANSACTION_GATE,
     modules::audio::{
         mic::{MIC_PCM_RATE_HZ, PDM_BYTES_PER_SAMPLE, PdmDecimator, compute_vu_pct},
         rtttl::{BUILTIN_RTTTLS, RtttlIter, ToneSynth, WaveShape},
         wav::{build_wav_header, parse_wav_header, pcm_chunk_to_i2s_stereo},
     },
     sys::bus::{
-        APP_EVENTS, AUDIO_BUSY, AUDIO_COMMANDS, AUDIO_GPIO40_LOCK, AUDIO_REC_SECS,
-        AUDIO_SPEAKER_ACTIVE, AUDIO_VU_PCT, AppEvent, AudioCommand, DISPLAY_REINIT_NEEDED,
-        WebUiSdRequest, WebUiSdResponse, webui_sd_rpc, webui_sd_rpc_read, webui_sd_rpc_write,
+        APP_EVENTS, AUDIO_BUSY, AUDIO_COMMANDS, AUDIO_REC_SECS, AUDIO_VU_PCT, AppEvent,
+        AudioCommand, WebUiSdRequest, WebUiSdResponse, webui_sd_rpc, webui_sd_rpc_read,
+        webui_sd_rpc_write,
     },
 };
 use core::{
@@ -31,7 +24,6 @@ use core::{
 use embassy_time::{Duration, Timer};
 use esp_hal::{
     dma::DmaDescriptor,
-    gpio::{Level, Output, OutputConfig},
     i2s::master::{DataFormat, I2s, Standard},
     time::Rate,
 };
@@ -55,7 +47,7 @@ struct AudioScratch {
     stereo_pcm: [i16; 512], // 256 stereo frames = 1024 bytes
     pdm_pop_buf: [u8; 1024],
     pdm_rem_buf: [u8; PDM_BYTES_PER_SAMPLE],
-    mono_pcm: [i16; 256],   // 256 mono i16 samples = 512 bytes (1 SD sector)
+    mono_pcm: [i16; 256], // 256 mono i16 samples = 512 bytes (1 SD sector)
     wav_sector: [u8; 512],
 }
 
@@ -94,8 +86,8 @@ unsafe fn rx_descriptors_exclusive() -> &'static mut [DmaDescriptor] {
 pub async fn audio_task(mut audio: AudioResources) {
     let scratch = AUDIO_SCRATCH.init(AudioScratch::new());
 
-    // Latch GPIO40 (`TFT_RST`) HIGH and quiet speaker/mic clocks while idle.
-    latch_tft_rst_high_and_quiet_audio(&mut audio);
+    // Let the selected board restore its shared audio/display resources to idle.
+    audio.restore_display_idle();
 
     let mut deferred_cmd: Option<AudioCommand> = None;
 
@@ -187,25 +179,6 @@ pub async fn audio_task(mut audio: AudioResources) {
     }
 }
 
-fn latch_tft_rst_high_and_quiet_audio(audio: &mut AudioResources) {
-    let _tft_rst_high = Output::new(
-        audio.ws_tft_rst.reborrow(),
-        Level::High,
-        OutputConfig::default(),
-    );
-    quiet_idle_audio_pins(audio);
-}
-
-fn quiet_idle_audio_pins(audio: &mut AudioResources) {
-    let _bclk_low = Output::new(audio.bclk.reborrow(), Level::Low, OutputConfig::default());
-    let _dout_low = Output::new(audio.dout.reborrow(), Level::Low, OutputConfig::default());
-    let _clk_low = Output::new(
-        audio.mclk_mic_clk.reborrow(),
-        Level::Low,
-        OutputConfig::default(),
-    );
-}
-
 /// Checks `AUDIO_COMMANDS` without blocking: handles `SetVolume` inline, returns `Some(next)` if
 /// playback/recording should abort (on `Stop` or a new audio command).
 fn poll_interrupt_cmd() -> Option<Option<AudioCommand>> {
@@ -254,7 +227,13 @@ async fn play_single_tone(
         freq_hz,
         duration_ms,
     };
-    play_note_stream(audio, scratch, core::iter::once(note), WaveShape::SineApprox).await
+    play_note_stream(
+        audio,
+        scratch,
+        core::iter::once(note),
+        WaveShape::SineApprox,
+    )
+    .await
 }
 
 async fn play_note_stream<I>(
@@ -266,11 +245,11 @@ async fn play_note_stream<I>(
 where
     I: Iterator<Item = crate::modules::audio::rtttl::RtttlNote>,
 {
-
-    let _gpio40_guard = AUDIO_GPIO40_LOCK.lock().await;
-    AUDIO_SPEAKER_ACTIVE.store(true, Ordering::Release);
+    let mux = audio.display_mux;
+    let _audio_mux_guard = mux.lock().await;
+    mux.set_speaker_active(true);
     AUDIO_BUSY.store(true, Ordering::Release);
-    // Let any in-flight ST7789 SPI strip transfer finish before toggling GPIO40 (`TFT_RST`).
+    // Let any in-flight display transaction finish before speaker playback.
     {
         let _spi_barrier = SPI_TRANSACTION_GATE.lock().await;
     }
@@ -291,7 +270,7 @@ where
         let i2s_tx = i2s
             .i2s_tx
             .with_bclk(audio.bclk.reborrow())
-            .with_ws(audio.ws_tft_rst.reborrow())
+            .with_ws(audio.speaker_ws.reborrow())
             .with_dout(audio.dout.reborrow())
             .build(unsafe { tx_descriptors_exclusive() });
 
@@ -326,7 +305,8 @@ where
                         tone_frames,
                         &mut scratch.stereo_pcm[..batch_frames * 2],
                     );
-                    let bytes = i16_slice_as_le_bytes(&scratch.stereo_pcm[..words], &mut byte_chunk);
+                    let bytes =
+                        i16_slice_as_le_bytes(&scratch.stereo_pcm[..words], &mut byte_chunk);
                     let mut sent = 0usize;
                     while sent < bytes.len() {
                         if let Some(next_cmd) = poll_interrupt_cmd() {
@@ -350,13 +330,13 @@ where
         }
     }
 
-    // Restore GPIO40 (`TFT_RST`) HIGH immediately and trigger ST7789 re-initialization
-    latch_tft_rst_high_and_quiet_audio(audio);
+    // Restore board-owned shared resources and trigger display reinitialization
+    audio.restore_display_idle();
     Timer::after(Duration::from_millis(15)).await;
 
     AUDIO_BUSY.store(false, Ordering::Release);
-    AUDIO_SPEAKER_ACTIVE.store(false, Ordering::Release);
-    DISPLAY_REINIT_NEEDED.signal(());
+    mux.set_speaker_active(false);
+    mux.notify_display_reinit();
 
     deferred
 }
@@ -397,8 +377,9 @@ async fn play_wav_file(
         return None;
     }
 
-    let _gpio40_guard = AUDIO_GPIO40_LOCK.lock().await;
-    AUDIO_SPEAKER_ACTIVE.store(true, Ordering::Release);
+    let mux = audio.display_mux;
+    let _audio_mux_guard = mux.lock().await;
+    mux.set_speaker_active(true);
     AUDIO_BUSY.store(true, Ordering::Release);
     {
         let _spi_barrier = SPI_TRANSACTION_GATE.lock().await;
@@ -420,7 +401,7 @@ async fn play_wav_file(
         let i2s_tx = i2s
             .i2s_tx
             .with_bclk(audio.bclk.reborrow())
-            .with_ws(audio.ws_tft_rst.reborrow())
+            .with_ws(audio.speaker_ws.reborrow())
             .with_dout(audio.dout.reborrow())
             .build(unsafe { tx_descriptors_exclusive() });
 
@@ -467,7 +448,8 @@ async fn play_wav_file(
                         break;
                     }
                     raw_pos += used;
-                    let bytes = i16_slice_as_le_bytes(&scratch.stereo_pcm[..words], &mut byte_chunk);
+                    let bytes =
+                        i16_slice_as_le_bytes(&scratch.stereo_pcm[..words], &mut byte_chunk);
                     let mut sent = 0usize;
                     while sent < bytes.len() {
                         if let Some(next_cmd) = poll_interrupt_cmd() {
@@ -494,12 +476,12 @@ async fn play_wav_file(
         }
     }
 
-    latch_tft_rst_high_and_quiet_audio(audio);
+    audio.restore_display_idle();
     Timer::after(Duration::from_millis(15)).await;
 
     AUDIO_BUSY.store(false, Ordering::Release);
-    AUDIO_SPEAKER_ACTIVE.store(false, Ordering::Release);
-    DISPLAY_REINIT_NEEDED.signal(());
+    mux.set_speaker_active(false);
+    mux.notify_display_reinit();
 
     deferred
 }
@@ -552,7 +534,7 @@ async fn record_pdm_mic_wav(
 
     {
         scratch.dma_buf.fill(0xAA);
-        // Configure I2S0 RX WITHOUT `with_ws`, leaving GPIO40 (`TFT_RST`) untouched HIGH!
+        // Configure input-only I2S without driving the shared speaker/display pin.
         // `32_000 * 2 * 16 = 1.024 MHz` continuous PDM clock on GPIO39, 1-bit PDM DIN on GPIO42.
         let i2s = I2s::new(
             audio.i2s0.reborrow(),
@@ -672,7 +654,8 @@ async fn record_pdm_mic_wav(
             }
 
             if pcm_fill > 0 {
-                let bytes = i16_slice_as_le_bytes(&scratch.mono_pcm[..pcm_fill], &mut scratch.wav_sector);
+                let bytes =
+                    i16_slice_as_le_bytes(&scratch.mono_pcm[..pcm_fill], &mut scratch.wav_sector);
                 let blen = bytes.len();
                 if matches!(
                     webui_sd_rpc_write(
@@ -693,7 +676,7 @@ async fn record_pdm_mic_wav(
         }
     }
 
-    quiet_idle_audio_pins(audio);
+    audio.restore_display_idle();
     AUDIO_VU_PCT.store(0, Ordering::Release);
     AUDIO_BUSY.store(false, Ordering::Release);
 

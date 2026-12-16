@@ -1,20 +1,19 @@
 #[cfg(target_arch = "xtensa")]
 use super::protocols::{IrFrame, decode_ir};
 #[cfg(target_arch = "xtensa")]
+use crate::boards::board::{GrovePinA, GrovePinB, IrRxChannel, IrRxPin, IrTxPin, LedTxChannel};
+#[cfg(target_arch = "xtensa")]
 use esp_hal::{
     Async,
     gpio::{Level, Output, OutputConfig},
-    peripherals::{GPIO1, GPIO2, GPIO43, GPIO44},
     rmt::{
-        Channel, ChannelCreator, DynChannelAccess, PulseCode, Rx, RxChannelAsync, RxChannelConfig,
+        Channel, DynChannelAccess, PulseCode, Rx, RxChannelAsync, RxChannelConfig,
         RxChannelCreator, TxChannelAsync, TxChannelConfig, TxChannelCreator,
     },
 };
 use heapless::Vec;
 
-/// Selects IR TX/RX GPIO routing between Onboard IR (`TX=GPIO2, RX=GPIO1`) and
-/// the T-Embed CC1101 Grove/Header alternate pins (`GPIO43` / `GPIO44`).
-/// Note: `GPIO8`/`GPIO18` host the active system I2C0 bus (PMIC/Gauge/PN532) and stay reserved.
+/// Selects IR TX/RX routing between onboard components and the board's alternate pin pair.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IrPinMode {
     Onboard,
@@ -66,7 +65,7 @@ const IR_GLITCH_THRESHOLD_US: u16 = 100;
 #[cfg(target_arch = "xtensa")]
 const RMT_IR_CODES: usize = 96;
 
-/// Encodes one RMT pulse from an active-LOW IR demodulator (`GPIO1`: LOW = carrier mark `+`,
+/// Encodes one RMT pulse from an active-LOW IR demodulator (LOW = carrier mark `+`,
 /// HIGH = space `-`), rejecting `< 100 us` glitches and merging consecutive same-polarity pulses.
 pub fn push_active_low_pulse(out: &mut Vec<i32, MAX_IR_TIMINGS>, level_low: bool, len_us: u16) {
     if len_us < IR_GLITCH_THRESHOLD_US {
@@ -85,10 +84,10 @@ pub fn push_active_low_pulse(out: &mut Vec<i32, MAX_IR_TIMINGS>, level_low: bool
 
 #[cfg(target_arch = "xtensa")]
 pub struct IrTransceiver {
-    tx_onboard: GPIO2<'static>,
-    rx_onboard: GPIO1<'static>,
-    grove43: GPIO43<'static>,
-    grove44: GPIO44<'static>,
+    tx_onboard: IrTxPin,
+    rx_onboard: IrRxPin,
+    grove43: GrovePinA,
+    grove44: GrovePinB,
     pin_mode: IrPinMode,
     rx: Option<Channel<Async, DynChannelAccess<Rx>>>,
 }
@@ -108,13 +107,13 @@ impl IrTransceiver {
     }
 
     pub fn new(
-        mut tx_onboard: GPIO2<'static>,
-        mut rx_onboard: GPIO1<'static>,
-        mut grove43: GPIO43<'static>,
-        mut grove44: GPIO44<'static>,
-        rx_creator: ChannelCreator<Async, 4>,
+        mut tx_onboard: IrTxPin,
+        mut rx_onboard: IrRxPin,
+        mut grove43: GrovePinA,
+        mut grove44: GrovePinB,
+        rx_creator: IrRxChannel,
     ) -> Self {
-        // Park onboard IR TX LOW, and park Grove/nRF24 pins safely (GPIO44 HIGH = CS deassert, GPIO43 LOW = CE low).
+        // Park the IR emitter and alternate-pin users at safe idle levels.
         let _ = Output::new(tx_onboard.reborrow(), Level::Low, OutputConfig::default());
         let _ = Output::new(grove44.reborrow(), Level::High, OutputConfig::default());
         let _ = Output::new(grove43.reborrow(), Level::Low, OutputConfig::default());
@@ -134,8 +133,7 @@ impl IrTransceiver {
         }
     }
 
-    /// Cleanly re-attaches RMT RX (`CH4`) and TX routing between Onboard (`GPIO2`/`GPIO1`)
-    /// and Grove (`GPIO43`/`GPIO44`) without panicking.
+    /// Cleanly re-attaches RMT RX and TX routing after changing the selected pin mode.
     pub fn set_pin_mode(&mut self, mode: IrPinMode) {
         if self.pin_mode == mode && self.rx.is_some() {
             return;
@@ -143,7 +141,7 @@ impl IrTransceiver {
         self.reattach_rx(mode);
     }
 
-    /// Drops and re-attaches RMT RX (`CH4`) on the active pin mode after a cancelled receive.
+    /// Drops and re-attaches RMT RX on the active pin mode after a cancelled receive.
     pub fn reset_rx(&mut self) {
         self.reattach_rx(self.pin_mode);
     }
@@ -153,11 +151,19 @@ impl IrTransceiver {
         drop(self.rx.take());
 
         // Park unused pins safely before attaching new routing.
-        let _ = Output::new(self.tx_onboard.reborrow(), Level::Low, OutputConfig::default());
+        let _ = Output::new(
+            self.tx_onboard.reborrow(),
+            Level::Low,
+            OutputConfig::default(),
+        );
         match mode {
             IrPinMode::Onboard => {
-                // Restore T-Embed Plus nRF24 safe idle levels (CS=GPIO44 HIGH, CE=GPIO43 LOW).
-                let _ = Output::new(self.grove44.reborrow(), Level::High, OutputConfig::default());
+                // Restore the board's nRF24-safe idle levels.
+                let _ = Output::new(
+                    self.grove44.reborrow(),
+                    Level::High,
+                    OutputConfig::default(),
+                );
                 let _ = Output::new(self.grove43.reborrow(), Level::Low, OutputConfig::default());
             }
             IrPinMode::Grove4344 => {
@@ -169,7 +175,7 @@ impl IrTransceiver {
         }
 
         // SAFETY: `self.rx` was just dropped above, returning RMT CH4 blocks 4..=5 to Unconfigured.
-        let rx_creator = unsafe { ChannelCreator::<Async, 4>::steal() };
+        let rx_creator = unsafe { IrRxChannel::steal() };
         let cfg = Self::rx_config();
         let new_rx = match mode {
             IrPinMode::Onboard => rx_creator.configure_rx(self.rx_onboard.reborrow(), cfg),
@@ -181,7 +187,7 @@ impl IrTransceiver {
             self.pin_mode = mode;
         } else {
             // Fallback cleanly to Onboard if Grove RX attach ever returned an error.
-            let fallback = unsafe { ChannelCreator::<Async, 4>::steal() };
+            let fallback = unsafe { IrRxChannel::steal() };
             self.rx = fallback
                 .configure_rx(self.rx_onboard.reborrow(), cfg)
                 .ok()
@@ -192,10 +198,10 @@ impl IrTransceiver {
 
     pub async fn transmit_raw_with_ch0(
         &mut self,
-        tx_creator: ChannelCreator<Async, 0>,
+        tx_creator: LedTxChannel,
         freq_hz: u32,
         timings: &[i32],
-    ) -> (Result<(), esp_hal::rmt::Error>, ChannelCreator<Async, 0>) {
+    ) -> (Result<(), esp_hal::rmt::Error>, LedTxChannel) {
         let total_ticks = 80_000_000u32 / freq_hz.clamp(30_000, 56_000);
         let high = (total_ticks / 3) as u16;
         let low = (total_ticks - high as u32) as u16;
@@ -219,7 +225,7 @@ impl IrTransceiver {
             Ok(ch) => ch.degrade(),
             Err(e) => {
                 // SAFETY: `configure_tx` failed before claiming CH0; reclaim exclusive creator token.
-                return (Err(e), unsafe { ChannelCreator::<Async, 0>::steal() });
+                return (Err(e), unsafe { LedTxChannel::steal() });
             }
         };
 
@@ -266,7 +272,11 @@ impl IrTransceiver {
         // Ensure active IR emitter stays off when releasing RMT TX back to Ws2812Ring.
         match self.pin_mode {
             IrPinMode::Onboard => {
-                let _ = Output::new(self.tx_onboard.reborrow(), Level::Low, OutputConfig::default());
+                let _ = Output::new(
+                    self.tx_onboard.reborrow(),
+                    Level::Low,
+                    OutputConfig::default(),
+                );
             }
             IrPinMode::Grove4344 => {
                 let _ = Output::new(self.grove43.reborrow(), Level::Low, OutputConfig::default());
@@ -276,7 +286,7 @@ impl IrTransceiver {
             }
         }
         // SAFETY: `tx` was just dropped, returning CH0 blocks 0..4 to Unconfigured.
-        (res, unsafe { ChannelCreator::<Async, 0>::steal() })
+        (res, unsafe { LedTxChannel::steal() })
     }
 
     pub async fn capture_raw(&mut self, out: &mut Vec<i32, MAX_IR_TIMINGS>) -> usize {
@@ -357,7 +367,7 @@ mod tests {
             let tx_timings = encode_ir(&frame);
             let mut rx_captured: Vec<i32, MAX_IR_TIMINGS> = Vec::new();
             for &dur in &tx_timings {
-                // Simulate active-LOW receiver: TX carrier mark (+dur) pulls GPIO1 LOW
+                // Simulate active-LOW receiver behavior during transmit.
                 let gpio_low = dur > 0;
                 push_active_low_pulse(&mut rx_captured, gpio_low, dur.unsigned_abs() as u16);
             }

@@ -25,7 +25,6 @@ use {
         boards::board::{
             BOARD_INFO, BoardStartup, RmtChannels, init as init_board, initialize_board,
         },
-        hal::display::STRIP_BUF_BYTES,
         modules::{
             ir::rmt_ir::IrTransceiver,
             rf::{cc1101::Cc1101, rmt_subghz::RmtSubGhz},
@@ -35,7 +34,8 @@ use {
             bus::SLEEP_READY,
             power_ctl::{enter_deep_sleep_rtc, power_cut_immediate},
             staging::{
-                DASHBOARD_STATE, DISPLAY_STRIP_BUF, ESP_WIFI_CTRL, HP_EXECUTOR, SCRIPT_VM_STAGING,
+                DASHBOARD_STATE, DISPLAY_STRIP_BUF, DISPLAY_STRIP_BUF_BYTES, ESP_WIFI_CTRL,
+                HP_EXECUTOR, SCRIPT_VM_STAGING,
             },
         },
         tasks::{
@@ -191,7 +191,7 @@ async fn main(spawner: Spawner) {
         println!("[boot] spawn script_task failed: {:?}", e);
     }
 
-    let strip_buf = DISPLAY_STRIP_BUF.init([0u8; STRIP_BUF_BYTES]);
+    let strip_buf = DISPLAY_STRIP_BUF.init([0u8; DISPLAY_STRIP_BUF_BYTES]);
     let dash_state = DASHBOARD_STATE.init(DashboardState::new());
     if let Err(e) = spawner.spawn(ui_task(board.display, strip_buf, dash_state)) {
         println!("[boot] spawn ui_task failed: {:?}", e);

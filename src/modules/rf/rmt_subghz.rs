@@ -1,12 +1,13 @@
 #[cfg(target_arch = "xtensa")]
+use crate::boards::board::{Cc1101RxChannel, LedTxChannel, RfGdoPin};
+#[cfg(target_arch = "xtensa")]
 use embassy_time::{Duration, Timer};
 #[cfg(target_arch = "xtensa")]
 use esp_hal::{
     Async,
     gpio::{Flex, Level},
-    peripherals::GPIO3,
     rmt::{
-        Channel, ChannelCreator, DynChannelAccess, PulseCode, Rx, RxChannelAsync, RxChannelConfig,
+        Channel, DynChannelAccess, PulseCode, Rx, RxChannelAsync, RxChannelConfig,
         RxChannelCreator, TxChannelAsync, TxChannelConfig, TxChannelCreator,
     },
 };
@@ -99,7 +100,7 @@ pub fn encode_rmt_frames(timings: &[i32]) -> Vec<u32, 192> {
 
 #[cfg(target_arch = "xtensa")]
 pub struct RmtSubGhz {
-    gdo0_pin: GPIO3<'static>,
+    gdo0_pin: RfGdoPin,
     rx: Option<Channel<Async, DynChannelAccess<Rx>>>,
 }
 
@@ -108,19 +109,19 @@ unsafe impl Send for RmtSubGhz {}
 
 #[cfg(target_arch = "xtensa")]
 impl RmtSubGhz {
-    pub fn new(gdo0_pin: GPIO3<'static>, rx_creator: ChannelCreator<Async, 6>) -> Self {
+    pub fn new(gdo0_pin: RfGdoPin, rx_creator: Cc1101RxChannel) -> Self {
         let mut rf = Self { gdo0_pin, rx: None };
         rf.reattach_rx(rx_creator);
         rf
     }
 
-    pub fn release_rx(&mut self) -> Option<ChannelCreator<Async, 6>> {
+    pub fn release_rx(&mut self) -> Option<Cc1101RxChannel> {
         self.rx.take()?;
         // SAFETY: `self.rx` was just dropped, returning CH6 blocks 6..8 to Unconfigured.
-        Some(unsafe { ChannelCreator::<Async, 6>::steal() })
+        Some(unsafe { Cc1101RxChannel::steal() })
     }
 
-    pub fn reattach_rx(&mut self, rx_creator: ChannelCreator<Async, 6>) {
+    pub fn reattach_rx(&mut self, rx_creator: Cc1101RxChannel) {
         {
             let mut flex = Flex::new(self.gdo0_pin.reborrow());
             flex.set_output_enable(false);
@@ -164,10 +165,10 @@ impl RmtSubGhz {
 
     pub async fn transmit_with_ch0(
         &mut self,
-        tx_creator: ChannelCreator<Async, 0>,
+        tx_creator: LedTxChannel,
         timings: &[i32],
         repeats: u8,
-    ) -> (Result<(), esp_hal::rmt::Error>, ChannelCreator<Async, 0>) {
+    ) -> (Result<(), esp_hal::rmt::Error>, LedTxChannel) {
         let tx_cfg = TxChannelConfig::default()
             .with_clk_divider(80)
             .with_carrier_modulation(false)
@@ -179,7 +180,7 @@ impl RmtSubGhz {
             Ok(ch) => ch.degrade(),
             Err(e) => {
                 // SAFETY: `configure_tx` failed before claiming CH0; reclaim exclusive creator token.
-                return (Err(e), unsafe { ChannelCreator::<Async, 0>::steal() });
+                return (Err(e), unsafe { LedTxChannel::steal() });
             }
         };
 
@@ -206,7 +207,7 @@ impl RmtSubGhz {
         flex.set_output_enable(false);
         flex.set_input_enable(true);
         // SAFETY: `tx` was just dropped, returning CH0 blocks 0..4 to Unconfigured.
-        (res, unsafe { ChannelCreator::<Async, 0>::steal() })
+        (res, unsafe { LedTxChannel::steal() })
     }
 }
 

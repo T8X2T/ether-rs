@@ -1,7 +1,7 @@
 //! Static resource cells and cross-task staging buffers (zero heap allocation).
 
 use crate::{
-    hal::display::STRIP_BUF_BYTES,
+    boards::api::strip_buffer_bytes,
     modules::{
         ext::{gps::GpsFix, sensors::ExtSensorSnapshot},
         ir::rmt_ir::MAX_IR_TIMINGS,
@@ -28,6 +28,14 @@ use esp_hal_embassy::InterruptExecutor;
 use esp_wifi::EspWifiController;
 use heapless::Vec;
 use static_cell::StaticCell;
+
+pub const DISPLAY_STRIP_BUF_BYTES: usize =
+    strip_buffer_bytes::<crate::boards::board::ActiveDisplaySpec>();
+const _: () = assert!(
+    <crate::boards::board::ActiveDisplaySpec as crate::boards::api::DisplaySpec>::STRIP_LINES > 0
+        && <crate::boards::board::ActiveDisplaySpec as crate::boards::api::DisplaySpec>::STRIP_LINES
+            <= <crate::boards::board::ActiveDisplaySpec as crate::boards::api::DisplaySpec>::HEIGHT
+);
 
 /// Zero-Flash `.bss` staging slot backed by `StaticCell<Option<T>>` so large `Option<T>`
 /// buffers are placed in uninitialized `.bss` rather than Flash-initialized `.data`.
@@ -79,7 +87,7 @@ impl<T: 'static> StagingSlot<T> {
 
 pub static HP_EXECUTOR: StaticCell<InterruptExecutor<0>> = StaticCell::new();
 pub static ESP_WIFI_CTRL: StaticCell<EspWifiController<'static>> = StaticCell::new();
-pub static DISPLAY_STRIP_BUF: StaticCell<[u8; STRIP_BUF_BYTES]> = StaticCell::new();
+pub static DISPLAY_STRIP_BUF: StaticCell<[u8; DISPLAY_STRIP_BUF_BYTES]> = StaticCell::new();
 pub static DASHBOARD_STATE: StaticCell<DashboardState> = StaticCell::new();
 
 pub static DIR_PAGE_STAGING: StagingSlot<DirPage> = StagingSlot::new();
@@ -118,8 +126,8 @@ pub static EXT_SENSORS_STAGING: Mutex<CriticalSectionRawMutex, ExtSensorSnapshot
         ina_bus_mv: 0,
         ina_shunt_ma: 0,
         grove_gpio_valid: false,
-        gpio43_high: false,
-        gpio44_high: false,
+        grove_a_high: false,
+        grove_b_high: false,
     });
 pub static SCRIPT_SOURCE_STAGING: StagingSlot<ScriptSourceBuf> = StagingSlot::new();
 pub static SCRIPT_CANVAS_STAGING: StagingSlot<ScriptCanvas> = StagingSlot::new();

@@ -1,8 +1,11 @@
+#[cfg(target_arch = "xtensa")]
+use crate::hal::display::{DisplayPort, SCREEN_HEIGHT, SCREEN_WIDTH, STRIP_HEIGHT};
 use crate::hal::{
     display::{DisplayBrightness, ScreenRotation},
     led::{LedBrightness, LedColor},
 };
-use core::fmt::Write;
+#[cfg(target_arch = "xtensa")]
+use crate::modules::rf::protocols::somfy_cmd_name;
 use crate::modules::{
     audio::rtttl::BUILTIN_RTTTLS,
     ble::advert::BleScanTable,
@@ -17,8 +20,6 @@ use crate::modules::{
     },
     wifi::scan::WifiApTable,
 };
-#[cfg(target_arch = "xtensa")]
-use crate::modules::rf::protocols::somfy_cmd_name;
 use crate::storage::sd_browser::matches_ext;
 use crate::storage::{
     flipper_fs::{BootApp, FilePreview, KeymapLayout, ScreenTimeout, UiTheme},
@@ -31,8 +32,7 @@ use crate::storage::{
     flipper_fs::{format_viewer_hex_page, format_viewer_text_page},
     sd_browser::format_lfn_display,
 };
-#[cfg(target_arch = "xtensa")]
-use crate::hal::display::{SCREEN_HEIGHT, SCREEN_WIDTH, STRIP_HEIGHT, St7789};
+use core::fmt::Write;
 #[cfg(target_arch = "xtensa")]
 use embedded_graphics::{
     mono_font::{MonoTextStyle, ascii::FONT_6X10},
@@ -43,12 +43,12 @@ use embedded_graphics::{
 };
 use heapless::{Deque, String, Vec};
 
+#[cfg(target_arch = "xtensa")]
+use super::keyboard::{KEY_BKSP, KEY_OK, KEY_SHIFT, KEY_SPACE, KEY_SYM, QwertyKey};
 use super::{
     keyboard::{KeyboardPurpose, QwertyState},
     menu::{MenuAction, MenuId, MenuNavigator},
 };
-#[cfg(target_arch = "xtensa")]
-use super::keyboard::{KEY_BKSP, KEY_OK, KEY_SHIFT, KEY_SPACE, KEY_SYM, QwertyKey};
 
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -711,7 +711,11 @@ impl DashboardState {
                 self.dirty_body = true;
             }
             ActiveView::WifiScan => {
-                wrap_index(&mut self.wifi_selected, self.wifi_aps.as_slice().len(), delta);
+                wrap_index(
+                    &mut self.wifi_selected,
+                    self.wifi_aps.as_slice().len(),
+                    delta,
+                );
                 self.dirty_body = true;
             }
             ActiveView::SubGhzWaterfall => {
@@ -744,8 +748,7 @@ impl DashboardState {
                             let shift = (self.custom_tx_digit % 6) * 4;
                             let nib = ((self.custom_tx_payload >> shift) & 0x0F) as i32;
                             let next_nib = (nib + delta as i32).rem_euclid(16) as u32;
-                            self.custom_tx_payload = (self.custom_tx_payload
-                                & !(0x0Fu32 << shift))
+                            self.custom_tx_payload = (self.custom_tx_payload & !(0x0Fu32 << shift))
                                 | (next_nib << shift);
                         }
                         4 => {
@@ -762,7 +765,11 @@ impl DashboardState {
                 self.dirty_body = true;
             }
             ActiveView::BleLive { advert_mode: false } => {
-                wrap_index(&mut self.ble_selected, self.ble_devices.as_slice().len(), delta);
+                wrap_index(
+                    &mut self.ble_selected,
+                    self.ble_devices.as_slice().len(),
+                    delta,
+                );
                 self.dirty_body = true;
             }
             _ => {}
@@ -1199,7 +1206,11 @@ impl DashboardState {
                 Some(entry.action)
             }
             MenuAction::ConfigVolume => {
-                self.volume = if self.volume >= 100 { 0 } else { (self.volume + 10).min(100) };
+                self.volume = if self.volume >= 100 {
+                    0
+                } else {
+                    (self.volume + 10).min(100)
+                };
                 self.dirty_body = true;
                 Some(entry.action)
             }
@@ -1222,12 +1233,7 @@ impl DashboardState {
         }
     }
 
-    pub fn enter_file_browser(
-        &mut self,
-        folder: EtherFolder,
-        path: &str,
-        title: &'static str,
-    ) {
+    pub fn enter_file_browser(&mut self, folder: EtherFolder, path: &str, title: &'static str) {
         self.active_view = ActiveView::FileBrowser(folder);
         self.active_title = title;
         self.dir_path.clear();
@@ -1541,12 +1547,25 @@ impl DashboardState {
         match self.custom_tx_proto {
             CustomTxProtocol::RawOok => (None, (self.custom_tx_payload & 0xFFFF) as u16),
             CustomTxProtocol::Princeton24 => {
-                let key = ((self.custom_tx_payload & 0x00FF_FFF0) | (self.custom_tx_btn as u32 & 0x0F)) as u64;
-                (Some(DecodedSubGhz::fixed(SubGhzProtocol::Princeton, key, 24, 350)), 0)
+                let key = ((self.custom_tx_payload & 0x00FF_FFF0)
+                    | (self.custom_tx_btn as u32 & 0x0F)) as u64;
+                (
+                    Some(DecodedSubGhz::fixed(
+                        SubGhzProtocol::Princeton,
+                        key,
+                        24,
+                        350,
+                    )),
+                    0,
+                )
             }
             CustomTxProtocol::NiceFlo12 => {
-                let key = ((self.custom_tx_payload & 0x0FF0) | (self.custom_tx_btn as u32 & 0x0F)) as u64;
-                (Some(DecodedSubGhz::fixed(SubGhzProtocol::NiceFlo, key, 12, 700)), 0)
+                let key =
+                    ((self.custom_tx_payload & 0x0FF0) | (self.custom_tx_btn as u32 & 0x0F)) as u64;
+                (
+                    Some(DecodedSubGhz::fixed(SubGhzProtocol::NiceFlo, key, 12, 700)),
+                    0,
+                )
             }
             CustomTxProtocol::SomfyRts => {
                 let cnt = self.custom_tx_cnt;
@@ -1621,9 +1640,7 @@ impl DashboardState {
         }
         if matches!(
             self.active_view,
-            ActiveView::FilePreview
-                | ActiveView::FileActions
-                | ActiveView::ConfirmDelete
+            ActiveView::FilePreview | ActiveView::FileActions | ActiveView::ConfirmDelete
         ) {
             let folder = self.dir_page.folder;
             self.active_view = ActiveView::FileBrowser(folder);
@@ -1657,7 +1674,7 @@ impl DashboardState {
     }
 
     #[cfg(target_arch = "xtensa")]
-    pub async fn render_dirty(&mut self, display: &mut St7789) {
+    pub async fn render_dirty(&mut self, display: &mut impl DisplayPort) {
         let bg = Rgb565::BLACK;
         let y_start = if self.dirty_status { 0 } else { 20 };
         let y_end = if self.dirty_body {
@@ -1711,7 +1728,7 @@ impl DashboardState {
     #[cfg(target_arch = "xtensa")]
     fn draw_frame(
         &self,
-        display: &mut St7789,
+        display: &mut impl DisplayPort,
         strip_y: u16,
         waterfall: Option<&crate::modules::rf::waterfall::PsramWaterfall>,
         nfc_dump: Option<&crate::modules::nfc::protocols::NfcDump>,
@@ -1757,7 +1774,11 @@ impl DashboardState {
             let v_whole = self.battery_mv / 1000;
             let v_frac = (self.battery_mv % 1000) / 10;
             let bolt = if self.battery_charging { "+" } else { "" };
-            let _ = write!(bat, "{}{}% {}.{:02}V", bolt, self.battery_soc, v_whole, v_frac);
+            let _ = write!(
+                bat,
+                "{}{}% {}.{:02}V",
+                bolt, self.battery_soc, v_whole, v_frac
+            );
             let bat_style = if self.battery_charging {
                 text_chg
             } else {
@@ -1793,14 +1814,14 @@ impl DashboardState {
                         let _ = rect
                             .into_styled(PrimitiveStyle::with_fill(pri))
                             .draw(display);
-                        let _ = Text::new(entry.label, Point::new(16, y + 14), text_sel)
-                            .draw(display);
+                        let _ =
+                            Text::new(entry.label, Point::new(16, y + 14), text_sel).draw(display);
                     } else {
                         let _ = rect
                             .into_styled(PrimitiveStyle::with_stroke(dim, 1))
                             .draw(display);
-                        let _ = Text::new(entry.label, Point::new(16, y + 14), text_sec)
-                            .draw(display);
+                        let _ =
+                            Text::new(entry.label, Point::new(16, y + 14), text_sec).draw(display);
                     }
                     if matches!(
                         entry.action,
@@ -1840,7 +1861,8 @@ impl DashboardState {
                             }
                             MenuAction::SubGhzCycleFreq => {
                                 let mhz_int = self.freq_mhz as u32;
-                                let mhz_frac = ((self.freq_mhz - mhz_int as f64) * 100.0 + 0.5) as u32;
+                                let mhz_frac =
+                                    ((self.freq_mhz - mhz_int as f64) * 100.0 + 0.5) as u32;
                                 let _ = write!(badge, "{}.{:02}M", mhz_int, mhz_frac);
                             }
                             MenuAction::WifiToggleHopMode => {
@@ -1964,12 +1986,13 @@ impl DashboardState {
                 let mut hdr: String<40> = String::new();
                 let mhz_int = peak_mhz as u32;
                 let mhz_frac = ((peak_mhz - mhz_int as f64) * 100.0 + 0.5) as u32;
-                let peak_style =
-                    if self.analyzer_peak_dbm > crate::modules::rf::cc1101::PEAK_RSSI_THRESHOLD_DBM {
-                        text_warn
-                    } else {
-                        text_pri
-                    };
+                let peak_style = if self.analyzer_peak_dbm
+                    > crate::modules::rf::cc1101::PEAK_RSSI_THRESHOLD_DBM
+                {
+                    text_warn
+                } else {
+                    text_pri
+                };
                 let _ = write!(
                     hdr,
                     "Peak: {}.{:02} MHz ({} dBm)",
@@ -2059,9 +2082,10 @@ impl DashboardState {
                     .into_styled(PrimitiveStyle::with_stroke(sec, 1))
                     .draw(display);
                     let pk_x = (self.waterfall_peak_bin as i32) * 5 + 2;
-                    let _ = Rectangle::new(Point::new(pk_x - 1, WF_TOP as i32 - 2), Size::new(3, 2))
-                        .into_styled(PrimitiveStyle::with_fill(warn))
-                        .draw(display);
+                    let _ =
+                        Rectangle::new(Point::new(pk_x - 1, WF_TOP as i32 - 2), Size::new(3, 2))
+                            .into_styled(PrimitiveStyle::with_fill(warn))
+                            .draw(display);
                 } else {
                     let _ = Text::new(
                         "PSRAM unavailable - Waterfall disabled",
@@ -2153,17 +2177,29 @@ impl DashboardState {
                     let _ = write!(l2, "Addr: 0x{:04X}  Cmd: 0x{:02X}", ir.address, ir.command);
                     let _ = Text::new(&l1, Point::new(14, 52), text_pri).draw(display);
                     let _ = Text::new(&l2, Point::new(14, 74), text_sec).draw(display);
-                    let _ = Text::new("[SEL: Replay  HOLD: Save .ir]", Point::new(14, 118), text_sec)
-                        .draw(display);
+                    let _ = Text::new(
+                        "[SEL: Replay  HOLD: Save .ir]",
+                        Point::new(14, 118),
+                        text_sec,
+                    )
+                    .draw(display);
                 } else if self.ir_raw_pulses > 0 {
                     let mut l1: String<40> = String::new();
                     let _ = write!(l1, "RAW IR: {} pulses captured", self.ir_raw_pulses);
                     let _ = Text::new(&l1, Point::new(14, 54), text_chg).draw(display);
-                    let _ = Text::new("[SEL: Replay  HOLD: Save .ir]", Point::new(14, 118), text_sec)
-                        .draw(display);
+                    let _ = Text::new(
+                        "[SEL: Replay  HOLD: Save .ir]",
+                        Point::new(14, 118),
+                        text_sec,
+                    )
+                    .draw(display);
                 } else {
                     let mut wait_lbl: String<40> = String::new();
-                    let _ = write!(wait_lbl, "Listening IR ({})...", self.ir_pin_mode.short_pins());
+                    let _ = write!(
+                        wait_lbl,
+                        "Listening IR ({})...",
+                        self.ir_pin_mode.short_pins()
+                    );
                     let _ = Text::new(&wait_lbl, Point::new(14, 60), text_pri).draw(display);
                 }
             }
@@ -2300,7 +2336,12 @@ impl DashboardState {
                             if let Some(atc) = emv.atc {
                                 let _ = write!(l3, "Exp: {}  ATC: {:04X}", exp_str.as_str(), atc);
                             } else {
-                                let _ = write!(l3, "Exp: {}  SAK: {:02X}", exp_str.as_str(), self.last_nfc_sak);
+                                let _ = write!(
+                                    l3,
+                                    "Exp: {}  SAK: {:02X}",
+                                    exp_str.as_str(),
+                                    self.last_nfc_sak
+                                );
                             }
                             if !emv.cardholder.is_empty() {
                                 let _ = write!(l4, "Name: {}", emv.cardholder.as_str());
@@ -2308,7 +2349,11 @@ impl DashboardState {
                                 let _ = write!(
                                     l4,
                                     "PAN Mode: {}  [ENC:Toggle]",
-                                    if self.nfc_emv_mask_pan { "MASKED" } else { "FULL" }
+                                    if self.nfc_emv_mask_pan {
+                                        "MASKED"
+                                    } else {
+                                        "FULL"
+                                    }
                                 );
                             }
                         } else {
@@ -2381,7 +2426,11 @@ impl DashboardState {
                                 self.last_nfc_sak,
                                 ats_len
                             );
-                            let _ = write!(l4, "Dump: {} blks / {} pgs", self.nfc_blocks, self.nfc_pages);
+                            let _ = write!(
+                                l4,
+                                "Dump: {} blks / {} pgs",
+                                self.nfc_blocks, self.nfc_pages
+                            );
                         }
                         let _ = Text::new(&l1, Point::new(10, 56), text_pri).draw(display);
                         let _ = Text::new(&l2, Point::new(10, 74), text_sec).draw(display);
@@ -2415,7 +2464,13 @@ impl DashboardState {
                     } else {
                         dump.device_type.flipper_name()
                     };
-                    let _ = write!(hdr, "{} ({}b/{}p)", tag_label, dump.blocks.len(), dump.pages.len());
+                    let _ = write!(
+                        hdr,
+                        "{} ({}b/{}p)",
+                        tag_label,
+                        dump.blocks.len(),
+                        dump.pages.len()
+                    );
                     let _ = Text::new(&hdr, Point::new(6, 33), text_pri).draw(display);
 
                     let mut meta: String<52> = String::new();
@@ -2423,19 +2478,16 @@ impl DashboardState {
                     for &b in dump.uid.iter().take(7) {
                         let _ = write!(meta, "{:02X}", b);
                     }
-                    let _ = write!(
-                        meta,
-                        " SAK:{:02X} ATS:{}B",
-                        dump.sak,
-                        dump.ats.len()
-                    );
+                    let _ = write!(meta, " SAK:{:02X} ATS:{}B", dump.sak, dump.ats.len());
                     let _ = Text::new(&meta, Point::new(6, 45), text_sec).draw(display);
 
                     const VIS_ROWS: usize = 6;
                     if !dump.blocks.is_empty() {
                         // 2 rows (8 bytes each) per 16-byte MIFARE block
                         let total_rows = dump.blocks.len() * 2;
-                        let start = self.nfc_inspect_offset.min(total_rows.saturating_sub(VIS_ROWS));
+                        let start = self
+                            .nfc_inspect_offset
+                            .min(total_rows.saturating_sub(VIS_ROWS));
                         for i in 0..VIS_ROWS {
                             let row = start + i;
                             if row >= total_rows {
@@ -2445,30 +2497,33 @@ impl DashboardState {
                             let half = row % 2;
                             let slice = &dump.blocks[blk_i][half * 8..(half + 1) * 8];
                             let mut line: String<52> = String::new();
-                            let _ = write!(
-                                line,
-                                "{:03}{}:",
-                                blk_i,
-                                if half == 0 { 'a' } else { 'b' }
-                            );
+                            let _ =
+                                write!(line, "{:03}{}:", blk_i, if half == 0 { 'a' } else { 'b' });
                             for &b in slice {
                                 let _ = write!(line, " {:02X}", b);
                             }
                             let _ = line.push_str(" |");
                             for &b in slice {
-                                let ch = if (0x20..=0x7E).contains(&b) { b as char } else { '.' };
+                                let ch = if (0x20..=0x7E).contains(&b) {
+                                    b as char
+                                } else {
+                                    '.'
+                                };
                                 let _ = line.push(ch);
                             }
                             let y = 60 + (i as i32) * 15;
-                            let is_trailer = !crate::modules::nfc::protocols::is_writable_mifare_block(
-                                blk_i as u8,
-                            );
+                            let is_trailer =
+                                !crate::modules::nfc::protocols::is_writable_mifare_block(
+                                    blk_i as u8,
+                                );
                             let style = if is_trailer { text_chg } else { text_sec };
                             let _ = Text::new(&line, Point::new(6, y), style).draw(display);
                         }
                     } else if !dump.pages.is_empty() {
                         let total_rows = dump.pages.len();
-                        let start = self.nfc_inspect_offset.min(total_rows.saturating_sub(VIS_ROWS));
+                        let start = self
+                            .nfc_inspect_offset
+                            .min(total_rows.saturating_sub(VIS_ROWS));
                         let is_srix = dump.device_type == NfcDeviceType::Srix4k;
                         let is_amiibo = dump.amiibo_info().is_some();
                         for i in 0..VIS_ROWS {
@@ -2485,7 +2540,11 @@ impl DashboardState {
                                 pfx, pg_i, pg[0], pg[1], pg[2], pg[3]
                             );
                             for &b in &pg {
-                                let ch = if (0x20..=0x7E).contains(&b) { b as char } else { '.' };
+                                let ch = if (0x20..=0x7E).contains(&b) {
+                                    b as char
+                                } else {
+                                    '.'
+                                };
                                 let _ = line.push(ch);
                             }
                             let note = if is_srix {
@@ -2604,8 +2663,12 @@ impl DashboardState {
                         let _ = Text::new(&line, Point::new(12, y), st).draw(display);
                     }
                 }
-                let _ = Text::new("[ENC: Scroll  SEL: Detail  BACK: Stop]", Point::new(10, 152), text_sec)
-                    .draw(display);
+                let _ = Text::new(
+                    "[ENC: Scroll  SEL: Detail  BACK: Stop]",
+                    Point::new(10, 152),
+                    text_sec,
+                )
+                .draw(display);
             }
             ActiveView::WifiWebUi => {
                 let status_str = if self.webui_running {
@@ -2613,7 +2676,11 @@ impl DashboardState {
                 } else {
                     "STARTING..."
                 };
-                let status_style = if self.webui_running { text_pri } else { text_sec };
+                let status_style = if self.webui_running {
+                    text_pri
+                } else {
+                    text_sec
+                };
                 let ap_cfg = crate::modules::wifi::webui::get_ap_config();
                 let auth_tok = crate::modules::wifi::webui::format_auth_token();
                 let mut l1: String<48> = String::new();
@@ -2634,8 +2701,12 @@ impl DashboardState {
                 let _ = Text::new(&l2, Point::new(14, 70), text_sec).draw(display);
                 let _ = Text::new(&l3, Point::new(14, 94), text_chg).draw(display);
                 let _ = Text::new(&l4, Point::new(14, 118), text_sec).draw(display);
-                let _ = Text::new("[SEL: Edit AP  BACK: Stop SoftAP]", Point::new(14, 152), text_sec)
-                    .draw(display);
+                let _ = Text::new(
+                    "[SEL: Edit AP  BACK: Stop SoftAP]",
+                    Point::new(14, 152),
+                    text_sec,
+                )
+                .draw(display);
             }
             ActiveView::WifiAttack => {
                 let mut l1: String<48> = String::new();
@@ -2712,16 +2783,16 @@ impl DashboardState {
                         ap.bssid[4],
                         ap.bssid[5]
                     );
-                    let _ = write!(
-                        l3,
-                        "Ch   : {}   RSSI: {} dBm",
-                        ap.channel, ap.rssi
-                    );
+                    let _ = write!(l3, "Ch   : {}   RSSI: {} dBm", ap.channel, ap.rssi);
                     let _ = write!(
                         l4,
                         "Auth : {}   Type: {}",
                         ap.auth.as_str(),
-                        if ap.is_probe_resp { "ProbeRsp" } else { "Beacon" }
+                        if ap.is_probe_resp {
+                            "ProbeRsp"
+                        } else {
+                            "Beacon"
+                        }
                     );
                     let _ = Text::new(&l1, Point::new(12, 44), text_pri).draw(display);
                     let _ = Text::new(&l2, Point::new(12, 68), text_sec).draw(display);
@@ -2800,8 +2871,12 @@ impl DashboardState {
                             let _ = Text::new(&line, Point::new(12, y), st).draw(display);
                         }
                     }
-                    let _ = Text::new("[ENC: Scroll  SEL: Detail  BACK: Stop]", Point::new(10, 152), text_sec)
-                        .draw(display);
+                    let _ = Text::new(
+                        "[ENC: Scroll  SEL: Detail  BACK: Stop]",
+                        Point::new(10, 152),
+                        text_sec,
+                    )
+                    .draw(display);
                 }
             }
             ActiveView::BleDetail => {
@@ -2879,11 +2954,20 @@ impl DashboardState {
                 let mut l1: String<48> = String::new();
                 let mut l2: String<40> = String::new();
                 let mut l3: String<40> = String::new();
-                let _ = write!(l1, "Script: {} [{}]", self.ducky_script_name, self.keymap.label());
+                let _ = write!(
+                    l1,
+                    "Script: {} [{}]",
+                    self.ducky_script_name,
+                    self.keymap.label()
+                );
                 let _ = write!(
                     l2,
                     "State : {}",
-                    if self.ducky_running { "RUNNING" } else { "DONE / IDLE" }
+                    if self.ducky_running {
+                        "RUNNING"
+                    } else {
+                        "DONE / IDLE"
+                    }
                 );
                 let _ = write!(
                     l3,
@@ -3107,8 +3191,12 @@ impl DashboardState {
                     };
                     let _ = Text::new(act.label(), Point::new(16, y), st).draw(display);
                 }
-                let _ = Text::new("[ENC: Pick  SEL: Run  BACK: Cancel]", Point::new(10, 152), text_sec)
-                    .draw(display);
+                let _ = Text::new(
+                    "[ENC: Pick  SEL: Run  BACK: Cancel]",
+                    Point::new(10, 152),
+                    text_sec,
+                )
+                .draw(display);
             }
             ActiveView::FileViewer => {
                 if let Some(win) = viewer_win {
@@ -3155,8 +3243,8 @@ impl DashboardState {
                 let mut msg: String<52> = String::new();
                 let _ = write!(msg, "Delete {}?", self.file_action_target);
                 let _ = Text::new(&msg, Point::new(14, 48), text_warn).draw(display);
-                let _ = Text::new("This cannot be undone.", Point::new(14, 68), text_sec)
-                    .draw(display);
+                let _ =
+                    Text::new("This cannot be undone.", Point::new(14, 68), text_sec).draw(display);
 
                 let cancel_rect = Rectangle::new(Point::new(24, 92), Size::new(120, 24));
                 let del_rect = Rectangle::new(Point::new(172, 92), Size::new(120, 24));
@@ -3179,17 +3267,21 @@ impl DashboardState {
                         .draw(display);
                     let _ = Text::new("DELETE", Point::new(212, 108), text_sel).draw(display);
                 }
-                let _ = Text::new("[ENC: Toggle  SEL: Confirm  BACK: Cancel]", Point::new(10, 150), text_sec)
-                    .draw(display);
+                let _ = Text::new(
+                    "[ENC: Toggle  SEL: Confirm  BACK: Cancel]",
+                    Point::new(10, 150),
+                    text_sec,
+                )
+                .draw(display);
             }
             ActiveView::AudioPlayer => {
-                let wave_lbl = if self.audio_sine_wave { "Sine" } else { "Square" };
+                let wave_lbl = if self.audio_sine_wave {
+                    "Sine"
+                } else {
+                    "Square"
+                };
                 let mut hdr: String<48> = String::new();
-                let _ = write!(
-                    hdr,
-                    "I2S Speaker (Vol:{}%  Wave:{})",
-                    self.volume, wave_lbl
-                );
+                let _ = write!(hdr, "I2S Speaker (Vol:{}%  Wave:{})", self.volume, wave_lbl);
                 let _ = Text::new(&hdr, Point::new(10, 35), text_pri).draw(display);
 
                 let total_items = BUILTIN_RTTTLS.len() + 2;
@@ -3256,9 +3348,10 @@ impl DashboardState {
                         .into_styled(PrimitiveStyle::with_fill(pri))
                         .draw(display);
                     if fill_w > 220 {
-                        let _ = Rectangle::new(Point::new(14 + 220, 88), Size::new(fill_w - 220, 14))
-                            .into_styled(PrimitiveStyle::with_fill(warn))
-                            .draw(display);
+                        let _ =
+                            Rectangle::new(Point::new(14 + 220, 88), Size::new(fill_w - 220, 14))
+                                .into_styled(PrimitiveStyle::with_fill(warn))
+                                .draw(display);
                     }
                 }
                 let _ = Text::new(
@@ -3426,8 +3519,8 @@ impl DashboardState {
                     } else {
                         for (i, line) in self.file_preview.lines.iter().take(4).enumerate() {
                             let y = 62 + (i as i32 * 20);
-                            let _ = Text::new(line.as_str(), Point::new(10, y), text_sec)
-                                .draw(display);
+                            let _ =
+                                Text::new(line.as_str(), Point::new(10, y), text_sec).draw(display);
                         }
                     }
                     let footer = if matches_ext(self.file_preview.name.as_str(), "SUB") {
@@ -3462,12 +3555,24 @@ impl DashboardState {
                 }
                 let st = if self.sd_mounted { text_pri } else { text_warn };
                 let _ = Text::new(&status, Point::new(12, 46), st).draw(display);
-                let _ = Text::new("Bus       : SPI2 SCK=11 MISO=10", Point::new(12, 68), text_sec)
-                    .draw(display);
-                let _ = Text::new("CS Pin    : GPIO13 (TFT=41 CC=12)", Point::new(12, 90), text_sec)
-                    .draw(display);
-                let _ = Text::new("Root Dirs : /ether/{subghz,ir,nfc,scripts}", Point::new(12, 112), text_sec)
-                    .draw(display);
+                let _ = Text::new(
+                    "Bus       : SPI2 SCK=11 MISO=10",
+                    Point::new(12, 68),
+                    text_sec,
+                )
+                .draw(display);
+                let _ = Text::new(
+                    "CS Pin    : GPIO13 (TFT=41 CC=12)",
+                    Point::new(12, 90),
+                    text_sec,
+                )
+                .draw(display);
+                let _ = Text::new(
+                    "Root Dirs : /ether/{subghz,ir,nfc,scripts}",
+                    Point::new(12, 112),
+                    text_sec,
+                )
+                .draw(display);
                 let _ = Text::new("[SEL: Remount  BACK: Menu]", Point::new(12, 146), text_chg)
                     .draw(display);
             }
@@ -3489,8 +3594,12 @@ impl DashboardState {
                 let _ = Text::new(chg_str, Point::new(14, 114), text_chg).draw(display);
             }
             ActiveView::DeviceInfo => {
-                let _ = Text::new("Board : LilyGO T-Embed CC1101", Point::new(14, 42), text_pri)
-                    .draw(display);
+                let _ = Text::new(
+                    "Board : LilyGO T-Embed CC1101",
+                    Point::new(14, 42),
+                    text_pri,
+                )
+                .draw(display);
                 let mut ui_line: String<48> = String::new();
                 let _ = write!(
                     ui_line,
@@ -3516,8 +3625,12 @@ impl DashboardState {
                     self.last_input_label, self.encoder_ticks
                 );
                 let _ = Text::new(&io_line, Point::new(14, 108), text_chg).draw(display);
-                let _ = Text::new("Power : GPIO15 HOLD | GPIO6 Sleep", Point::new(14, 132), text_sec)
-                    .draw(display);
+                let _ = Text::new(
+                    "Power : GPIO15 HOLD | GPIO6 Sleep",
+                    Point::new(14, 132),
+                    text_sec,
+                )
+                .draw(display);
             }
             ActiveView::Nrf24Scanner
             | ActiveView::Nrf24Sniffer
@@ -3528,7 +3641,7 @@ impl DashboardState {
     }
 
     #[cfg(target_arch = "xtensa")]
-    async fn draw_ext_frame(&self, display: &mut St7789, strip_y: u16) {
+    async fn draw_ext_frame(&self, display: &mut impl DisplayPort, strip_y: u16) {
         self.draw_frame(display, strip_y, None, None, None);
 
         let ((pr, pg, pb), (dr, dg, db), (ar, ag, ab)) = self.theme.palette_rgb565();
@@ -3548,8 +3661,12 @@ impl DashboardState {
                 if self.nrf24_detected == Some(false) {
                     let _ = Text::new("nRF24 NOT DETECTED", Point::new(16, 56), text_warn)
                         .draw(display);
-                    let _ = Text::new("Check CS=GPIO44 CE=GPIO43 SPI2", Point::new(16, 80), text_sec)
-                        .draw(display);
+                    let _ = Text::new(
+                        "Check board nRF24 pins and SPI",
+                        Point::new(16, 80),
+                        text_sec,
+                    )
+                    .draw(display);
                     let _ = Text::new("Ensure IR Pins = Onboard", Point::new(16, 102), text_chg)
                         .draw(display);
                     let _ = Text::new("[BACK: Menu]", Point::new(16, 148), text_sec).draw(display);
@@ -3586,17 +3703,29 @@ impl DashboardState {
                             .draw(display);
                     }
                 }
-                let _ = Text::new("2400      2440      2480     2525MHz", Point::new(34, 148), text_sec)
-                    .draw(display);
-                let _ = Text::new("[BACK: Stop & Park CS44/CE43]", Point::new(34, 162), text_chg)
-                    .draw(display);
+                let _ = Text::new(
+                    "2400      2440      2480     2525MHz",
+                    Point::new(34, 148),
+                    text_sec,
+                )
+                .draw(display);
+                let _ = Text::new(
+                    "[BACK: Stop & Park CS44/CE43]",
+                    Point::new(34, 162),
+                    text_chg,
+                )
+                .draw(display);
             }
             ActiveView::Nrf24Sniffer => {
                 if self.nrf24_detected == Some(false) {
                     let _ = Text::new("nRF24 NOT DETECTED", Point::new(16, 56), text_warn)
                         .draw(display);
-                    let _ = Text::new("Check CS=GPIO44 CE=GPIO43 SPI2", Point::new(16, 80), text_sec)
-                        .draw(display);
+                    let _ = Text::new(
+                        "Check board nRF24 pins and SPI",
+                        Point::new(16, 80),
+                        text_sec,
+                    )
+                    .draw(display);
                     let _ = Text::new("[BACK: Menu]", Point::new(16, 148), text_sec).draw(display);
                     return;
                 }
@@ -3612,8 +3741,12 @@ impl DashboardState {
 
                 let tbl = crate::sys::staging::NRF24_SNIFF_STAGING.lock().await;
                 if tbl.items.is_empty() {
-                    let _ = Text::new("Listening passive 2.4G ESB...", Point::new(12, 74), text_sec)
-                        .draw(display);
+                    let _ = Text::new(
+                        "Listening passive 2.4G ESB...",
+                        Point::new(12, 74),
+                        text_sec,
+                    )
+                    .draw(display);
                 } else {
                     for (i, dev) in tbl.items.iter().take(5).enumerate() {
                         let y = 54 + (i as i32) * 19;
@@ -3738,19 +3871,42 @@ impl DashboardState {
                 if s.grove_gpio_valid {
                     let _ = write!(
                         l4,
-                        "Grove GPIO: P43={}  P44={}  (I2C:8/18)",
-                        if s.gpio43_high { "HIGH" } else { "LOW" },
-                        if s.gpio44_high { "HIGH" } else { "LOW" }
+                        "Grove GPIO: A={}  B={}",
+                        if s.grove_a_high { "HIGH" } else { "LOW" },
+                        if s.grove_b_high { "HIGH" } else { "LOW" }
                     );
                 } else {
                     let _ = l4.push_str("Grove GPIO: Reserved (IR Grove active)");
                 }
-                let _ = Text::new(&l1, Point::new(8, 42), if s.has_bme280 || s.has_bmp280 { text_pri } else { text_sec }).draw(display);
-                let _ = Text::new(&l2, Point::new(8, 66), if s.has_bh1750 { text_pri } else { text_sec }).draw(display);
-                let _ = Text::new(&l3, Point::new(8, 90), if s.has_ina219 { text_pri } else { text_sec }).draw(display);
+                let _ = Text::new(
+                    &l1,
+                    Point::new(8, 42),
+                    if s.has_bme280 || s.has_bmp280 {
+                        text_pri
+                    } else {
+                        text_sec
+                    },
+                )
+                .draw(display);
+                let _ = Text::new(
+                    &l2,
+                    Point::new(8, 66),
+                    if s.has_bh1750 { text_pri } else { text_sec },
+                )
+                .draw(display);
+                let _ = Text::new(
+                    &l3,
+                    Point::new(8, 90),
+                    if s.has_ina219 { text_pri } else { text_sec },
+                )
+                .draw(display);
                 let _ = Text::new(&l4, Point::new(8, 116), text_chg).draw(display);
-                let _ = Text::new("[I2C0 Auto-Probe 1Hz   BACK: Menu]", Point::new(8, 152), text_sec)
-                    .draw(display);
+                let _ = Text::new(
+                    "[I2C0 Auto-Probe 1Hz   BACK: Menu]",
+                    Point::new(8, 152),
+                    text_sec,
+                )
+                .draw(display);
             }
             ActiveView::ScriptRunner => {
                 let slot = crate::sys::staging::SCRIPT_CANVAS_STAGING.lock().await;
@@ -3802,8 +3958,8 @@ impl DashboardState {
                     };
                     let _ = Text::new(footer, Point::new(8, 162), text_chg).draw(display);
                 } else {
-                    let _ = Text::new("Loading script...", Point::new(12, 64), text_sec)
-                        .draw(display);
+                    let _ =
+                        Text::new("Loading script...", Point::new(12, 64), text_sec).draw(display);
                 }
             }
             _ => {}
@@ -3877,7 +4033,10 @@ mod tests {
         assert_eq!(dash.nav.current, MenuId::Files);
 
         assert_eq!(dash.select(), Some(MenuAction::FilesRoot));
-        assert_eq!(dash.active_view, ActiveView::FileBrowser(EtherFolder::SubGhz));
+        assert_eq!(
+            dash.active_view,
+            ActiveView::FileBrowser(EtherFolder::SubGhz)
+        );
         assert_eq!(dash.dir_path.as_str(), "/");
 
         let mut root_entries = Vec::new();
@@ -3908,7 +4067,10 @@ mod tests {
             overflow: false,
         });
         dash.move_selection(1);
-        assert_eq!(dash.selected_dir_entry().unwrap().name.as_str(), "CAP001.SUB");
+        assert_eq!(
+            dash.selected_dir_entry().unwrap().name.as_str(),
+            "CAP001.SUB"
+        );
 
         let preview = build_preview_from_text(
             EtherFolder::SubGhz,
@@ -3919,12 +4081,18 @@ mod tests {
         dash.set_file_preview(preview);
         assert_eq!(dash.active_view, ActiveView::FilePreview);
         assert!(dash.back());
-        assert_eq!(dash.active_view, ActiveView::FileBrowser(EtherFolder::SubGhz));
+        assert_eq!(
+            dash.active_view,
+            ActiveView::FileBrowser(EtherFolder::SubGhz)
+        );
         assert_eq!(dash.dir_path.as_str(), "/ether");
 
         assert!(dash.back());
         assert_eq!(dash.dir_path.as_str(), "/");
-        assert_eq!(dash.active_view, ActiveView::FileBrowser(EtherFolder::SubGhz));
+        assert_eq!(
+            dash.active_view,
+            ActiveView::FileBrowser(EtherFolder::SubGhz)
+        );
 
         assert!(dash.back());
         assert_eq!(dash.active_view, ActiveView::Menu);
@@ -4064,7 +4232,10 @@ mod tests {
 
         dash.move_selection(1);
         assert_eq!(dash.select(), Some(MenuAction::IrSaved));
-        assert_eq!(dash.active_view, ActiveView::FileBrowser(EtherFolder::Infrared));
+        assert_eq!(
+            dash.active_view,
+            ActiveView::FileBrowser(EtherFolder::Infrared)
+        );
         assert_eq!(dash.dir_path.as_str(), "/ether/infrared");
         assert!(dash.back());
         assert_eq!(dash.dir_path.as_str(), "/ether");
@@ -4184,14 +4355,20 @@ mod tests {
         dash.toggle_viewer_mode();
         assert!(dash.viewer_hex_mode);
         assert!(dash.back());
-        assert_eq!(dash.active_view, ActiveView::FileBrowser(EtherFolder::SubGhz));
+        assert_eq!(
+            dash.active_view,
+            ActiveView::FileBrowser(EtherFolder::SubGhz)
+        );
 
         dash.open_confirm_delete();
         assert!(!dash.confirm_delete_yes);
         dash.move_selection(1);
         assert!(dash.confirm_delete_yes);
         assert!(dash.back());
-        assert_eq!(dash.active_view, ActiveView::FileBrowser(EtherFolder::SubGhz));
+        assert_eq!(
+            dash.active_view,
+            ActiveView::FileBrowser(EtherFolder::SubGhz)
+        );
 
         dash.open_qwerty(
             KeyboardPurpose::Mkdir,
@@ -4216,7 +4393,10 @@ mod tests {
             super::super::keyboard::QwertyOutcome::Submitted(KeyboardPurpose::Mkdir)
         );
         dash.close_qwerty();
-        assert_eq!(dash.active_view, ActiveView::FileBrowser(EtherFolder::SubGhz));
+        assert_eq!(
+            dash.active_view,
+            ActiveView::FileBrowser(EtherFolder::SubGhz)
+        );
 
         dash.open_qwerty(
             KeyboardPurpose::RenameFile,
@@ -4230,7 +4410,10 @@ mod tests {
             super::super::keyboard::QwertyOutcome::Submitted(KeyboardPurpose::RenameFile)
         );
         dash.close_qwerty();
-        assert_eq!(dash.active_view, ActiveView::FileBrowser(EtherFolder::SubGhz));
+        assert_eq!(
+            dash.active_view,
+            ActiveView::FileBrowser(EtherFolder::SubGhz)
+        );
 
         // Status-bar toast lifecycle
         dash.dirty_status = false;

@@ -10,12 +10,71 @@ const KNOB_DIR: [i8; 16] = [
 #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputEvent {
-    EncoderStep(i8),
-    SelectShort,
+    Up,
+    Down,
+    #[allow(dead_code)]
+    Left,
+    #[allow(dead_code)]
+    Right,
+    Repeat {
+        direction: NavigationDirection,
+        count: u8,
+    },
+    Select,
     SelectLong,
-    BackShort,
+    Back,
     SleepCountdown(u8),
     DeepSleepRequested,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavigationDirection {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+pub trait BoardInput {
+    fn navigation_event(&mut self, a_high: bool, b_high: bool, now_ms: u64) -> Option<InputEvent>;
+
+    fn selection_locked(&self, now_ms: u64) -> bool;
+}
+
+pub struct RotaryBoardInput {
+    decoder: QuadratureDecoder,
+}
+
+impl RotaryBoardInput {
+    pub const fn new(a_high: bool, b_high: bool) -> Self {
+        Self {
+            decoder: QuadratureDecoder::new(a_high, b_high),
+        }
+    }
+}
+
+impl BoardInput for RotaryBoardInput {
+    fn navigation_event(&mut self, a_high: bool, b_high: bool, now_ms: u64) -> Option<InputEvent> {
+        let step = self.decoder.update(a_high, b_high, now_ms);
+        if step == 0 {
+            return None;
+        }
+        let (direction, event) = if step > 0 {
+            (NavigationDirection::Down, InputEvent::Down)
+        } else {
+            (NavigationDirection::Up, InputEvent::Up)
+        };
+        let count = step.unsigned_abs();
+        if count == 1 {
+            Some(event)
+        } else {
+            Some(InputEvent::Repeat { direction, count })
+        }
+    }
+
+    fn selection_locked(&self, now_ms: u64) -> bool {
+        self.decoder.is_sel_locked(now_ms)
+    }
 }
 
 pub struct RapidPressTracker {
@@ -175,6 +234,24 @@ mod tests {
         assert_eq!(dec.update(true, true, 325), -2);
         assert_eq!(dec.update(true, false, 332), 0);
         assert_eq!(dec.update(false, false, 337), -3);
+    }
+
+    #[test]
+    fn rotary_adapter_emits_logical_navigation_and_repeat_events() {
+        let mut input = RotaryBoardInput::new(false, false);
+        assert_eq!(input.navigation_event(true, false, 100), None);
+        assert_eq!(
+            input.navigation_event(true, true, 110),
+            Some(InputEvent::Down)
+        );
+        assert_eq!(input.navigation_event(false, true, 120), None);
+        assert_eq!(
+            input.navigation_event(false, false, 130),
+            Some(InputEvent::Repeat {
+                direction: NavigationDirection::Down,
+                count: 2,
+            })
+        );
     }
 
     #[test]

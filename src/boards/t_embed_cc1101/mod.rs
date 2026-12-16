@@ -44,17 +44,24 @@ pub const SPI_FREQ_SD_INIT_KHZ: u32 = 400;
 pub const SPI_FREQ_SD_DATA_KHZ: u32 = 16_000;
 #[allow(dead_code)]
 pub const SPI_FREQ_CC1101_KHZ: u32 = 4_000;
+#[allow(dead_code)]
+pub const SPI_FREQ_NRF24_KHZ: u32 = 4_000;
 
 #[cfg(target_arch = "xtensa")]
 mod xtensa_impl {
     use super::*;
-    use crate::boards::api::{BoardResourceContract, DisplaySpec};
+    use crate::boards::api::{
+        AudioDisplayMuxContract, BoardResourceContract, DisplaySpec, SdSpiProfile,
+        SpiFrequencyProfile,
+    };
     use crate::hal::bus::{
         I2C_BUS, RecoverableI2c, SPI_BUS, SharedI2cBus, SharedI2cDevice, SharedSpiBus,
         SharedSpiDevice, default_i2c_config, init_spi_freq_cache,
     };
     use embassy_embedded_hal::shared_bus::asynch::{i2c::I2cDevice, spi::SpiDevice};
-    use embassy_sync::mutex::Mutex;
+    use embassy_sync::{
+        blocking_mutex::raw::CriticalSectionRawMutex, mutex::Mutex, mutex::MutexGuard,
+    };
     use embassy_time::Timer;
     use esp_hal::{
         Async,
@@ -83,6 +90,25 @@ mod xtensa_impl {
     };
     use static_cell::StaticCell;
 
+    #[path = "display.rs"]
+    mod display;
+    #[path = "led.rs"]
+    mod led;
+
+    pub type DisplayDriver = display::St7789;
+    pub type LedDevice = led::Ws2812Ring;
+    pub type LedTxChannel = ChannelCreator<Async, 0>;
+    pub type IrRxChannel = ChannelCreator<Async, 4>;
+    pub type Cc1101RxChannel = ChannelCreator<Async, 6>;
+    pub type LedPin = GPIO14<'static>;
+    pub type IrTxPin = GPIO2<'static>;
+    pub type IrRxPin = GPIO1<'static>;
+    pub type GrovePinA = GPIO43<'static>;
+    pub type GrovePinB = GPIO44<'static>;
+    pub type Nrf24CsPin = GPIO44<'static>;
+    pub type Nrf24CePin = GPIO43<'static>;
+    pub type RfGdoPin = GPIO3<'static>;
+
     static LEDC_TIMER: StaticCell<ledc_timer::Timer<'static, LowSpeed>> = StaticCell::new();
 
     pub struct DisplayDevice {
@@ -90,20 +116,24 @@ mod xtensa_impl {
         pub spi_bus: &'static SharedSpiBus,
         pub dc: Output<'static>,
         pub bl: ledc_channel::Channel<'static, LowSpeed>,
+        pub spi_profile: SpiFrequencyProfile,
+        pub audio_display_mux: TEmbedAudioDisplayMux,
     }
 
     pub struct Cc1101Device {
         pub spi: SharedSpiDevice,
         pub spi_bus: &'static SharedSpiBus,
-        pub gdo0_pin: GPIO3<'static>,
+        pub gdo0_pin: RfGdoPin,
         pub gdo2: Input<'static>,
         pub sw1: Output<'static>,
         pub sw0: Output<'static>,
+        pub spi_profile: SpiFrequencyProfile,
     }
 
     pub struct SdCardDevice {
         pub spi: SharedSpiDevice,
         pub spi_bus: &'static SharedSpiBus,
+        pub spi_profile: SdSpiProfile,
     }
 
     pub struct Pn532Device {
@@ -139,14 +169,14 @@ mod xtensa_impl {
     }
 
     pub struct RmtChannels {
-        pub rgb_led_tx: ChannelCreator<Async, 0>,
-        pub ir_rx: ChannelCreator<Async, 4>,
-        pub cc1101_rx: ChannelCreator<Async, 6>,
-        pub ir_tx_pin: GPIO2<'static>,
-        pub ir_rx_pin: GPIO1<'static>,
-        pub ir_grove43_pin: GPIO43<'static>,
-        pub ir_grove44_pin: GPIO44<'static>,
-        pub rgb_led_pin: GPIO14<'static>,
+        pub rgb_led_tx: LedTxChannel,
+        pub ir_rx: IrRxChannel,
+        pub cc1101_rx: Cc1101RxChannel,
+        pub ir_tx_pin: IrTxPin,
+        pub ir_rx_pin: IrRxPin,
+        pub ir_grove43_pin: GrovePinA,
+        pub ir_grove44_pin: GrovePinB,
+        pub rgb_led_pin: LedPin,
     }
 
     pub struct PowerHold {
@@ -183,16 +213,71 @@ mod xtensa_impl {
         pub i2s0: I2S0<'static>,
         pub dma_ch1: DMA_CH1<'static>,
         pub bclk: GPIO46<'static>,
-        /// Shared between ST7789 `TFT_RST` (active-LOW) and I2S Speaker `WS` (`LRCK`).
-        pub ws_tft_rst: GPIO40<'static>,
+        /// Speaker WS resource; on this board it is also connected to the display reset.
+        pub speaker_ws: GPIO40<'static>,
         pub dout: GPIO7<'static>,
         /// Shared between I2S Speaker `MCLK` and PDM Mic `CLK`.
         pub mclk_mic_clk: GPIO39<'static>,
         pub mic_data: GPIO42<'static>,
+        pub display_mux: TEmbedAudioDisplayMux,
+    }
+
+    #[derive(Clone, Copy)]
+    pub struct TEmbedAudioDisplayMux;
+
+    impl AudioDisplayMuxContract for TEmbedAudioDisplayMux {
+        type Guard<'a> = MutexGuard<'a, CriticalSectionRawMutex, ()>;
+
+        async fn lock(&self) -> Self::Guard<'_> {
+            crate::sys::bus::AUDIO_DISPLAY_LOCK.lock().await
+        }
+
+        fn speaker_active(&self) -> bool {
+            crate::sys::bus::AUDIO_SPEAKER_ACTIVE.load(core::sync::atomic::Ordering::Acquire)
+        }
+
+        fn set_speaker_active(&self, active: bool) {
+            crate::sys::bus::AUDIO_SPEAKER_ACTIVE
+                .store(active, core::sync::atomic::Ordering::Release);
+        }
+
+        fn notify_display_reinit(&self) {
+            crate::sys::bus::DISPLAY_REINIT_NEEDED.signal(());
+        }
+
+        async fn wait_display_reinit(&self) {
+            crate::sys::bus::DISPLAY_REINIT_NEEDED.wait().await;
+        }
+
+        fn display_reinit_pending(&self) -> bool {
+            crate::sys::bus::DISPLAY_REINIT_NEEDED.signaled()
+        }
+
+        fn clear_display_reinit(&self) {
+            crate::sys::bus::DISPLAY_REINIT_NEEDED.reset();
+        }
+    }
+
+    impl AudioResources {
+        pub fn restore_display_idle(&mut self) {
+            let _ = Output::new(
+                self.speaker_ws.reborrow(),
+                Level::High,
+                OutputConfig::default(),
+            );
+            let _ = Output::new(self.bclk.reborrow(), Level::Low, OutputConfig::default());
+            let _ = Output::new(self.dout.reborrow(), Level::Low, OutputConfig::default());
+            let _ = Output::new(
+                self.mclk_mic_clk.reborrow(),
+                Level::Low,
+                OutputConfig::default(),
+            );
+        }
     }
 
     pub struct ExtDevices {
         pub spi_bus: &'static SharedSpiBus,
+        pub nrf24_spi_profile: SpiFrequencyProfile,
         pub i2c: SharedI2cDevice,
         pub uart1: UART1<'static>,
         pub grove_pins: GrovePinLease,
@@ -201,17 +286,34 @@ mod xtensa_impl {
     pub struct GrovePinLease;
 
     impl GrovePinLease {
-        /// Caller must hold `GROVE_43_44_LOCK` and verify onboard IR is inactive.
-        pub unsafe fn gps_rx(&self) -> GPIO44<'static> {
+        /// Caller must hold `GROVE_PINS_LOCK` and verify onboard IR is inactive.
+        pub unsafe fn gps_rx(&self) -> GrovePinB {
             unsafe { GPIO44::steal() }
         }
 
-        /// Caller must hold `GROVE_43_44_LOCK` and verify onboard IR is inactive.
-        pub unsafe fn gps_tx(&self) -> GPIO43<'static> {
+        /// Caller must hold `GROVE_PINS_LOCK` and verify onboard IR is inactive.
+        pub unsafe fn gps_tx(&self) -> GrovePinA {
             unsafe { GPIO43::steal() }
         }
 
-        /// Caller must hold `GROVE_43_44_LOCK`.
+        /// Caller must hold `GROVE_PINS_LOCK` and verify onboard IR is inactive.
+        pub unsafe fn nrf24_pins(&self) -> (Nrf24CsPin, Nrf24CePin) {
+            (unsafe { GPIO44::steal() }, unsafe { GPIO43::steal() })
+        }
+
+        /// Caller must hold `GROVE_PINS_LOCK` and verify onboard IR is inactive.
+        pub unsafe fn sample_levels(&self) -> (bool, bool) {
+            let a = Input::new(unsafe { GPIO43::steal() }, InputConfig::default()).is_high();
+            let b = Input::new(
+                unsafe { GPIO44::steal() },
+                InputConfig::default().with_pull(Pull::Up),
+            )
+            .is_high();
+            unsafe { self.park() };
+            (a, b)
+        }
+
+        /// Caller must hold `GROVE_PINS_LOCK`.
         pub unsafe fn park(&self) {
             let _ = Output::new(
                 unsafe { GPIO44::steal() },
@@ -490,6 +592,10 @@ mod xtensa_impl {
                 spi_bus: spi_mutex,
                 dc: Output::new(res.tft_dc, Level::Low, OutputConfig::default()),
                 bl: tft_bl,
+                spi_profile: SpiFrequencyProfile {
+                    khz: SPI_FREQ_DISPLAY_KHZ,
+                },
+                audio_display_mux: TEmbedAudioDisplayMux,
             },
             cc1101: Cc1101Device {
                 spi: SpiDevice::new(spi_mutex, cc_cs),
@@ -498,10 +604,17 @@ mod xtensa_impl {
                 gdo2: Input::new(res.cc_gdo2, InputConfig::default().with_pull(Pull::None)),
                 sw1: Output::new(res.cc_sw1, Level::High, OutputConfig::default()),
                 sw0: Output::new(res.cc_sw0, Level::High, OutputConfig::default()),
+                spi_profile: SpiFrequencyProfile {
+                    khz: SPI_FREQ_CC1101_KHZ,
+                },
             },
             sdcard: SdCardDevice {
                 spi: SpiDevice::new(spi_mutex, sd_cs),
                 spi_bus: spi_mutex,
+                spi_profile: SdSpiProfile {
+                    init_khz: SPI_FREQ_SD_INIT_KHZ,
+                    data_khz: SPI_FREQ_SD_DATA_KHZ,
+                },
             },
             pn532: Pn532Device {
                 i2c: I2cDevice::new(i2c_mutex),
@@ -544,13 +657,17 @@ mod xtensa_impl {
                 i2s0: res.i2s0,
                 dma_ch1: res.dma_ch1,
                 bclk: res.i2s_bclk,
-                ws_tft_rst: res.i2s_ws_tft_rst,
+                speaker_ws: res.i2s_ws_tft_rst,
                 dout: res.i2s_dout,
                 mclk_mic_clk: res.i2s_mclk_mic_clk,
                 mic_data: res.pdm_mic_data,
+                display_mux: TEmbedAudioDisplayMux,
             },
             ext: ExtDevices {
                 spi_bus: spi_mutex,
+                nrf24_spi_profile: SpiFrequencyProfile {
+                    khz: SPI_FREQ_NRF24_KHZ,
+                },
                 i2c: I2cDevice::new(i2c_mutex),
                 uart1: res.uart1,
                 grove_pins: GrovePinLease,
@@ -617,7 +734,7 @@ mod xtensa_impl {
 
     impl DisplaySpec for TEmbedDisplaySpec {
         type Color = embedded_graphics_core::pixelcolor::Rgb565;
-        type Driver = crate::hal::display::St7789;
+        type Driver = DisplayDriver;
 
         const WIDTH: u16 = SCREEN_WIDTH;
         const HEIGHT: u16 = SCREEN_HEIGHT;

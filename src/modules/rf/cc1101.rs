@@ -1,7 +1,10 @@
 #[cfg(target_arch = "xtensa")]
-use crate::hal::board::{
-    Cc1101Device, RfBand, SPI_FREQ_CC1101_KHZ, SPI_TRANSACTION_GATE, SharedSpiBus, SharedSpiDevice,
-    set_spi_freq_khz,
+use crate::{
+    boards::{
+        api::SpiFrequencyProfile,
+        board::{Cc1101Device, RfGdoPin},
+    },
+    hal::bus::{RfBand, SPI_TRANSACTION_GATE, SharedSpiBus, SharedSpiDevice, set_spi_freq_khz},
 };
 #[cfg(not(target_arch = "xtensa"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,12 +29,10 @@ pub const ISM_SCAN_FREQS_MHZ: [f64; 57] = [
     // 0..=23 (300 - 348/350 MHz)
     300.000, 302.757, 303.875, 303.900, 304.250, 307.000, 307.500, 307.800, 309.000, 310.000,
     312.000, 312.100, 312.200, 313.000, 313.850, 314.000, 314.350, 314.980, 315.000, 318.000,
-    330.000, 345.000, 348.000, 350.000,
-    // 24..=47 (387 - 464/468 MHz)
+    330.000, 345.000, 348.000, 350.000, // 24..=47 (387 - 464/468 MHz)
     387.000, 390.000, 418.000, 430.000, 430.500, 431.000, 431.500, 433.075, 433.220, 433.420,
     433.657, 433.889, 433.920, 434.075, 434.177, 434.190, 434.390, 434.420, 434.620, 434.775,
-    438.900, 440.175, 464.000, 467.750,
-    // 48..=56 (779 - 928 MHz)
+    438.900, 440.175, 464.000, 467.750, // 48..=56 (779 - 928 MHz)
     779.000, 868.350, 868.400, 868.800, 868.950, 906.400, 915.000, 925.000, 928.000,
 ];
 #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
@@ -208,6 +209,7 @@ impl<E> From<E> for Cc1101Error<E> {
 pub struct Cc1101 {
     spi: SharedSpiDevice,
     spi_bus: &'static SharedSpiBus,
+    spi_profile: SpiFrequencyProfile,
     _gdo2: Input<'static>,
     sw1: Output<'static>,
     sw0: Output<'static>,
@@ -219,10 +221,11 @@ unsafe impl Send for Cc1101 {}
 
 #[cfg(target_arch = "xtensa")]
 impl Cc1101 {
-    pub fn from_board(dev: Cc1101Device) -> (Self, esp_hal::peripherals::GPIO3<'static>) {
+    pub fn from_board(dev: Cc1101Device) -> (Self, RfGdoPin) {
         let driver = Self {
             spi: dev.spi,
             spi_bus: dev.spi_bus,
+            spi_profile: dev.spi_profile,
             _gdo2: dev.gdo2,
             sw1: dev.sw1,
             sw0: dev.sw0,
@@ -231,15 +234,22 @@ impl Cc1101 {
         (driver, dev.gdo0_pin)
     }
 
-    pub async fn reset(&mut self) -> Result<(), Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>> {
+    pub async fn reset(
+        &mut self,
+    ) -> Result<(), Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>>
+    {
         self.strobe(strobe::SRES).await?;
         Timer::after(Duration::from_millis(2)).await;
         self.wait_idle().await
     }
 
-    pub async fn strobe(&mut self, cmd: u8) -> Result<u8, Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>> {
+    pub async fn strobe(
+        &mut self,
+        cmd: u8,
+    ) -> Result<u8, Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>>
+    {
         let _gate = SPI_TRANSACTION_GATE.lock().await;
-        set_spi_freq_khz(self.spi_bus, SPI_FREQ_CC1101_KHZ)
+        set_spi_freq_khz(self.spi_bus, self.spi_profile.khz)
             .await
             .map_err(|_| Cc1101Error::Config)?;
         let mut buf = [cmd];
@@ -247,9 +257,14 @@ impl Cc1101 {
         Ok(buf[0])
     }
 
-    pub async fn write_reg(&mut self, addr: u8, val: u8) -> Result<(), Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>> {
+    pub async fn write_reg(
+        &mut self,
+        addr: u8,
+        val: u8,
+    ) -> Result<(), Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>>
+    {
         let _gate = SPI_TRANSACTION_GATE.lock().await;
-        set_spi_freq_khz(self.spi_bus, SPI_FREQ_CC1101_KHZ)
+        set_spi_freq_khz(self.spi_bus, self.spi_profile.khz)
             .await
             .map_err(|_| Cc1101Error::Config)?;
         let buf = [addr & 0x3F, val];
@@ -257,9 +272,13 @@ impl Cc1101 {
         Ok(())
     }
 
-    pub async fn read_status(&mut self, addr: u8) -> Result<u8, Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>> {
+    pub async fn read_status(
+        &mut self,
+        addr: u8,
+    ) -> Result<u8, Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>>
+    {
         let _gate = SPI_TRANSACTION_GATE.lock().await;
-        set_spi_freq_khz(self.spi_bus, SPI_FREQ_CC1101_KHZ)
+        set_spi_freq_khz(self.spi_bus, self.spi_profile.khz)
             .await
             .map_err(|_| Cc1101Error::Config)?;
         let mut rx = [0u8; 1];
@@ -270,9 +289,14 @@ impl Cc1101 {
         Ok(rx[0])
     }
 
-    pub async fn write_burst(&mut self, addr: u8, data: &[u8]) -> Result<(), Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>> {
+    pub async fn write_burst(
+        &mut self,
+        addr: u8,
+        data: &[u8],
+    ) -> Result<(), Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>>
+    {
         let _gate = SPI_TRANSACTION_GATE.lock().await;
-        set_spi_freq_khz(self.spi_bus, SPI_FREQ_CC1101_KHZ)
+        set_spi_freq_khz(self.spi_bus, self.spi_profile.khz)
             .await
             .map_err(|_| Cc1101Error::Config)?;
         let header = [addr | WRITE_BURST];
@@ -282,17 +306,26 @@ impl Cc1101 {
         Ok(())
     }
 
-    pub async fn read_part_version(&mut self) -> Result<(u8, u8), Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>> {
+    pub async fn read_part_version(
+        &mut self,
+    ) -> Result<(u8, u8), Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>>
+    {
         let part = self.read_status(reg::PARTNUM).await?;
         let ver = self.read_status(reg::VERSION).await?;
         Ok((part, ver))
     }
 
-    pub async fn marcstate(&mut self) -> Result<u8, Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>> {
+    pub async fn marcstate(
+        &mut self,
+    ) -> Result<u8, Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>>
+    {
         Ok(self.read_status(reg::MARCSTATE).await? & 0x1F)
     }
 
-    pub async fn wait_idle(&mut self) -> Result<(), Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>> {
+    pub async fn wait_idle(
+        &mut self,
+    ) -> Result<(), Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>>
+    {
         for _ in 0..20 {
             if self.marcstate().await? == 0x01 {
                 return Ok(());
@@ -302,25 +335,43 @@ impl Cc1101 {
         Err(Cc1101Error::Timeout)
     }
 
-    pub async fn set_idle(&mut self) -> Result<(), Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>> {
+    pub async fn set_idle(
+        &mut self,
+    ) -> Result<(), Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>>
+    {
         self.strobe(strobe::SIDLE).await?;
         self.wait_idle().await
     }
 
-    pub async fn rssi_dbm(&mut self) -> Result<i16, Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>> {
+    pub async fn rssi_dbm(
+        &mut self,
+    ) -> Result<i16, Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>>
+    {
         let raw = self.read_status(reg::RSSI).await?;
         let signed = raw as i8 as i16;
         Ok((signed / 2) - 74)
     }
 
-    pub async fn set_frequency_mhz(&mut self, freq_mhz: f64) -> Result<(), Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>> {
+    pub async fn set_frequency_mhz(
+        &mut self,
+        freq_mhz: f64,
+    ) -> Result<(), Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>>
+    {
         let band = band_for_freq(freq_mhz).ok_or(Cc1101Error::InvalidFrequency)?;
 
         self.set_idle().await?;
         if self.current_band != Some(band) {
             let (sw1_hi, sw0_hi) = sw_pins_for_band(band);
-            if sw1_hi { self.sw1.set_high(); } else { self.sw1.set_low(); }
-            if sw0_hi { self.sw0.set_high(); } else { self.sw0.set_low(); }
+            if sw1_hi {
+                self.sw1.set_high();
+            } else {
+                self.sw1.set_low();
+            }
+            if sw0_hi {
+                self.sw0.set_high();
+            } else {
+                self.sw0.set_low();
+            }
             self.current_band = Some(band);
             Timer::after(Duration::from_millis(10)).await;
         }
@@ -337,7 +388,11 @@ impl Cc1101 {
         Ok(())
     }
 
-    pub async fn configure_profile(&mut self, profile: ModulationProfile) -> Result<(), Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>> {
+    pub async fn configure_profile(
+        &mut self,
+        profile: ModulationProfile,
+    ) -> Result<(), Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>>
+    {
         self.set_idle().await?;
         let (cfg, patable): (&[(u8, u8)], &[u8; 8]) = match profile {
             ModulationProfile::Ook270Khz => (
@@ -464,7 +519,10 @@ impl Cc1101 {
         Ok(())
     }
 
-    pub async fn enter_rx(&mut self) -> Result<(), Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>> {
+    pub async fn enter_rx(
+        &mut self,
+    ) -> Result<(), Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>>
+    {
         self.set_idle().await?;
         self.write_reg(reg::PKTCTRL0, 0x32).await?;
         self.write_reg(reg::IOCFG0, 0x0D).await?;
@@ -475,7 +533,10 @@ impl Cc1101 {
         Ok(())
     }
 
-    pub async fn enter_tx(&mut self) -> Result<(), Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>> {
+    pub async fn enter_tx(
+        &mut self,
+    ) -> Result<(), Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>>
+    {
         self.set_idle().await?;
         self.write_reg(reg::PKTCTRL0, 0x32).await?;
         self.write_reg(reg::IOCFG0, 0x2D).await?;
@@ -486,7 +547,10 @@ impl Cc1101 {
         Ok(())
     }
 
-    pub async fn sleep(&mut self) -> Result<(), Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>> {
+    pub async fn sleep(
+        &mut self,
+    ) -> Result<(), Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>>
+    {
         self.set_idle().await?;
         self.strobe(strobe::SPWD).await?;
         Ok(())

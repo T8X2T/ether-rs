@@ -24,7 +24,6 @@ use embassy_sync::{
     blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel, mutex::Mutex, signal::Signal,
 };
 use embassy_time::{Duration, Instant, with_timeout};
-use esp_hal::{Async, rmt::ChannelCreator};
 use heapless::{String, Vec};
 
 #[derive(Clone, Copy, Debug)]
@@ -466,7 +465,7 @@ pub enum AppEvent {
     ScriptUpdated,
 }
 
-pub struct SendCh0(pub ChannelCreator<Async, 0>);
+pub struct SendCh0(pub crate::boards::board::LedTxChannel);
 unsafe impl Send for SendCh0 {}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -496,15 +495,12 @@ pub static SCRIPT_COMMANDS: Channel<CriticalSectionRawMutex, ScriptCommand, 4> =
 pub static SCRIPT_INPUT: Channel<CriticalSectionRawMutex, ScriptInput, 4> = Channel::new();
 pub static SCRIPT_CANCEL_EPOCH: AtomicU32 = AtomicU32::new(0);
 
-/// Arbitrates shared `GPIO43` / `GPIO44` across IR Grove (`IrPinMode::Grove*`),
-/// nRF24L01+ (`CS=44, CE=43`), and GPS UART1 (`RX=44, TX=43`).
-pub static GROVE_43_44_LOCK: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
-pub static IR_GROVE_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Arbitrates board-provided alternate pins shared by IR, nRF24, GPS, and sensors.
+pub static GROVE_PINS_LOCK: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
+pub static IR_ALT_PINS_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// Arbitrates shared `GPIO40` (`TFT_RST` active-LOW vs I2S Speaker `WS`/`LRCK`).
-/// While `AUDIO_SPEAKER_ACTIVE` is `true`, `ui_task` suspends ST7789 SPI flushes; once speaker
-/// playback ends and `GPIO40` is restored `HIGH`, `DISPLAY_REINIT_NEEDED` triggers ST7789 re-init.
-pub static AUDIO_GPIO40_LOCK: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
+/// Shared synchronization state for the selected board's audio/display mux.
+pub static AUDIO_DISPLAY_LOCK: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
 pub static AUDIO_SPEAKER_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub static DISPLAY_REINIT_NEEDED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 pub static AUDIO_BUSY: AtomicBool = AtomicBool::new(false);
@@ -549,9 +545,12 @@ pub async fn msc_sd_block_count() -> u32 {
     }
     while MSC_SD_REQ.try_receive().is_ok() {}
     MSC_SD_RESP.reset();
-    if with_timeout(Duration::from_secs(2), MSC_SD_REQ.send(MscSdRequest::QueryBlocks))
-        .await
-        .is_err()
+    if with_timeout(
+        Duration::from_secs(2),
+        MSC_SD_REQ.send(MscSdRequest::QueryBlocks),
+    )
+    .await
+    .is_err()
     {
         return 0;
     }
@@ -613,8 +612,7 @@ pub async fn msc_sd_write_sector(lba: u32, data: &[u8; 512]) -> bool {
 pub static STORAGE_COMMANDS: Channel<CriticalSectionRawMutex, StorageCommand, 8> = Channel::new();
 pub static WEBUI_SD_RPC_GATE: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
 pub static WEBUI_SD_REQ_SEQ: AtomicU32 = AtomicU32::new(1);
-pub static WEBUI_SD_REQ: Channel<CriticalSectionRawMutex, TaggedWebUiSdRequest, 1> =
-    Channel::new();
+pub static WEBUI_SD_REQ: Channel<CriticalSectionRawMutex, TaggedWebUiSdRequest, 1> = Channel::new();
 pub static WEBUI_SD_RESP: Signal<CriticalSectionRawMutex, TaggedWebUiSdResponse> = Signal::new();
 
 async fn webui_sd_rpc_locked(req: WebUiSdRequest) -> Option<WebUiSdResponse> {
@@ -669,11 +667,7 @@ pub async fn webui_sd_rpc_write(data: &[u8], req: WebUiSdRequest) -> Option<WebU
 pub async fn webui_sd_rpc_read(req: WebUiSdRequest, out: &mut [u8]) -> Option<(usize, bool)> {
     let _gate = WEBUI_SD_RPC_GATE.lock().await;
     match webui_sd_rpc_locked(req).await {
-        Some(WebUiSdResponse::ChunkRead {
-            len,
-            eof,
-            ok: true,
-        }) => {
+        Some(WebUiSdResponse::ChunkRead { len, eof, ok: true }) => {
             let n = (len as usize).min(out.len());
             if n > 0 {
                 let guard = crate::sys::staging::WEBUI_SD_BUF.lock().await;
@@ -728,7 +722,7 @@ pub static LED_CONFIG_READY: Signal<CriticalSectionRawMutex, (LedColor, LedBrigh
 pub static UI_CONFIG_READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 /// Borrows RMT `CH0` from `rgb_led_task` with a 200 ms timeout and race-free cancellation.
-pub async fn acquire_led_ch0() -> Option<ChannelCreator<Async, 0>> {
+pub async fn acquire_led_ch0() -> Option<crate::boards::board::LedTxChannel> {
     let _op = RMT_BORROW_OP_LOCK.lock().await;
     let deadline = Instant::now() + Duration::from_millis(200);
     // Reset signals BEFORE publishing `Requested` so a concurrent release cannot be erased.
@@ -766,7 +760,8 @@ pub async fn acquire_led_ch0() -> Option<ChannelCreator<Async, 0>> {
                 was_granted
             };
             if granted {
-                if let Ok(ch0) = with_timeout(Duration::from_millis(50), LED_RMT_RELEASED.wait()).await
+                if let Ok(ch0) =
+                    with_timeout(Duration::from_millis(50), LED_RMT_RELEASED.wait()).await
                 {
                     LED_RMT_RETURN.signal(ch0);
                 }
@@ -777,7 +772,7 @@ pub async fn acquire_led_ch0() -> Option<ChannelCreator<Async, 0>> {
 }
 
 /// Returns RMT `CH0` back to `rgb_led_task`.
-pub async fn release_led_ch0(ch0: ChannelCreator<Async, 0>) {
+pub async fn release_led_ch0(ch0: crate::boards::board::LedTxChannel) {
     {
         let mut st = RMT_BORROW_STATE.lock().await;
         *st = RmtBorrowState::Idle;

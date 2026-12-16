@@ -2,7 +2,7 @@
 //! - BMP280 / BME280 (`0x76` / `0x77`): Temperature, Barometric Pressure, Humidity
 //! - BH1750 (`0x23` / `0x5C`): Ambient Light (lux)
 //! - INA219 (`0x40`): Bus Voltage & Shunt Current
-//! - Raw Grove GPIO digital level monitor (`GPIO43` / `GPIO44` when idle)
+//! - Raw Grove connector digital level monitor when the board grants its pin lease.
 
 pub const BMP_BME_ADDR_LO: u8 = 0x76;
 pub const BMP_BME_ADDR_HI: u8 = 0x77;
@@ -151,20 +151,16 @@ pub struct ExtSensorSnapshot {
     pub ina_bus_mv: u16,
     pub ina_shunt_ma: i32,
     pub grove_gpio_valid: bool,
-    pub gpio43_high: bool,
-    pub gpio44_high: bool,
+    pub grove_a_high: bool,
+    pub grove_b_high: bool,
 }
 
 #[cfg(target_arch = "xtensa")]
 mod xtensa_impl {
     use super::*;
-    use crate::hal::board::SharedI2cDevice;
+    use crate::{boards::board::GrovePinLease, hal::bus::SharedI2cDevice};
     use embassy_time::{Duration, Timer};
     use embedded_hal_async::i2c::I2c;
-    use esp_hal::{
-        gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull},
-        peripherals::{GPIO43, GPIO44},
-    };
 
     async fn read_bme_or_bmp(
         i2c: &mut SharedI2cDevice,
@@ -232,11 +228,7 @@ mod xtensa_impl {
         true
     }
 
-    async fn read_bh1750(
-        i2c: &mut SharedI2cDevice,
-        addr: u8,
-        out: &mut ExtSensorSnapshot,
-    ) -> bool {
+    async fn read_bh1750(i2c: &mut SharedI2cDevice, addr: u8, out: &mut ExtSensorSnapshot) -> bool {
         // Power On + One-Time H-Resolution Mode (0x20)
         if i2c.write(addr, &[0x01]).await.is_err() {
             return false;
@@ -259,7 +251,11 @@ mod xtensa_impl {
     async fn read_ina219(i2c: &mut SharedI2cDevice, out: &mut ExtSensorSnapshot) -> bool {
         let mut bus_raw = [0u8; 2];
         let mut shunt_raw = [0u8; 2];
-        if i2c.write_read(INA219_ADDR, &[0x02], &mut bus_raw).await.is_err() {
+        if i2c
+            .write_read(INA219_ADDR, &[0x02], &mut bus_raw)
+            .await
+            .is_err()
+        {
             return false;
         }
         if i2c
@@ -275,11 +271,10 @@ mod xtensa_impl {
         true
     }
 
-    /// Probes BMP280/BME280, BH1750, and INA219 on shared `I2C_BUS` (`SDA=8, SCL=18`)
-    /// and optionally samples Grove `GPIO43`/`GPIO44` digital levels when `read_grove_gpio` is true.
+    /// Probes the Grove I2C sensors and optionally samples the board's leased Grove pins.
     pub async fn probe_and_read_sensors(
         i2c: &mut SharedI2cDevice,
-        read_grove_gpio: bool,
+        grove_pins: Option<&GrovePinLease>,
     ) -> ExtSensorSnapshot {
         let mut snap = ExtSensorSnapshot::default();
         if !read_bme_or_bmp(i2c, BMP_BME_ADDR_LO, &mut snap).await {
@@ -290,23 +285,12 @@ mod xtensa_impl {
         }
         let _ = read_ina219(i2c, &mut snap).await;
 
-        if read_grove_gpio {
-            // Sample GPIO43/GPIO44 briefly, then immediately re-park GPIO44 HIGH / GPIO43 LOW for SPI2 safety.
-            let in43 = Input::new(
-                unsafe { GPIO43::steal() },
-                InputConfig::default().with_pull(Pull::None),
-            );
-            let in44 = Input::new(
-                unsafe { GPIO44::steal() },
-                InputConfig::default().with_pull(Pull::Up),
-            );
+        if let Some(grove_pins) = grove_pins {
+            // SAFETY: the caller holds the Grove pin lock and verifies onboard IR is inactive.
+            let (a_high, b_high) = unsafe { grove_pins.sample_levels() };
             snap.grove_gpio_valid = true;
-            snap.gpio43_high = in43.is_high();
-            snap.gpio44_high = in44.is_high();
-            drop(in43);
-            drop(in44);
-            let _ = Output::new(unsafe { GPIO44::steal() }, Level::High, OutputConfig::default());
-            let _ = Output::new(unsafe { GPIO43::steal() }, Level::Low, OutputConfig::default());
+            snap.grove_a_high = a_high;
+            snap.grove_b_high = b_high;
         }
         snap
     }

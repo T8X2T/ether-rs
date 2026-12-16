@@ -4,7 +4,7 @@
 //! - Passive promiscuous Enhanced ShockBurst (ESB) frame sniffer & protocol classifier
 //!
 //! All SPI2 transactions acquire `SPI_TRANSACTION_GATE`, switch SPI2 to `<= 8 MHz` (`4 MHz`),
-//! and park `CS=GPIO44 HIGH` + `CE=GPIO43 LOW` when idle to prevent SPI2 bus contention.
+//! and park its board-leased chip-select/enable pins safely when idle.
 
 use heapless::Vec;
 
@@ -173,11 +173,7 @@ impl Nrf24SniffTable {
         }
         if self.items.is_full() {
             // Evict lowest-packet entry if full
-            if let Some((min_idx, _)) = self
-                .items
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, d)| d.packets)
+            if let Some((min_idx, _)) = self.items.iter().enumerate().min_by_key(|(_, d)| d.packets)
             {
                 self.items[min_idx] = dev;
             }
@@ -231,10 +227,7 @@ pub fn classify_esb_vendor(payload: &[u8]) -> Nrf24Vendor {
 /// Parses a raw 32-byte promiscuous capture (2-byte preamble `0xAA`/`0x55` matched by nRF24)
 /// into a validated Enhanced ShockBurst frame (`5B addr + 9-bit PCF + payload + 16-bit CRC`).
 /// Strictly passive/read-only for RF diagnostics.
-pub fn parse_promiscuous_esb_frame(
-    channel: u8,
-    raw: &[u8; 32],
-) -> Option<Nrf24SniffedDevice> {
+pub fn parse_promiscuous_esb_frame(channel: u8, raw: &[u8; 32]) -> Option<Nrf24SniffedDevice> {
     // Reject trivial all-0x00 / all-0xFF / noise addresses
     let addr = [raw[0], raw[1], raw[2], raw[3], raw[4]];
     if addr == [0; 5] || addr == [0xFF; 5] || addr == [0xAA; 5] || addr == [0x55; 5] {
@@ -305,33 +298,41 @@ pub fn build_test_esb_raw(addr: [u8; 5], pid: u8, no_ack: bool, payload: &[u8]) 
 #[cfg(target_arch = "xtensa")]
 mod xtensa_impl {
     use super::*;
-    use crate::hal::board::{SPI_TRANSACTION_GATE, SharedSpiBus, set_spi_freq_khz};
+    use crate::{
+        boards::{api::SpiFrequencyProfile, board::GrovePinLease},
+        hal::bus::{SPI_TRANSACTION_GATE, SharedSpiBus, set_spi_freq_khz},
+    };
     use embassy_futures::yield_now;
     use embassy_time::{Duration, Timer};
     use embedded_hal_async::spi::SpiBus;
-    use esp_hal::{
-        gpio::{Level, Output, OutputConfig},
-        peripherals::{GPIO43, GPIO44},
-    };
+    use esp_hal::gpio::{Level, Output, OutputConfig};
 
-    /// Safe SPI2 clock for nRF24L01+ (<= 8 MHz; 4 MHz matches CC1101 for clean bus switching).
-    pub const SPI_FREQ_NRF24_KHZ: u32 = 4_000;
-
-    /// nRF24L01+ driver operating on shared SPI2 (`CS=GPIO44`, `CE=GPIO43`).
-    /// Must only be instantiated while `GROVE_43_44_LOCK` is held and `IR_GROVE_ACTIVE == false`.
+    /// nRF24L01+ driver operating on shared SPI2.
+    /// Must only be instantiated while `GROVE_PINS_LOCK` is held and alternate IR pins are idle.
     pub struct Nrf24Radio {
         spi_bus: &'static SharedSpiBus,
         cs: Output<'static>,
         ce: Output<'static>,
+        spi_profile: SpiFrequencyProfile,
     }
 
     impl Nrf24Radio {
-        /// Acquires `GPIO44` (CS HIGH) and `GPIO43` (CE LOW).
-        /// SAFETY: Caller must hold `GROVE_43_44_LOCK` and verify `IR_GROVE_ACTIVE == false`.
-        pub unsafe fn acquire(spi_bus: &'static SharedSpiBus) -> Self {
-            let cs = Output::new(unsafe { GPIO44::steal() }, Level::High, OutputConfig::default());
-            let ce = Output::new(unsafe { GPIO43::steal() }, Level::Low, OutputConfig::default());
-            Self { spi_bus, cs, ce }
+        /// Acquires the board's nRF24 pin lease (CS HIGH, CE LOW).
+        /// SAFETY: Caller must hold `GROVE_PINS_LOCK` and verify alternate IR pins are idle.
+        pub unsafe fn acquire(
+            spi_bus: &'static SharedSpiBus,
+            pins: &GrovePinLease,
+            spi_profile: SpiFrequencyProfile,
+        ) -> Self {
+            let (cs_pin, ce_pin) = unsafe { pins.nrf24_pins() };
+            let cs = Output::new(cs_pin, Level::High, OutputConfig::default());
+            let ce = Output::new(ce_pin, Level::Low, OutputConfig::default());
+            Self {
+                spi_bus,
+                cs,
+                ce,
+                spi_profile,
+            }
         }
 
         async fn spi_transfer(&mut self, tx: &[u8], rx: &mut [u8]) -> bool {
@@ -343,7 +344,7 @@ mod xtensa_impl {
             }
 
             let _gate = SPI_TRANSACTION_GATE.lock().await;
-            if set_spi_freq_khz(self.spi_bus, SPI_FREQ_NRF24_KHZ)
+            if set_spi_freq_khz(self.spi_bus, self.spi_profile.khz)
                 .await
                 .is_err()
             {
@@ -416,7 +417,9 @@ mod xtensa_impl {
             self.ce.set_low();
             let _ = self.write_reg(REG_CONFIG, 0x03).await; // PWR_UP=1, PRIM_RX=1, CRC off
             let _ = self.write_reg(REG_EN_AA, 0x00).await;
-            let _ = self.write_reg(REG_RF_SETUP, Nrf24DataRate::Rate1Mbps.rf_setup_byte(3)).await;
+            let _ = self
+                .write_reg(REG_RF_SETUP, Nrf24DataRate::Rate1Mbps.rf_setup_byte(3))
+                .await;
             let _ = self.send_cmd(CMD_FLUSH_RX).await;
             Timer::after(Duration::from_millis(2)).await;
         }

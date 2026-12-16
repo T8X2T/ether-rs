@@ -6,10 +6,9 @@
 //! (`ui_task`, `wifi_task`, `ble_task`, `usb_hid_task`) and SPI2 display updates stay responsive.
 
 use crate::{
-    hal::board::{
-        SPI_FREQ_SD_DATA_KHZ, SPI_FREQ_SD_INIT_KHZ, SPI_TRANSACTION_GATE, SdCardDevice,
-        SharedSpiBus, set_spi_freq_khz,
-    },
+    boards::api::SdSpiProfile,
+    boards::board::SdCardDevice,
+    hal::bus::{SPI_TRANSACTION_GATE, SharedSpiBus, set_spi_freq_khz},
     modules::{
         ext::gps::format_gps_tag_comment,
         ir::protocols::{IrFrame, IrProtocol},
@@ -67,14 +66,20 @@ const SD_CHUNK_BYTES: usize = 512;
 
 /// Executes a single bounded SD operation under `SPI_TRANSACTION_GATE`, then releases
 /// the bus and yields cooperatively to other Thread-Mode tasks.
+#[derive(Clone, Copy)]
+struct SdSpiBus {
+    bus: &'static SharedSpiBus,
+    profile: SdSpiProfile,
+}
+
 async fn sd_step<T>(
-    spi_bus: &'static SharedSpiBus,
+    spi_bus: SdSpiBus,
     freq_khz: u32,
     f: impl FnOnce() -> Result<T, crate::storage::flipper_fs::StorageError>,
 ) -> Result<T, crate::storage::flipper_fs::StorageError> {
     let res = {
         let _gate = SPI_TRANSACTION_GATE.lock().await;
-        if set_spi_freq_khz(spi_bus, freq_khz).await.is_err() {
+        if set_spi_freq_khz(spi_bus.bus, freq_khz).await.is_err() {
             Err(embedded_sdmmc::Error::DeviceError(
                 embedded_sdmmc::SdCardError::Transport,
             ))
@@ -87,10 +92,7 @@ async fn sd_step<T>(
 }
 
 /// Streams `/ether/nfc/KEYS.DIC` in bounded chunks, releasing SPI2 and yielding per chunk.
-async fn load_custom_mifare_keys_chunked(
-    storage: &mut StorageManager,
-    spi_bus: &'static SharedSpiBus,
-) {
+async fn load_custom_mifare_keys_chunked(storage: &mut StorageManager, spi_bus: SdSpiBus) {
     let mut keys: Vec<[u8; 6], MAX_CUSTOM_MIFARE_KEYS> = Vec::new();
     let mut offset: u32 = 0;
     let mut buf = [0u8; SD_CHUNK_BYTES];
@@ -100,7 +102,7 @@ async fn load_custom_mifare_keys_chunked(
         if keys.len() >= MAX_CUSTOM_MIFARE_KEYS {
             break;
         }
-        let Ok((n, eof)) = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+        let Ok((n, eof)) = sd_step(spi_bus, spi_bus.profile.data_khz, || {
             storage.read_file_chunk_at_offset("/ether/nfc", "KEYS.DIC", offset, &mut buf)
         })
         .await
@@ -140,7 +142,7 @@ enum CaptureSeqScanError {
 
 async fn next_capture_seq_bounded(
     storage: &mut StorageManager,
-    spi_bus: &'static SharedSpiBus,
+    spi_bus: SdSpiBus,
     folder: EtherFolder,
     prefix: &str,
     ext: &str,
@@ -148,15 +150,8 @@ async fn next_capture_seq_bounded(
     // embedded-sdmmc 0.10 iterate_dir always starts at the beginning and exposes no cursor.
     // Scan once with a hard entry cap instead of rescanning every prefix across SPI yields.
     let mut max_seq = 0u16;
-    let more = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
-        storage.next_capture_seq_chunk(
-            folder,
-            prefix,
-            ext,
-            0,
-            CAPTURE_SEQ_SCAN_LIMIT,
-            &mut max_seq,
-        )
+    let more = sd_step(spi_bus, spi_bus.profile.data_khz, || {
+        storage.next_capture_seq_chunk(folder, prefix, ext, 0, CAPTURE_SEQ_SCAN_LIMIT, &mut max_seq)
     })
     .await
     .map_err(|_| CaptureSeqScanError::SdReadFailed)?;
@@ -168,7 +163,7 @@ async fn next_capture_seq_bounded(
 
 async fn ensure_capture_seq(
     storage: &mut StorageManager,
-    spi_bus: &'static SharedSpiBus,
+    spi_bus: SdSpiBus,
     seq: &mut Option<u16>,
     folder: EtherFolder,
     prefix: &str,
@@ -203,7 +198,7 @@ async fn ensure_capture_seq(
 /// Performs mount/init sequence across separate SPI-gated steps with cooperative yields.
 async fn mount_and_init_chunked(
     storage: &mut StorageManager,
-    spi_bus: &'static SharedSpiBus,
+    spi_bus: SdSpiBus,
     sub_seq: &mut Option<u16>,
     ir_seq: &mut Option<u16>,
     nfc_seq: &mut Option<u16>,
@@ -211,20 +206,20 @@ async fn mount_and_init_chunked(
     *sub_seq = None;
     *ir_seq = None;
     *nfc_seq = None;
-    sd_step(spi_bus, SPI_FREQ_SD_INIT_KHZ, || {
+    sd_step(spi_bus, spi_bus.profile.init_khz, || {
         storage.ensure_ether_root()
     })
     .await
     .ok()?;
     for dir in ["subghz", "infrared", "nfc", "scripts", "audio"] {
-        sd_step(spi_bus, SPI_FREQ_SD_INIT_KHZ, || {
+        sd_step(spi_bus, spi_bus.profile.init_khz, || {
             storage.ensure_ether_subdir(dir)
         })
         .await
         .ok()?;
     }
 
-    let cap = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+    let cap = sd_step(spi_bus, spi_bus.profile.data_khz, || {
         storage.query_capacity_bytes()
     })
     .await
@@ -261,7 +256,7 @@ async fn mount_and_init_chunked(
     )
     .await;
 
-    let cfg = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || storage.load_config())
+    let cfg = sd_step(spi_bus, spi_bus.profile.data_khz, || storage.load_config())
         .await
         .unwrap_or_default();
 
@@ -272,11 +267,11 @@ async fn mount_and_init_chunked(
 
 async fn inspect_path_chunked(
     storage: &mut StorageManager,
-    spi_bus: &'static SharedSpiBus,
+    spi_bus: SdSpiBus,
     path: &str,
     filename: &str,
 ) -> Result<FilePreview, StorageError> {
-    let size_bytes = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+    let size_bytes = sd_step(spi_bus, spi_bus.profile.data_khz, || {
         storage.file_length_at_path(path, filename)
     })
     .await?;
@@ -286,7 +281,7 @@ async fn inspect_path_chunked(
     let mut buf = [0u8; SD_CHUNK_BYTES];
 
     while text.len() < 2048 {
-        let (n, eof) = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+        let (n, eof) = sd_step(spi_bus, spi_bus.profile.data_khz, || {
             storage.read_file_chunk_at_offset(path, filename, offset, &mut buf)
         })
         .await?;
@@ -315,12 +310,12 @@ async fn inspect_path_chunked(
 /// Loads up to `VIEWER_WINDOW_BYTES` (2 KiB) at `window_offset` into `FILE_VIEWER_STAGING` in 512 B chunks.
 async fn load_viewer_window_chunked(
     storage: &mut StorageManager,
-    spi_bus: &'static SharedSpiBus,
+    spi_bus: SdSpiBus,
     path: &str,
     filename: &str,
     window_offset: u32,
 ) -> Result<(), StorageError> {
-    let total_size = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+    let total_size = sd_step(spi_bus, spi_bus.profile.data_khz, || {
         storage.file_length_at_path(path, filename)
     })
     .await?;
@@ -348,7 +343,7 @@ async fn load_viewer_window_chunked(
     while read_total < VIEWER_WINDOW_BYTES {
         let want = (VIEWER_WINDOW_BYTES - read_total).min(SD_CHUNK_BYTES);
         let off = clamped_off.saturating_add(read_total as u32);
-        let (n, eof) = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+        let (n, eof) = sd_step(spi_bus, spi_bus.profile.data_khz, || {
             storage.read_file_chunk_at_offset(path, filename, off, &mut chunk[..want])
         })
         .await?;
@@ -369,7 +364,7 @@ async fn load_viewer_window_chunked(
 
 async fn load_sub_chunked(
     storage: &mut StorageManager,
-    spi_bus: &'static SharedSpiBus,
+    spi_bus: SdSpiBus,
     path: &str,
     filename: &str,
 ) -> Result<SubGhzRawFile, StorageError> {
@@ -391,7 +386,7 @@ async fn load_sub_chunked(
     let mut line: String<256> = String::new();
 
     loop {
-        let (n, eof) = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+        let (n, eof) = sd_step(spi_bus, spi_bus.profile.data_khz, || {
             storage.read_file_chunk_at_offset(path, filename, offset, &mut buf)
         })
         .await?;
@@ -420,7 +415,7 @@ async fn load_sub_chunked(
 
 async fn load_ir_signal_chunked(
     storage: &mut StorageManager,
-    spi_bus: &'static SharedSpiBus,
+    spi_bus: SdSpiBus,
     path: &str,
     filename: &str,
     target_idx: usize,
@@ -441,7 +436,7 @@ async fn load_ir_signal_chunked(
     let mut line: String<256> = String::new();
 
     while !done {
-        let (n, eof) = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+        let (n, eof) = sd_step(spi_bus, spi_bus.profile.data_khz, || {
             storage.read_file_chunk_at_offset(path, filename, offset, &mut buf)
         })
         .await?;
@@ -482,15 +477,14 @@ async fn load_ir_signal_chunked(
 
 async fn load_nfc_chunked(
     storage: &mut StorageManager,
-    spi_bus: &'static SharedSpiBus,
+    spi_bus: SdSpiBus,
     path: &str,
     filename: &str,
 ) -> Result<(), StorageError> {
     {
         let mut slot = NFC_SAVE_STAGING.lock().await;
-        let out = slot.get_or_insert_with(|| {
-            NfcDump::new(NfcDeviceType::Iso14443a, Vec::new(), [0, 0], 0)
-        });
+        let out = slot
+            .get_or_insert_with(|| NfcDump::new(NfcDeviceType::Iso14443a, Vec::new(), [0, 0], 0));
         out.device_type = NfcDeviceType::Iso14443a;
         out.uid.clear();
         out.atqa = [0, 0];
@@ -506,7 +500,7 @@ async fn load_nfc_chunked(
     let mut line: String<256> = String::new();
 
     loop {
-        let (n, eof) = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+        let (n, eof) = sd_step(spi_bus, spi_bus.profile.data_khz, || {
             storage.read_file_chunk_at_offset(path, filename, offset, &mut buf)
         })
         .await?;
@@ -537,7 +531,7 @@ async fn load_nfc_chunked(
 
 async fn save_sub_raw_chunked(
     storage: &mut StorageManager,
-    spi_bus: &'static SharedSpiBus,
+    spi_bus: SdSpiBus,
     filename: &str,
     freq_hz: u32,
 ) -> Result<(), StorageError> {
@@ -566,13 +560,8 @@ async fn save_sub_raw_chunked(
             idx >= total
         };
 
-        sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
-            storage.write_file_chunk_at_path(
-                "/ether/subghz",
-                filename,
-                batch.as_bytes(),
-                first,
-            )
+        sd_step(spi_bus, spi_bus.profile.data_khz, || {
+            storage.write_file_chunk_at_path("/ether/subghz", filename, batch.as_bytes(), first)
         })
         .await?;
         first = false;
@@ -587,7 +576,7 @@ async fn save_sub_raw_chunked(
 
 async fn save_ir_raw_chunked(
     storage: &mut StorageManager,
-    spi_bus: &'static SharedSpiBus,
+    spi_bus: SdSpiBus,
     filename: &str,
     name: &str,
     freq_hz: u32,
@@ -622,13 +611,8 @@ async fn save_ir_raw_chunked(
             }
         };
 
-        sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
-            storage.write_file_chunk_at_path(
-                "/ether/infrared",
-                filename,
-                batch.as_bytes(),
-                first,
-            )
+        sd_step(spi_bus, spi_bus.profile.data_khz, || {
+            storage.write_file_chunk_at_path("/ether/infrared", filename, batch.as_bytes(), first)
         })
         .await?;
         first = false;
@@ -643,7 +627,7 @@ async fn save_ir_raw_chunked(
 
 async fn save_nfc_dump_chunked(
     storage: &mut StorageManager,
-    spi_bus: &'static SharedSpiBus,
+    spi_bus: SdSpiBus,
     filename: &str,
 ) -> Result<(), StorageError> {
     let mut batch: String<512> = String::new();
@@ -705,7 +689,7 @@ async fn save_nfc_dump_chunked(
             blk_idx >= total_blocks && pg_idx >= total_pages
         };
 
-        sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+        sd_step(spi_bus, spi_bus.profile.data_khz, || {
             storage.write_file_chunk_at_path("/ether/nfc", filename, batch.as_bytes(), first)
         })
         .await?;
@@ -721,7 +705,7 @@ async fn save_nfc_dump_chunked(
 
 async fn rename_file_chunked(
     storage: &mut StorageManager,
-    spi_bus: &'static SharedSpiBus,
+    spi_bus: SdSpiBus,
     path: &str,
     old_name: &str,
     new_name: &str,
@@ -733,7 +717,7 @@ async fn rename_file_chunked(
         return Err(StorageError::EndOfFile);
     }
 
-    let exists = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+    let exists = sd_step(spi_bus, spi_bus.profile.data_khz, || {
         storage.entry_exists_at_path(path, new_name)
     })
     .await?;
@@ -746,14 +730,14 @@ async fn rename_file_chunked(
     let mut buf = [0u8; SD_CHUNK_BYTES];
 
     loop {
-        let (n, eof) = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+        let (n, eof) = sd_step(spi_bus, spi_bus.profile.data_khz, || {
             storage.read_file_chunk_at_offset(path, old_name, offset, &mut buf)
         })
         .await?;
         offset = offset.saturating_add(n as u32);
 
         if n > 0 || first {
-            sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+            sd_step(spi_bus, spi_bus.profile.data_khz, || {
                 storage.write_file_chunk_at_path(path, new_name, &buf[..n], first)
             })
             .await?;
@@ -765,7 +749,7 @@ async fn rename_file_chunked(
         }
     }
 
-    sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+    sd_step(spi_bus, spi_bus.profile.data_khz, || {
         storage.delete_entry(path, old_name)
     })
     .await?;
@@ -774,7 +758,7 @@ async fn rename_file_chunked(
 
 async fn copy_single_file_chunked(
     storage: &mut StorageManager,
-    spi_bus: &'static SharedSpiBus,
+    spi_bus: SdSpiBus,
     src_path: &str,
     src_name: &str,
     dst_path: &str,
@@ -788,7 +772,7 @@ async fn copy_single_file_chunked(
     {
         return Err(StorageError::FileAlreadyExists);
     }
-    let exists = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+    let exists = sd_step(spi_bus, spi_bus.profile.data_khz, || {
         storage.entry_exists_at_path(dst_path, dst_name)
     })
     .await?;
@@ -800,13 +784,13 @@ async fn copy_single_file_chunked(
     let mut first = true;
     let mut buf = [0u8; SD_CHUNK_BYTES];
     loop {
-        let (n, eof) = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+        let (n, eof) = sd_step(spi_bus, spi_bus.profile.data_khz, || {
             storage.read_file_chunk_at_offset(src_path, src_name, offset, &mut buf)
         })
         .await?;
         offset = offset.saturating_add(n as u32);
         if n > 0 || first {
-            sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+            sd_step(spi_bus, spi_bus.profile.data_khz, || {
                 storage.write_file_chunk_at_path(dst_path, dst_name, &buf[..n], first)
             })
             .await?;
@@ -822,14 +806,14 @@ async fn copy_single_file_chunked(
 /// Copies or moves a file or directory tree (iterative bounded stack of depth <= 8, 512 B chunks, zero heap).
 async fn copy_or_move_entry_chunked(
     storage: &mut StorageManager,
-    spi_bus: &'static SharedSpiBus,
+    spi_bus: SdSpiBus,
     src_path: &str,
     src_name: &str,
     dst_path: &str,
     dst_name_hint: &str,
     is_move: bool,
 ) -> Result<(), StorageError> {
-    let Some(is_dir) = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+    let Some(is_dir) = sd_step(spi_bus, spi_bus.profile.data_khz, || {
         storage.entry_kind_at_path(src_path, src_name)
     })
     .await?
@@ -878,7 +862,7 @@ async fn copy_or_move_entry_chunked(
         )
         .await?;
         if is_move {
-            sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+            sd_step(spi_bus, spi_bus.profile.data_khz, || {
                 storage.delete_entry(src_path, src_name)
             })
             .await?;
@@ -898,7 +882,9 @@ async fn copy_or_move_entry_chunked(
     let _ = dst_root_dir.push_str(dst_path);
     push_path_segment(&mut dst_root_dir, dst_short.as_str());
 
-    if dst_root_dir.as_str().eq_ignore_ascii_case(src_root_dir.as_str())
+    if dst_root_dir
+        .as_str()
+        .eq_ignore_ascii_case(src_root_dir.as_str())
         || (dst_root_dir.len() > src_root_dir.len()
             && dst_root_dir.as_bytes()[..src_root_dir.len()]
                 .eq_ignore_ascii_case(src_root_dir.as_bytes())
@@ -907,7 +893,7 @@ async fn copy_or_move_entry_chunked(
         return Err(StorageError::EndOfFile);
     }
 
-    sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+    sd_step(spi_bus, spi_bus.profile.data_khz, || {
         storage.make_dir(dst_path, dst_short.as_str())
     })
     .await?;
@@ -930,7 +916,7 @@ async fn copy_or_move_entry_chunked(
         let mut skip = 0usize;
         loop {
             let mut children: Vec<(String<16>, bool), 32> = Vec::new();
-            let more = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+            let more = sd_step(spi_bus, spi_bus.profile.data_khz, || {
                 storage.list_raw_children_page(cur_src.as_str(), skip, &mut children)
             })
             .await?;
@@ -939,7 +925,7 @@ async fn copy_or_move_entry_chunked(
             // Queue subdirectories first so any DFS stack/path overflow aborts before deleting files.
             for (child_name, child_is_dir) in &children {
                 if *child_is_dir {
-                    sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+                    sd_step(spi_bus, spi_bus.profile.data_khz, || {
                         storage.make_dir(cur_dst.as_str(), child_name.as_str())
                     })
                     .await?;
@@ -974,7 +960,7 @@ async fn copy_or_move_entry_chunked(
                     )
                     .await?;
                     if is_move {
-                        sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+                        sd_step(spi_bus, spi_bus.profile.data_khz, || {
                             storage.delete_entry(cur_src.as_str(), child_name.as_str())
                         })
                         .await?;
@@ -992,7 +978,7 @@ async fn copy_or_move_entry_chunked(
     if is_move {
         // Delete source directories bottom-up
         while let Some((parent_path, dir_name)) = dirs_to_delete.pop() {
-            sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+            sd_step(spi_bus, spi_bus.profile.data_khz, || {
                 storage.delete_entry(parent_path.as_str(), dir_name.as_str())
             })
             .await?;
@@ -1018,7 +1004,10 @@ async fn mark_sd_unmounted(storage: &mut StorageManager) {
 #[embassy_executor::task]
 pub async fn storage_task(dev: SdCardDevice) {
     Timer::after(Duration::from_millis(200)).await;
-    let spi_bus = dev.spi_bus;
+    let spi_bus = SdSpiBus {
+        bus: dev.spi_bus,
+        profile: dev.spi_profile,
+    };
     let mut storage = StorageManager::new(dev);
     let mut sub_seq: Option<u16> = None;
     let mut ir_seq: Option<u16> = None;
@@ -1134,7 +1123,7 @@ pub async fn storage_task(dev: SdCardDevice) {
                 }
             }
             StorageCommand::ListPath { path, page } => {
-                let page_res = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+                let page_res = sd_step(spi_bus, spi_bus.profile.data_khz, || {
                     storage.list_path(path.as_str(), page, 16)
                 })
                 .await;
@@ -1164,27 +1153,19 @@ pub async fn storage_task(dev: SdCardDevice) {
                 let _ = APP_EVENTS.try_send(AppEvent::DirReady);
             }
             StorageCommand::InspectPath { path, filename } => {
-                let preview = inspect_path_chunked(
-                    &mut storage,
-                    spi_bus,
-                    path.as_str(),
-                    filename.as_str(),
-                )
-                .await
-                .unwrap_or_else(|_| {
-                    FilePreview::empty(
-                        folder_for_path_and_name(path.as_str(), filename.as_str()),
-                        filename.as_str(),
-                    )
-                });
+                let preview =
+                    inspect_path_chunked(&mut storage, spi_bus, path.as_str(), filename.as_str())
+                        .await
+                        .unwrap_or_else(|_| {
+                            FilePreview::empty(
+                                folder_for_path_and_name(path.as_str(), filename.as_str()),
+                                filename.as_str(),
+                            )
+                        });
                 if crate::storage::sd_browser::matches_ext(filename.as_str(), "NFC") {
-                    let _ = load_nfc_chunked(
-                        &mut storage,
-                        spi_bus,
-                        path.as_str(),
-                        filename.as_str(),
-                    )
-                    .await;
+                    let _ =
+                        load_nfc_chunked(&mut storage, spi_bus, path.as_str(), filename.as_str())
+                            .await;
                 }
                 let _ = load_viewer_window_chunked(
                     &mut storage,
@@ -1243,8 +1224,8 @@ pub async fn storage_task(dev: SdCardDevice) {
                     if !tx_buf.is_empty() {
                         let freq_mhz = sub.frequency_hz as f64 / 1_000_000.0;
                         let preset = ModulationProfile::from_flipper_preset(sub.preset.as_str());
-                        let _ = RF_COMMANDS
-                            .try_send(RfCommand::TransmitTempFreq { freq_mhz, preset });
+                        let _ =
+                            RF_COMMANDS.try_send(RfCommand::TransmitTempFreq { freq_mhz, preset });
                     }
                 }
             }
@@ -1297,7 +1278,7 @@ pub async fn storage_task(dev: SdCardDevice) {
                     if DUCKY_ABORT.signaled() {
                         break 'stream;
                     }
-                    let read_res = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+                    let read_res = sd_step(spi_bus, spi_bus.profile.data_khz, || {
                         storage.read_file_chunk_at_offset(
                             path.as_str(),
                             filename.as_str(),
@@ -1317,9 +1298,8 @@ pub async fn storage_task(dev: SdCardDevice) {
                             line_events.clear();
                             let mut ev_overflow = false;
                             let parsed_ok = !line_overflow
-                                && core::str::from_utf8(line_raw.as_slice())
-                                    .ok()
-                                    .is_some_and(|line_str| {
+                                && core::str::from_utf8(line_raw.as_slice()).ok().is_some_and(
+                                    |line_str| {
                                         parser
                                             .parse_line_with(line_str, |ev| {
                                                 if line_events.push(ev).is_err() {
@@ -1327,7 +1307,8 @@ pub async fn storage_task(dev: SdCardDevice) {
                                                 }
                                             })
                                             .is_ok()
-                                    });
+                                    },
+                                );
                             if parsed_ok && !ev_overflow {
                                 for &ev in &line_events {
                                     match select(
@@ -1360,9 +1341,8 @@ pub async fn storage_task(dev: SdCardDevice) {
                             line_events.clear();
                             let mut ev_overflow = false;
                             let parsed_ok = !line_overflow
-                                && core::str::from_utf8(line_raw.as_slice())
-                                    .ok()
-                                    .is_some_and(|line_str| {
+                                && core::str::from_utf8(line_raw.as_slice()).ok().is_some_and(
+                                    |line_str| {
                                         parser
                                             .parse_line_with(line_str, |ev| {
                                                 if line_events.push(ev).is_err() {
@@ -1370,7 +1350,8 @@ pub async fn storage_task(dev: SdCardDevice) {
                                                 }
                                             })
                                             .is_ok()
-                                    });
+                                    },
+                                );
                             if parsed_ok && !ev_overflow {
                                 for &ev in &line_events {
                                     match select(
@@ -1418,7 +1399,7 @@ pub async fn storage_task(dev: SdCardDevice) {
                 let mut chunk = [0u8; SD_CHUNK_BYTES];
                 let mut ok = true;
                 while (offset as usize) < MAX_SCRIPT_SOURCE_BYTES {
-                    match sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+                    match sd_step(spi_bus, spi_bus.profile.data_khz, || {
                         storage.read_file_chunk_at_offset(
                             path.as_str(),
                             filename.as_str(),
@@ -1482,7 +1463,7 @@ pub async fn storage_task(dev: SdCardDevice) {
                 let _ = write!(fname, "CAP{:04X}.SUB", current_seq);
                 sub_seq = Some(next_seq);
                 let saved = if let Some(dec) = decoded {
-                    sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+                    sd_step(spi_bus, spi_bus.profile.data_khz, || {
                         storage.save_sub_decoded(fname.as_str(), freq_hz, &dec)
                     })
                     .await
@@ -1497,7 +1478,7 @@ pub async fn storage_task(dev: SdCardDevice) {
                         tag
                     };
                     if !gps_tag.is_empty() {
-                        let _ = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+                        let _ = sd_step(spi_bus, spi_bus.profile.data_khz, || {
                             storage.write_file_chunk_at_path(
                                 "/ether/subghz",
                                 fname.as_str(),
@@ -1537,19 +1518,13 @@ pub async fn storage_task(dev: SdCardDevice) {
                 let _ = write!(fname, "IR{:04X}.IR", current_seq);
                 ir_seq = Some(next_seq);
                 let saved = if let Some(f) = frame {
-                    sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+                    sd_step(spi_bus, spi_bus.profile.data_khz, || {
                         storage.save_ir_parsed(fname.as_str(), "Captured", &f)
                     })
                     .await
                 } else {
-                    save_ir_raw_chunked(
-                        &mut storage,
-                        spi_bus,
-                        fname.as_str(),
-                        "RawCapture",
-                        38_000,
-                    )
-                    .await
+                    save_ir_raw_chunked(&mut storage, spi_bus, fname.as_str(), "RawCapture", 38_000)
+                        .await
                 };
                 if saved.is_ok() {
                     println!("[sd] saved {}", fname.as_str());
@@ -1591,14 +1566,9 @@ pub async fn storage_task(dev: SdCardDevice) {
                 filename,
                 emulate,
             } => {
-                let ok = load_nfc_chunked(
-                    &mut storage,
-                    spi_bus,
-                    path.as_str(),
-                    filename.as_str(),
-                )
-                .await
-                .is_ok();
+                let ok = load_nfc_chunked(&mut storage, spi_bus, path.as_str(), filename.as_str())
+                    .await
+                    .is_ok();
                 if ok {
                     let _ = NFC_COMMANDS.try_send(if emulate {
                         NfcCommand::StartEmulate
@@ -1610,12 +1580,12 @@ pub async fn storage_task(dev: SdCardDevice) {
                 }
             }
             StorageCommand::DeleteEntry { path, name, page } => {
-                let ok = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+                let ok = sd_step(spi_bus, spi_bus.profile.data_khz, || {
                     storage.delete_entry(path.as_str(), name.as_str())
                 })
                 .await
                 .is_ok();
-                if let Ok(p) = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+                if let Ok(p) = sd_step(spi_bus, spi_bus.profile.data_khz, || {
                     storage.list_path(path.as_str(), page, 16)
                 })
                 .await
@@ -1645,7 +1615,7 @@ pub async fn storage_task(dev: SdCardDevice) {
                 )
                 .await
                 .is_ok();
-                if let Ok(p) = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+                if let Ok(p) = sd_step(spi_bus, spi_bus.profile.data_khz, || {
                     storage.list_path(path.as_str(), page, 16)
                 })
                 .await
@@ -1665,12 +1635,12 @@ pub async fn storage_task(dev: SdCardDevice) {
                 dirname,
                 page,
             } => {
-                let ok = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+                let ok = sd_step(spi_bus, spi_bus.profile.data_khz, || {
                     storage.make_dir(path.as_str(), dirname.as_str())
                 })
                 .await
                 .is_ok();
-                if let Ok(p) = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+                if let Ok(p) = sd_step(spi_bus, spi_bus.profile.data_khz, || {
                     storage.list_path(path.as_str(), page, 16)
                 })
                 .await
@@ -1703,7 +1673,7 @@ pub async fn storage_task(dev: SdCardDevice) {
                 )
                 .await
                 .is_ok();
-                if let Ok(p) = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+                if let Ok(p) = sd_step(spi_bus, spi_bus.profile.data_khz, || {
                     storage.list_path(dst_path.as_str(), page, 16)
                 })
                 .await
@@ -1736,7 +1706,7 @@ pub async fn storage_task(dev: SdCardDevice) {
                 )
                 .await
                 .is_ok();
-                if let Ok(p) = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+                if let Ok(p) = sd_step(spi_bus, spi_bus.profile.data_khz, || {
                     storage.list_path(dst_path.as_str(), page, 16)
                 })
                 .await
@@ -1754,29 +1724,27 @@ pub async fn storage_task(dev: SdCardDevice) {
             StorageCommand::SaveConfig => {
                 let cfg_opt = { DEVICE_CONFIG_STAGING.lock().await.clone() };
                 if let Some(cfg) = cfg_opt {
-                    let _ =
-                        sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || storage.save_config(&cfg)).await;
+                    let _ = sd_step(spi_bus, spi_bus.profile.data_khz, || {
+                        storage.save_config(&cfg)
+                    })
+                    .await;
                 }
             }
         }
     }
 }
 
-async fn handle_msc_sd_req(
-    storage: &mut StorageManager,
-    spi_bus: &'static SharedSpiBus,
-    req: MscSdRequest,
-) {
+async fn handle_msc_sd_req(storage: &mut StorageManager, spi_bus: SdSpiBus, req: MscSdRequest) {
     let resp = match req {
         MscSdRequest::QueryBlocks => {
-            let blocks = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || storage.block_count())
+            let blocks = sd_step(spi_bus, spi_bus.profile.data_khz, || storage.block_count())
                 .await
                 .unwrap_or(0);
             MscSdResponse::Blocks(blocks)
         }
         MscSdRequest::ReadSector { lba } => {
             let mut local = [0u8; 512];
-            let ok = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+            let ok = sd_step(spi_bus, spi_bus.profile.data_khz, || {
                 storage.read_raw_sector(lba, &mut local)
             })
             .await
@@ -1793,7 +1761,7 @@ async fn handle_msc_sd_req(
                 let guard = MSC_SECTOR_BUF.lock().await;
                 local.copy_from_slice(&*guard);
             }
-            let ok = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+            let ok = sd_step(spi_bus, spi_bus.profile.data_khz, || {
                 storage.write_raw_sector(lba, &local)
             })
             .await
@@ -1806,7 +1774,7 @@ async fn handle_msc_sd_req(
 
 async fn handle_webui_sd_req(
     storage: &mut StorageManager,
-    spi_bus: &'static SharedSpiBus,
+    spi_bus: SdSpiBus,
     tagged: TaggedWebUiSdRequest,
 ) {
     let req_id = tagged.req_id;
@@ -1829,7 +1797,7 @@ async fn handle_webui_sd_req(
     }
     let resp = match tagged.req {
         WebUiSdRequest::ListDir { path } => {
-            let res = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+            let res = sd_step(spi_bus, spi_bus.profile.data_khz, || {
                 storage.list_path(path.as_str(), 0, 32)
             })
             .await;
@@ -1849,7 +1817,7 @@ async fn handle_webui_sd_req(
             WebUiSdResponse::DirListed { ok }
         }
         WebUiSdRequest::FileLength { path, filename } => {
-            let res = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+            let res = sd_step(spi_bus, spi_bus.profile.data_khz, || {
                 storage.file_length_at_path(path.as_str(), filename.as_str())
             })
             .await;
@@ -1868,7 +1836,7 @@ async fn handle_webui_sd_req(
         } => {
             let mut local = [0u8; SD_CHUNK_BYTES];
             let want = (max_len as usize).min(SD_CHUNK_BYTES);
-            let res = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+            let res = sd_step(spi_bus, spi_bus.profile.data_khz, || {
                 storage.read_file_chunk_at_offset(
                     path.as_str(),
                     filename.as_str(),
@@ -1913,7 +1881,7 @@ async fn handle_webui_sd_req(
                 let guard = WEBUI_SD_BUF.lock().await;
                 local[..n].copy_from_slice(&guard[..n]);
             }
-            let res = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+            let res = sd_step(spi_bus, spi_bus.profile.data_khz, || {
                 storage.write_file_chunk_at_path(
                     path.as_str(),
                     filename.as_str(),
@@ -1930,7 +1898,7 @@ async fn handle_webui_sd_req(
             WebUiSdResponse::Ok(res.is_ok())
         }
         WebUiSdRequest::DeleteEntry { path, filename } => {
-            let res = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+            let res = sd_step(spi_bus, spi_bus.profile.data_khz, || {
                 storage.delete_entry(path.as_str(), filename.as_str())
             })
             .await;
@@ -1942,7 +1910,7 @@ async fn handle_webui_sd_req(
             WebUiSdResponse::Ok(res.is_ok())
         }
         WebUiSdRequest::NextAudioSeq => {
-            let res = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+            let res = sd_step(spi_bus, spi_bus.profile.data_khz, || {
                 storage.ensure_audio_dir_and_next_seq()
             })
             .await;
@@ -1957,7 +1925,7 @@ async fn handle_webui_sd_req(
             }
         }
         WebUiSdRequest::NextGpsSeq => {
-            let res = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+            let res = sd_step(spi_bus, spi_bus.profile.data_khz, || {
                 storage.ensure_gps_dir_and_next_seq()
             })
             .await;
@@ -1972,7 +1940,7 @@ async fn handle_webui_sd_req(
             }
         }
         WebUiSdRequest::PatchWavHeader { filename, header } => {
-            let res = sd_step(spi_bus, SPI_FREQ_SD_DATA_KHZ, || {
+            let res = sd_step(spi_bus, spi_bus.profile.data_khz, || {
                 storage.patch_file_header_at_path("/ether/audio", filename.as_str(), &header)
             })
             .await;

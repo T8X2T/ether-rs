@@ -3,21 +3,23 @@
 use crate::{
     hal::{
         board::EncoderInputs,
-        input::{InputEvent, QuadratureDecoder, RapidPressTracker},
+        input::{BoardInput, InputEvent, RapidPressTracker, RotaryBoardInput},
     },
     sys::{
         bus::{INPUT_EVENTS, INPUT_STOP, INPUT_STOPPED},
         power_ctl::{enter_deep_sleep_rtc, power_cut_immediate},
     },
 };
-use embassy_futures::select::{Either, Either3, Either5, Either6, select, select3, select5, select6};
+use embassy_futures::select::{
+    Either, Either3, Either5, Either6, select, select3, select5, select6,
+};
 use embassy_time::{Duration, Instant, Timer};
 use esp_hal::{peripherals::LPWR, system::software_reset};
 use esp_println::println;
 
 #[embassy_executor::task]
 pub async fn input_task(mut enc: EncoderInputs) {
-    let mut decoder = QuadratureDecoder::new(enc.ina.is_high(), enc.inb.is_high());
+    let mut board_input = RotaryBoardInput::new(enc.ina.is_high(), enc.inb.is_high());
     let mut reset_tracker = RapidPressTracker::new(5, 1200);
     let mut sel_down_ms: Option<u64> = None;
     let mut sel_long_sent = false;
@@ -65,11 +67,17 @@ pub async fn input_task(mut enc: EncoderInputs) {
                 }
                 let remaining = Duration::from_secs(3) - elapsed;
                 let tick = remaining.min(Duration::from_millis(100));
-                match select3(enc.back.wait_for_high(), Timer::after(tick), INPUT_STOP.wait()).await
+                match select3(
+                    enc.back.wait_for_high(),
+                    Timer::after(tick),
+                    INPUT_STOP.wait(),
+                )
+                .await
                 {
                     Either3::First(()) => {
                         let candidate_release = Instant::now();
-                        match select(Timer::after(Duration::from_millis(8)), INPUT_STOP.wait()).await
+                        match select(Timer::after(Duration::from_millis(8)), INPUT_STOP.wait())
+                            .await
                         {
                             Either::First(()) => {
                                 if enc.back.is_low() {
@@ -113,7 +121,7 @@ pub async fn input_task(mut enc: EncoderInputs) {
                 if held_ms >= 1500 {
                     reset_tracker.reset();
                 } else {
-                    let _ = INPUT_EVENTS.try_send(InputEvent::BackShort);
+                    let _ = INPUT_EVENTS.try_send(InputEvent::Back);
                 }
             }
             continue;
@@ -134,12 +142,13 @@ pub async fn input_task(mut enc: EncoderInputs) {
             }
 
             let now_ms = Instant::now().as_millis();
-            let step = decoder.update(enc.ina.is_high(), enc.inb.is_high(), now_ms);
-            if step != 0 {
-                let _ = INPUT_EVENTS.try_send(InputEvent::EncoderStep(step));
+            if let Some(event) =
+                board_input.navigation_event(enc.ina.is_high(), enc.inb.is_high(), now_ms)
+            {
+                let _ = INPUT_EVENTS.try_send(event);
             }
             if enc.key.is_low() && sel_down_ms.is_none() {
-                sel_suppressed = decoder.is_sel_locked(now_ms);
+                sel_suppressed = board_input.selection_locked(now_ms);
                 sel_down_ms = Some(now_ms);
                 sel_long_sent = false;
             }
@@ -159,9 +168,10 @@ pub async fn input_task(mut enc: EncoderInputs) {
             }
 
             let now_ms = Instant::now().as_millis();
-            let step = decoder.update(enc.ina.is_high(), enc.inb.is_high(), now_ms);
-            if step != 0 {
-                let _ = INPUT_EVENTS.try_send(InputEvent::EncoderStep(step));
+            if let Some(event) =
+                board_input.navigation_event(enc.ina.is_high(), enc.inb.is_high(), now_ms)
+            {
+                let _ = INPUT_EVENTS.try_send(event);
             }
 
             if enc.key.is_low() {
@@ -177,7 +187,7 @@ pub async fn input_task(mut enc: EncoderInputs) {
                 let sent_or_ignored = sel_suppressed
                     || sel_long_sent
                     || now_ms.saturating_sub(down) < 12
-                    || INPUT_EVENTS.try_send(InputEvent::SelectShort).is_ok();
+                    || INPUT_EVENTS.try_send(InputEvent::Select).is_ok();
                 if sent_or_ignored {
                     sel_down_ms = None;
                     sel_long_sent = false;

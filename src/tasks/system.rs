@@ -1,25 +1,21 @@
-//! System background tasks: PMIC/fuel gauge monitor and WS2812B RGB LED ring controller.
+//! System background tasks: PMIC/fuel gauge monitor and board RGB LED controller.
 
 use crate::{
+    boards::board::{LED_COUNT, LedDevice, LedPin, LedTxChannel},
+    hal::{
+        board::{PowerGaugeDevices, recover_i2c0_runtime},
+        led::{LedBrightness, LedColor, Rgb},
+        power::BatteryMonitor,
+    },
     sys::bus::{
         BATTERY_TELEMETRY, LED_COMMANDS, LED_CONFIG_READY, LED_RMT_RELEASED, LED_RMT_RETURN,
         LedCommand, POWER_COMMANDS, PowerCommand, RMT_BORROW_STATE, RmtBorrowState, SendCh0,
         TELEMETRY_SNAPSHOT,
     },
-    hal::{
-        board::{PowerGaugeDevices, recover_i2c0_runtime},
-        led::{LedBrightness, LedColor, Rgb, Ws2812Ring},
-        power::BatteryMonitor,
-    },
 };
 use embassy_futures::select::{Either, select};
 use embassy_time::{Duration, Timer};
-use esp_hal::{
-    Async,
-    peripherals::{GPIO14, TIMG0},
-    rmt::ChannelCreator,
-    timer::timg::Wdt,
-};
+use esp_hal::{peripherals::TIMG0, timer::timg::Wdt};
 use esp_println::println;
 
 #[embassy_executor::task]
@@ -91,14 +87,14 @@ pub async fn power_gauge_task(devs: PowerGaugeDevices, mut wdt: Wdt<TIMG0<'stati
 }
 
 #[embassy_executor::task]
-pub async fn rgb_led_task(pin: GPIO14<'static>, tx_creator: ChannelCreator<Async, 0>) {
-    let mut ring = Ws2812Ring::new(pin, tx_creator);
+pub async fn rgb_led_task(pin: LedPin, tx_creator: LedTxChannel) {
+    let mut ring = LedDevice::new(pin, tx_creator);
     let mut user_color = LedColor::Teal;
     let mut user_brightness = LedBrightness::Pct25;
     let mut override_rgb: Option<Rgb> = None;
 
     Timer::after(Duration::from_millis(10)).await;
-    // Keep WS2812B ring dark at boot until /ether/CONFIG.CFG is loaded (avoids default Teal flash).
+    // Keep the ring dark at boot until /ether/CONFIG.CFG is loaded (avoids default Teal flash).
     let _ = ring
         .set_rgb(Rgb { r: 0, g: 0, b: 0 }, LedBrightness::Pct0)
         .await;
@@ -111,7 +107,7 @@ pub async fn rgb_led_task(pin: GPIO14<'static>, tx_creator: ChannelCreator<Async
     }
 
     if ring.set_color(user_color, user_brightness).await {
-        println!("[led] init ok (8x WS2812B on GPIO14)");
+        println!("[led] init ok ({} pixels)", LED_COUNT);
     }
 
     loop {

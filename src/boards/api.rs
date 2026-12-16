@@ -58,6 +58,64 @@ pub trait DisplaySpec {
     const Y_OFFSET: u16;
 }
 
+pub const fn strip_buffer_bytes<S: DisplaySpec>() -> usize {
+    S::WIDTH as usize * S::STRIP_LINES as usize * S::PIXEL_BYTES
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpiFrequencyProfile {
+    pub khz: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SdSpiProfile {
+    pub init_khz: u32,
+    pub data_khz: u32,
+}
+
+pub trait AudioDisplayMuxContract: Copy {
+    type Guard<'a>
+    where
+        Self: 'a;
+
+    async fn lock(&self) -> Self::Guard<'_>;
+    fn speaker_active(&self) -> bool;
+    fn set_speaker_active(&self, active: bool);
+    fn notify_display_reinit(&self);
+    async fn wait_display_reinit(&self);
+    fn display_reinit_pending(&self) -> bool;
+    fn clear_display_reinit(&self);
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+pub struct NoopAudioDisplayMux;
+
+#[allow(dead_code)]
+impl AudioDisplayMuxContract for NoopAudioDisplayMux {
+    type Guard<'a> = ();
+
+    async fn lock(&self) {}
+
+    fn speaker_active(&self) -> bool {
+        false
+    }
+
+    fn set_speaker_active(&self, _active: bool) {}
+
+    fn notify_display_reinit(&self) {}
+
+    async fn wait_display_reinit(&self) {
+        core::future::pending().await
+    }
+
+    fn display_reinit_pending(&self) -> bool {
+        false
+    }
+
+    fn clear_display_reinit(&self) {}
+}
+
 #[allow(dead_code)]
 pub trait BoardResourceContract {
     type Display;

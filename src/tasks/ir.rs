@@ -1,19 +1,19 @@
 //! Infrared RMT transceiver task: raw/decoded RX, TV-B-Gone, and borrowed-CH0 TX.
 
 use crate::{
-    sys::{
-        bus::{
-            APP_EVENTS, AppEvent, GROVE_43_44_LOCK, IR_COMMANDS, IR_GROVE_ACTIVE, IR_TELEMETRY,
-            IrCommand, IrTelemetry, LED_COMMANDS, LedCommand, RMT_TX_BORROW_GATE, acquire_led_ch0,
-            release_led_ch0,
-        },
-        staging::IR_RAW_STAGING,
-    },
     hal::led::Rgb,
     modules::ir::{
         protocols::{TVBGONE_CODES, encode_ir},
         rmt_ir::{IrPinMode, IrTransceiver, MAX_IR_TIMINGS},
         universal::IrUniversalCategory,
+    },
+    sys::{
+        bus::{
+            APP_EVENTS, AppEvent, GROVE_PINS_LOCK, IR_ALT_PINS_ACTIVE, IR_COMMANDS, IR_TELEMETRY,
+            IrCommand, IrTelemetry, LED_COMMANDS, LedCommand, RMT_TX_BORROW_GATE, acquire_led_ch0,
+            release_led_ch0,
+        },
+        staging::IR_RAW_STAGING,
     },
 };
 use core::sync::atomic::Ordering;
@@ -41,7 +41,11 @@ async fn transmit_ir_borrowed(ir: &mut IrTransceiver, freq_hz: u32, timings: &[i
 
 async fn run_tvbgone(ir: &mut IrTransceiver) -> Option<IrCommand> {
     let total = TVBGONE_CODES.len() as u8;
-    let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb { r: 220, g: 24, b: 0 }));
+    let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
+        r: 220,
+        g: 24,
+        b: 0,
+    }));
 
     for (idx, frame) in TVBGONE_CODES.iter().enumerate() {
         if let Ok(cmd) = IR_COMMANDS.try_receive() {
@@ -65,7 +69,12 @@ async fn run_tvbgone(ir: &mut IrTransceiver) -> Option<IrCommand> {
             done: false,
         });
 
-        match select(IR_COMMANDS.receive(), Timer::after(Duration::from_millis(65))).await {
+        match select(
+            IR_COMMANDS.receive(),
+            Timer::after(Duration::from_millis(65)),
+        )
+        .await
+        {
             Either::First(cmd) => {
                 let _ = APP_EVENTS.try_send(AppEvent::TvBGoneProgress {
                     sent: (idx + 1) as u8,
@@ -96,7 +105,11 @@ async fn run_universal_sweep(
 ) -> Option<IrCommand> {
     let table = category.codes();
     let total = table.len() as u8;
-    let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb { r: 220, g: 80, b: 0 }));
+    let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
+        r: 220,
+        g: 80,
+        b: 0,
+    }));
 
     for (idx, entry) in table.iter().enumerate() {
         if let Ok(cmd) = IR_COMMANDS.try_receive() {
@@ -122,7 +135,12 @@ async fn run_universal_sweep(
             done: false,
         });
 
-        match select(IR_COMMANDS.receive(), Timer::after(Duration::from_millis(65))).await {
+        match select(
+            IR_COMMANDS.receive(),
+            Timer::after(Duration::from_millis(65)),
+        )
+        .await
+        {
             Either::First(cmd) => {
                 let _ = APP_EVENTS.try_send(AppEvent::IrUniversalProgress {
                     sent: (idx + 1) as u8,
@@ -160,30 +178,31 @@ pub async fn ir_task(mut ir: IrTransceiver) {
             c
         } else {
             match mode {
-                IrMode::Rx => match select(IR_COMMANDS.receive(), ir.capture_raw(&mut ir_buf)).await
-                {
-                    Either::First(c) => {
-                        ir.reset_rx();
-                        c
-                    }
-                    Either::Second(count) => {
-                        if count > 0 {
-                            let frame = IrTransceiver::decode(&ir_buf);
-                            {
-                                let mut raw = IR_RAW_STAGING.lock().await;
-                                raw.clear();
-                                let _ = raw.extend_from_slice(&ir_buf);
-                            }
-                            let _ = IR_TELEMETRY.try_send(IrTelemetry {
-                                frame,
-                                raw_pulses: count as u16,
-                            });
-                        } else {
-                            Timer::after(Duration::from_millis(5)).await;
+                IrMode::Rx => {
+                    match select(IR_COMMANDS.receive(), ir.capture_raw(&mut ir_buf)).await {
+                        Either::First(c) => {
+                            ir.reset_rx();
+                            c
                         }
-                        continue;
+                        Either::Second(count) => {
+                            if count > 0 {
+                                let frame = IrTransceiver::decode(&ir_buf);
+                                {
+                                    let mut raw = IR_RAW_STAGING.lock().await;
+                                    raw.clear();
+                                    let _ = raw.extend_from_slice(&ir_buf);
+                                }
+                                let _ = IR_TELEMETRY.try_send(IrTelemetry {
+                                    frame,
+                                    raw_pulses: count as u16,
+                                });
+                            } else {
+                                Timer::after(Duration::from_millis(5)).await;
+                            }
+                            continue;
+                        }
                     }
-                },
+                }
                 IrMode::Idle => IR_COMMANDS.receive().await,
             }
         };
@@ -212,9 +231,9 @@ pub async fn ir_task(mut ir: IrTransceiver) {
                 pending_cmd = run_universal_sweep(&mut ir, category).await;
             }
             IrCommand::SetPinMode(pin_mode) => {
-                let _grove_lock = GROVE_43_44_LOCK.lock().await;
+                let _grove_lock = GROVE_PINS_LOCK.lock().await;
                 ir.set_pin_mode(pin_mode);
-                IR_GROVE_ACTIVE.store(pin_mode != IrPinMode::Onboard, Ordering::Release);
+                IR_ALT_PINS_ACTIVE.store(pin_mode != IrPinMode::Onboard, Ordering::Release);
             }
             IrCommand::SendFrame(frame) => {
                 let encoded = encode_ir(&frame);

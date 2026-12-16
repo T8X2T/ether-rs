@@ -1,0 +1,356 @@
+#[cfg(target_arch = "xtensa")]
+use super::DisplayDevice;
+#[cfg(target_arch = "xtensa")]
+use crate::{
+    boards::api::{AudioDisplayMuxContract, SpiFrequencyProfile},
+    hal::{
+        bus::{SPI_TRANSACTION_GATE, SharedSpiBus, SharedSpiDevice, set_spi_freq_khz},
+        display::{DisplayBrightness, DisplayPort, ScreenRotation, StripCanvas},
+    },
+};
+#[cfg(target_arch = "xtensa")]
+use embassy_time::{Duration, Timer};
+#[cfg(target_arch = "xtensa")]
+use embedded_graphics_core::{
+    Pixel,
+    draw_target::DrawTarget,
+    geometry::{OriginDimensions, Size},
+    pixelcolor::Rgb565,
+};
+#[cfg(target_arch = "xtensa")]
+use embedded_hal_async::spi::SpiDevice;
+#[cfg(target_arch = "xtensa")]
+use esp_hal::{
+    gpio::Output,
+    ledc::{
+        LowSpeed,
+        channel::{self as ledc_channel, ChannelHW as _},
+    },
+};
+
+#[cfg(target_arch = "xtensa")]
+use crate::boards::board::{
+    DISPLAY_X_OFFSET as X_OFFSET, DISPLAY_Y_OFFSET as Y_OFFSET, SCREEN_HEIGHT, SCREEN_WIDTH,
+    STRIP_HEIGHT,
+};
+
+#[cfg(target_arch = "xtensa")]
+const IDLE_DIM_DUTY_8BIT: u32 = 18;
+
+#[cfg(target_arch = "xtensa")]
+mod cmd {
+    pub const SWRESET: u8 = 0x01;
+    pub const SLPIN: u8 = 0x10;
+    pub const SLPOUT: u8 = 0x11;
+    pub const NORON: u8 = 0x13;
+    pub const INVON: u8 = 0x21;
+    pub const DISPON: u8 = 0x29;
+    pub const CASET: u8 = 0x2A;
+    pub const RASET: u8 = 0x2B;
+    pub const RAMWR: u8 = 0x2C;
+    pub const MADCTL: u8 = 0x36;
+    pub const COLMOD: u8 = 0x3A;
+}
+
+#[cfg(target_arch = "xtensa")]
+pub struct St7789 {
+    spi: SharedSpiDevice,
+    spi_bus: &'static SharedSpiBus,
+    dc: Output<'static>,
+    bl: ledc_channel::Channel<'static, LowSpeed>,
+    canvas: StripCanvas,
+    spi_profile: SpiFrequencyProfile,
+    audio_mux: super::TEmbedAudioDisplayMux,
+}
+
+#[cfg(target_arch = "xtensa")]
+impl St7789 {
+    pub fn new(dev: DisplayDevice, strip_buf: &'static mut [u8]) -> Self {
+        Self {
+            spi: dev.spi,
+            spi_bus: dev.spi_bus,
+            dc: dev.dc,
+            bl: dev.bl,
+            canvas: StripCanvas::new(strip_buf),
+            spi_profile: dev.spi_profile,
+            audio_mux: dev.audio_display_mux,
+        }
+    }
+
+    pub async fn set_rotation(&mut self, rotation: ScreenRotation) {
+        let _gate = SPI_TRANSACTION_GATE.lock().await;
+        if set_spi_freq_khz(self.spi_bus, self.spi_profile.khz)
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let _ = self
+            .write_cmd_data_locked(cmd::MADCTL, &[rotation_madctl(rotation)])
+            .await;
+    }
+
+    pub fn set_brightness(&mut self, level: DisplayBrightness) {
+        self.bl.set_duty_hw(level.gamma_duty_8bit());
+    }
+
+    pub fn set_backlight_dim(&mut self) {
+        self.bl.set_duty_hw(IDLE_DIM_DUTY_8BIT);
+    }
+
+    pub fn set_backlight_off(&mut self) {
+        self.bl.set_duty_hw(0);
+    }
+
+    pub async fn init(&mut self) {
+        self.set_backlight_off();
+        let _ = self.write_cmd(cmd::SWRESET).await;
+        Timer::after(Duration::from_millis(150)).await;
+
+        let _ = self.write_cmd(cmd::SLPOUT).await;
+        Timer::after(Duration::from_millis(120)).await;
+
+        {
+            let _gate = SPI_TRANSACTION_GATE.lock().await;
+            if set_spi_freq_khz(self.spi_bus, self.spi_profile.khz)
+                .await
+                .is_ok()
+            {
+                let _ = self.write_cmd_locked(cmd::NORON).await;
+                let _ = self.write_cmd_data_locked(cmd::MADCTL, &[0xA0]).await;
+                let _ = self.write_cmd_data_locked(cmd::COLMOD, &[0x55]).await;
+            }
+        }
+        Timer::after(Duration::from_millis(10)).await;
+
+        {
+            let _gate = SPI_TRANSACTION_GATE.lock().await;
+            if set_spi_freq_khz(self.spi_bus, self.spi_profile.khz)
+                .await
+                .is_ok()
+            {
+                let _ = self.write_cmd_locked(cmd::INVON).await;
+                let _ = self
+                    .set_window_locked(0, 0, SCREEN_WIDTH - 1, SCREEN_HEIGHT - 1)
+                    .await;
+            }
+        }
+        Timer::after(Duration::from_millis(120)).await;
+
+        let _ = self.write_cmd(cmd::DISPON).await;
+        Timer::after(Duration::from_millis(120)).await;
+    }
+
+    /// Re-initializes ST7789 registers and orientation after shared audio/display pin use.
+    pub async fn reinit_after_audio(
+        &mut self,
+        rotation: ScreenRotation,
+        brightness: DisplayBrightness,
+    ) {
+        let _ = self.write_cmd(cmd::SWRESET).await;
+        Timer::after(Duration::from_millis(120)).await;
+
+        let _ = self.write_cmd(cmd::SLPOUT).await;
+        Timer::after(Duration::from_millis(120)).await;
+
+        {
+            let _gate = SPI_TRANSACTION_GATE.lock().await;
+            if set_spi_freq_khz(self.spi_bus, self.spi_profile.khz)
+                .await
+                .is_ok()
+            {
+                let _ = self.write_cmd_locked(cmd::NORON).await;
+                let _ = self
+                    .write_cmd_data_locked(cmd::MADCTL, &[rotation_madctl(rotation)])
+                    .await;
+                let _ = self.write_cmd_data_locked(cmd::COLMOD, &[0x55]).await;
+            }
+        }
+        Timer::after(Duration::from_millis(10)).await;
+
+        {
+            let _gate = SPI_TRANSACTION_GATE.lock().await;
+            if set_spi_freq_khz(self.spi_bus, self.spi_profile.khz)
+                .await
+                .is_ok()
+            {
+                let _ = self.write_cmd_locked(cmd::INVON).await;
+                let _ = self
+                    .set_window_locked(0, 0, SCREEN_WIDTH - 1, SCREEN_HEIGHT - 1)
+                    .await;
+            }
+        }
+        Timer::after(Duration::from_millis(60)).await;
+
+        let _ = self.write_cmd(cmd::DISPON).await;
+        Timer::after(Duration::from_millis(60)).await;
+        self.set_brightness(brightness);
+    }
+
+    pub async fn sleep(&mut self) {
+        self.set_backlight_off();
+        let _ = self.write_cmd(cmd::SLPIN).await;
+        Timer::after(Duration::from_millis(120)).await;
+    }
+
+    pub fn begin_strip(&mut self, y_start: u16, bg: Rgb565) {
+        self.canvas.begin_strip(y_start, bg);
+    }
+
+    pub async fn flush_strip(&mut self) -> Result<(), ()> {
+        let y0 = self.canvas.y().min(SCREEN_HEIGHT.saturating_sub(1));
+        let rows = STRIP_HEIGHT.min(SCREEN_HEIGHT.saturating_sub(y0));
+        if rows == 0 {
+            return Ok(());
+        }
+
+        let _gate = SPI_TRANSACTION_GATE.lock().await;
+        if self.audio_mux.speaker_active() {
+            return Err(());
+        }
+        set_spi_freq_khz(self.spi_bus, self.spi_profile.khz)
+            .await
+            .map_err(|_| ())?;
+        self.set_window_locked(0, y0, SCREEN_WIDTH - 1, y0 + rows - 1)
+            .await?;
+
+        let byte_len = SCREEN_WIDTH as usize * rows as usize * 2;
+        self.write_cmd_locked(cmd::RAMWR).await?;
+        self.dc.set_high();
+        self.spi
+            .write(&self.canvas.bytes()[..byte_len])
+            .await
+            .map_err(|_| ())
+    }
+
+    async fn set_window_locked(&mut self, x0: u16, y0: u16, x1: u16, y1: u16) -> Result<(), ()> {
+        let cx0 = X_OFFSET + x0;
+        let cx1 = X_OFFSET + x1;
+        let ry0 = Y_OFFSET + y0;
+        let ry1 = Y_OFFSET + y1;
+
+        self.write_cmd_data_locked(
+            cmd::CASET,
+            &[
+                (cx0 >> 8) as u8,
+                (cx0 & 0xFF) as u8,
+                (cx1 >> 8) as u8,
+                (cx1 & 0xFF) as u8,
+            ],
+        )
+        .await?;
+        self.write_cmd_data_locked(
+            cmd::RASET,
+            &[
+                (ry0 >> 8) as u8,
+                (ry0 & 0xFF) as u8,
+                (ry1 >> 8) as u8,
+                (ry1 & 0xFF) as u8,
+            ],
+        )
+        .await
+    }
+
+    async fn write_cmd(&mut self, c: u8) -> Result<(), ()> {
+        let _gate = SPI_TRANSACTION_GATE.lock().await;
+        if self.audio_mux.speaker_active() {
+            return Err(());
+        }
+        set_spi_freq_khz(self.spi_bus, self.spi_profile.khz)
+            .await
+            .map_err(|_| ())?;
+        self.write_cmd_locked(c).await
+    }
+
+    async fn write_cmd_locked(&mut self, c: u8) -> Result<(), ()> {
+        self.dc.set_low();
+        self.spi.write(&[c]).await.map_err(|_| ())
+    }
+
+    async fn write_cmd_data_locked(&mut self, c: u8, data: &[u8]) -> Result<(), ()> {
+        self.dc.set_low();
+        self.spi.write(&[c]).await.map_err(|_| ())?;
+        if !data.is_empty() {
+            self.dc.set_high();
+            self.spi.write(data).await.map_err(|_| ())?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+impl OriginDimensions for St7789 {
+    fn size(&self) -> Size {
+        Size::new(SCREEN_WIDTH as u32, SCREEN_HEIGHT as u32)
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+impl DrawTarget for St7789 {
+    type Color = Rgb565;
+    type Error = core::convert::Infallible;
+
+    fn draw_iter<I>(&mut self, pixels: I) -> Result<(), Self::Error>
+    where
+        I: IntoIterator<Item = Pixel<Self::Color>>,
+    {
+        self.canvas.draw_iter(pixels)
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+fn rotation_madctl(rotation: ScreenRotation) -> u8 {
+    match rotation {
+        ScreenRotation::Deg0 => 0xA0,
+        ScreenRotation::Deg180 => 0x60,
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+impl DisplayPort for St7789 {
+    type AudioMux = super::TEmbedAudioDisplayMux;
+
+    fn begin_strip(&mut self, y: u16, bg: Rgb565) {
+        St7789::begin_strip(self, y, bg);
+    }
+
+    async fn flush_strip(&mut self) -> Result<(), ()> {
+        St7789::flush_strip(self).await
+    }
+
+    async fn init(&mut self) {
+        St7789::init(self).await;
+    }
+
+    async fn set_rotation(&mut self, rotation: ScreenRotation) {
+        St7789::set_rotation(self, rotation).await;
+    }
+
+    fn set_brightness(&mut self, brightness: DisplayBrightness) {
+        St7789::set_brightness(self, brightness);
+    }
+
+    fn set_backlight_dim(&mut self) {
+        St7789::set_backlight_dim(self);
+    }
+
+    fn set_backlight_off(&mut self) {
+        St7789::set_backlight_off(self);
+    }
+
+    async fn sleep(&mut self) {
+        St7789::sleep(self).await;
+    }
+
+    async fn reinit_after_audio(
+        &mut self,
+        rotation: ScreenRotation,
+        brightness: DisplayBrightness,
+    ) {
+        St7789::reinit_after_audio(self, rotation, brightness).await;
+    }
+
+    fn audio_mux(&self) -> &Self::AudioMux {
+        &self.audio_mux
+    }
+}
