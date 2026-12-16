@@ -138,7 +138,9 @@ mod xtensa_impl {
         msc_sd_read_sector, msc_sd_write_sector,
     };
     use core::mem::MaybeUninit;
-    use core::sync::atomic::Ordering;
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
+    use embassy_time::Duration;
     use embassy_usb::{
         Builder, Handler,
         control::{InResponse, OutResponse, Recipient, Request, RequestType},
@@ -148,6 +150,10 @@ mod xtensa_impl {
 
     const MSC_REQ_GET_MAX_LUN: u8 = 0xFE;
     const MSC_REQ_BOMSR: u8 = 0xFF;
+    const OUT_TRANSFER_TIMEOUT: Duration = Duration::from_secs(2);
+
+    static BOT_RESET_GENERATION: AtomicU32 = AtomicU32::new(0);
+    static BOT_RESET_SIGNAL: Signal<CriticalSectionRawMutex, u32> = Signal::new();
 
     pub struct MscState {
         control: MaybeUninit<MscControl>,
@@ -182,11 +188,19 @@ mod xtensa_impl {
 
         fn control_out(&mut self, req: Request, _data: &[u8]) -> Option<OutResponse> {
             if (req.request_type, req.recipient, req.index)
-                != (RequestType::Class, Recipient::Interface, self.if_num.0 as u16)
+                != (
+                    RequestType::Class,
+                    Recipient::Interface,
+                    self.if_num.0 as u16,
+                )
             {
                 return None;
             }
-            if req.request == MSC_REQ_BOMSR {
+            if req.request == MSC_REQ_BOMSR && req.value == 0 && req.length == 0 {
+                let generation = BOT_RESET_GENERATION
+                    .fetch_add(1, Ordering::AcqRel)
+                    .wrapping_add(1);
+                BOT_RESET_SIGNAL.signal(generation);
                 Some(OutResponse::Accepted)
             } else {
                 Some(OutResponse::Rejected)
@@ -235,16 +249,19 @@ mod xtensa_impl {
             true
         }
 
-        async fn read_bulk_exact(&mut self, out: &mut [u8]) -> bool {
+        async fn read_bulk_exact(&mut self, out: &mut [u8]) -> usize {
             let mut off = 0usize;
-            while off < out.len() {
-                let end = (off + 64).min(out.len());
-                match self.ep_out.read(&mut out[off..end]).await {
-                    Ok(n) if n > 0 => off += n,
-                    _ => return false,
+            let read = async {
+                while off < out.len() {
+                    let end = (off + 64).min(out.len());
+                    match self.ep_out.read(&mut out[off..end]).await {
+                        Ok(n) if n > 0 => off += n,
+                        _ => break,
+                    }
                 }
-            }
-            true
+            };
+            let _ = embassy_time::with_timeout(OUT_TRANSFER_TIMEOUT, read).await;
+            off
         }
 
         async fn send_csw(&mut self, tag: u32, residue: u32, status: u8) {
@@ -252,24 +269,59 @@ mod xtensa_impl {
             let _ = self.ep_in.write(&csw).await;
         }
 
-        async fn drain_out_bytes(&mut self, total: u32) -> u32 {
+        async fn drain_out_bytes(&mut self, total: u32) -> bool {
             let mut rem = total;
             let mut discard = [0u8; 64];
-            while rem > 0 {
-                let want = (rem as usize).min(discard.len());
-                match self.ep_out.read(&mut discard[..want]).await {
-                    Ok(n) if n > 0 => rem = rem.saturating_sub(n as u32),
-                    _ => break,
+            let drain = async {
+                while rem > 0 {
+                    let want = (rem as usize).min(discard.len());
+                    match self.ep_out.read(&mut discard[..want]).await {
+                        Ok(n) if n > 0 => rem = rem.saturating_sub(n as u32),
+                        _ => return false,
+                    }
                 }
-            }
-            rem
+                true
+            };
+            embassy_time::with_timeout(OUT_TRANSFER_TIMEOUT, drain)
+                .await
+                .unwrap_or(false)
         }
 
-        async fn drain_out_if_needed(&mut self, cbw: &Cbw) -> u32 {
+        async fn drain_out_if_needed(&mut self, cbw: &Cbw) -> Option<u32> {
             if cbw.data_transfer_len > 0 && (cbw.flags & 0x80) == 0 {
-                self.drain_out_bytes(cbw.data_transfer_len).await
+                self.drain_out_bytes(cbw.data_transfer_len)
+                    .await
+                    .then_some(0)
             } else {
-                cbw.data_transfer_len
+                Some(cbw.data_transfer_len)
+            }
+        }
+
+        async fn drain_out_or_wait_for_reset(
+            &mut self,
+            cbw: &Cbw,
+            reset_generation: u32,
+        ) -> Option<u32> {
+            match self.drain_out_if_needed(cbw).await {
+                Some(residue) => Some(residue),
+                None => {
+                    esp_println::println!("[msc] incomplete OUT drain; waiting for BOT reset");
+                    self.wait_for_bot_reset(reset_generation).await;
+                    None
+                }
+            }
+        }
+
+        async fn wait_for_bot_reset(&mut self, reset_generation: u32) {
+            // Embassy's endpoint abstraction has no device-side stall method. Withhold the CSW
+            // and stop consuming bulk data until the host's BOT reset recovery sequence arrives.
+            loop {
+                if BOT_RESET_GENERATION.load(Ordering::Acquire) != reset_generation {
+                    return;
+                }
+                if BOT_RESET_SIGNAL.wait().await != reset_generation {
+                    return;
+                }
             }
         }
 
@@ -289,6 +341,7 @@ mod xtensa_impl {
                 let Some(cbw) = Cbw::parse(&cbw_buf[..n]) else {
                     continue;
                 };
+                let reset_generation = BOT_RESET_GENERATION.load(Ordering::Acquire);
 
                 let mounted = USB_MSC_ACTIVE.load(Ordering::Acquire);
                 if mounted && !self.was_mounted {
@@ -303,7 +356,12 @@ mod xtensa_impl {
 
                 if cbw.lun != 0 {
                     self.sense = (0x05, 0x25, 0x00); // Illegal Request - Logical Unit Not Supported
-                    let residue = self.drain_out_if_needed(&cbw).await;
+                    let Some(residue) = self
+                        .drain_out_or_wait_for_reset(&cbw, reset_generation)
+                        .await
+                    else {
+                        continue;
+                    };
                     self.send_csw(cbw.tag, residue, CSW_STATUS_FAILED).await;
                     continue;
                 }
@@ -449,7 +507,12 @@ mod xtensa_impl {
                         let (lba, blocks) = cbw.rw10_params();
                         if !mounted || self.cached_blocks == 0 {
                             self.sense = (0x02, 0x3A, 0x00);
-                            let residue = self.drain_out_if_needed(&cbw).await;
+                            let Some(residue) = self
+                                .drain_out_or_wait_for_reset(&cbw, reset_generation)
+                                .await
+                            else {
+                                continue;
+                            };
                             self.send_csw(cbw.tag, residue, CSW_STATUS_FAILED).await;
                             continue;
                         }
@@ -457,24 +520,35 @@ mod xtensa_impl {
                         let end_lba = lba.checked_add(blocks as u32);
                         if end_lba.is_none_or(|end| end > self.cached_blocks) {
                             self.sense = (0x05, 0x21, 0x00); // Illegal Request - LBA Out of Range
-                            let residue = self.drain_out_if_needed(&cbw).await;
+                            let Some(residue) = self
+                                .drain_out_or_wait_for_reset(&cbw, reset_generation)
+                                .await
+                            else {
+                                continue;
+                            };
                             self.send_csw(cbw.tag, residue, CSW_STATUS_FAILED).await;
                             continue;
                         }
                         if cbw.data_transfer_len != expected_bytes {
                             self.sense = (0x05, 0x24, 0x00); // Illegal Request - Invalid Field in CDB
-                            let residue = self.drain_out_if_needed(&cbw).await;
+                            let Some(residue) = self
+                                .drain_out_or_wait_for_reset(&cbw, reset_generation)
+                                .await
+                            else {
+                                continue;
+                            };
                             self.send_csw(cbw.tag, residue, CSW_STATUS_FAILED).await;
                             continue;
                         }
                         let mut ok = true;
                         let mut recv_bytes: u32 = 0;
                         for b in 0..blocks {
-                            if !self.read_bulk_exact(&mut sector).await {
+                            let received = self.read_bulk_exact(&mut sector).await;
+                            recv_bytes = recv_bytes.saturating_add(received as u32);
+                            if received != sector.len() {
                                 ok = false;
                                 break;
                             }
-                            recv_bytes = recv_bytes.saturating_add(SECTOR_SIZE);
                             let cur_lba = lba + b as u32;
                             if !msc_sd_write_sector(cur_lba, &sector).await {
                                 ok = false;
@@ -485,7 +559,14 @@ mod xtensa_impl {
                         }
                         let rem_out = cbw.data_transfer_len.saturating_sub(recv_bytes);
                         let residue = if !ok && rem_out > 0 && (cbw.flags & 0x80) == 0 {
-                            self.drain_out_bytes(rem_out).await
+                            if !self.drain_out_bytes(rem_out).await {
+                                esp_println::println!(
+                                    "[msc] incomplete WRITE(10) drain; waiting for BOT reset"
+                                );
+                                self.wait_for_bot_reset(reset_generation).await;
+                                continue;
+                            }
+                            0
                         } else {
                             rem_out
                         };
@@ -498,7 +579,12 @@ mod xtensa_impl {
                     }
                     _ => {
                         self.sense = (0x05, 0x20, 0x00); // Illegal Request - Invalid Opcode
-                        let residue = self.drain_out_if_needed(&cbw).await;
+                        let Some(residue) = self
+                            .drain_out_or_wait_for_reset(&cbw, reset_generation)
+                            .await
+                        else {
+                            continue;
+                        };
                         self.send_csw(cbw.tag, residue, CSW_STATUS_FAILED).await;
                     }
                 }
