@@ -456,6 +456,8 @@ impl DashboardState {
                 page: 0,
                 page_size: 16,
                 total_entries: 0,
+                available_entries: 0,
+                overflow: false,
             },
             dir_selected: 0,
             dir_loading: false,
@@ -1234,6 +1236,8 @@ impl DashboardState {
         self.dir_page.entries.clear();
         self.dir_page.page = 0;
         self.dir_page.total_entries = 0;
+        self.dir_page.available_entries = 0;
+        self.dir_page.overflow = false;
         self.dir_selected = 0;
         self.dir_loading = true;
         self.dirty_status = true;
@@ -3885,6 +3889,8 @@ mod tests {
             page: 0,
             page_size: 16,
             total_entries: 2,
+            available_entries: 2,
+            overflow: false,
         });
         assert!(dash.navigate_selected_dir());
         assert_eq!(dash.dir_path.as_str(), "/ether");
@@ -3898,6 +3904,8 @@ mod tests {
             page: 0,
             page_size: 16,
             total_entries: 2,
+            available_entries: 2,
+            overflow: false,
         });
         dash.move_selection(1);
         assert_eq!(dash.selected_dir_entry().unwrap().name.as_str(), "CAP001.SUB");

@@ -19,7 +19,7 @@ use crate::{
     },
     storage::flipper_fs::KeymapLayout,
 };
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use embassy_sync::{
     blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel, mutex::Mutex, signal::Signal,
 };
@@ -270,13 +270,13 @@ pub enum ExtCommand {
     ToggleGpsLog,
     StartSensors,
     Stop,
+    Quiesce { generation: u32 },
 }
 
 #[derive(Clone, Copy, Debug)]
 pub enum ScriptCommand {
-    RunBuiltin(u8),
-    RunStaged,
-    Abort,
+    RunBuiltin { idx: u8, cancel_epoch: u32 },
+    RunStaged { cancel_epoch: u32 },
 }
 
 #[derive(Clone, Debug)]
@@ -346,6 +346,10 @@ pub enum StorageCommand {
     LoadScriptForVm {
         path: String<128>,
         filename: String<64>,
+        cancel_epoch: u32,
+    },
+    Quiesce {
+        generation: u32,
     },
     SaveSubCapture {
         freq_hz: u32,
@@ -490,7 +494,7 @@ pub static NRF24_COMMANDS: Channel<CriticalSectionRawMutex, Nrf24Command, 4> = C
 pub static EXT_COMMANDS: Channel<CriticalSectionRawMutex, ExtCommand, 4> = Channel::new();
 pub static SCRIPT_COMMANDS: Channel<CriticalSectionRawMutex, ScriptCommand, 4> = Channel::new();
 pub static SCRIPT_INPUT: Channel<CriticalSectionRawMutex, ScriptInput, 4> = Channel::new();
-pub static SCRIPT_ABORT: AtomicBool = AtomicBool::new(false);
+pub static SCRIPT_CANCEL_EPOCH: AtomicU32 = AtomicU32::new(0);
 
 /// Arbitrates shared `GPIO43` / `GPIO44` across IR Grove (`IrPinMode::Grove*`),
 /// nRF24L01+ (`CS=44, CE=43`), and GPS UART1 (`RX=44, TX=43`).
@@ -535,7 +539,14 @@ pub fn active_keymap() -> KeymapLayout {
     }
 }
 
+pub static MSC_SD_RPC_GATE: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
+pub static SD_QUIESCING: AtomicBool = AtomicBool::new(false);
+
 pub async fn msc_sd_block_count() -> u32 {
+    let _gate = MSC_SD_RPC_GATE.lock().await;
+    if SD_QUIESCING.load(Ordering::Acquire) {
+        return 0;
+    }
     while MSC_SD_REQ.try_receive().is_ok() {}
     MSC_SD_RESP.reset();
     if with_timeout(Duration::from_secs(2), MSC_SD_REQ.send(MscSdRequest::QueryBlocks))
@@ -551,6 +562,10 @@ pub async fn msc_sd_block_count() -> u32 {
 }
 
 pub async fn msc_sd_read_sector(lba: u32, out: &mut [u8; 512]) -> bool {
+    let _gate = MSC_SD_RPC_GATE.lock().await;
+    if SD_QUIESCING.load(Ordering::Acquire) {
+        return false;
+    }
     MSC_SD_RESP.reset();
     if with_timeout(
         Duration::from_secs(2),
@@ -572,6 +587,10 @@ pub async fn msc_sd_read_sector(lba: u32, out: &mut [u8; 512]) -> bool {
 }
 
 pub async fn msc_sd_write_sector(lba: u32, data: &[u8; 512]) -> bool {
+    let _gate = MSC_SD_RPC_GATE.lock().await;
+    if SD_QUIESCING.load(Ordering::Acquire) {
+        return false;
+    }
     {
         let mut guard = crate::sys::staging::MSC_SECTOR_BUF.lock().await;
         guard.copy_from_slice(data);
@@ -599,6 +618,9 @@ pub static WEBUI_SD_REQ: Channel<CriticalSectionRawMutex, TaggedWebUiSdRequest, 
 pub static WEBUI_SD_RESP: Signal<CriticalSectionRawMutex, TaggedWebUiSdResponse> = Signal::new();
 
 async fn webui_sd_rpc_locked(req: WebUiSdRequest) -> Option<WebUiSdResponse> {
+    if SD_QUIESCING.load(Ordering::Acquire) {
+        return None;
+    }
     let req_id = WEBUI_SD_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
     while WEBUI_SD_REQ.try_receive().is_ok() {}
     WEBUI_SD_RESP.reset();
@@ -694,6 +716,9 @@ pub static INPUT_STOP: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 pub static INPUT_STOPPED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 pub static RF_SLEEP_DONE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 pub static NFC_SLEEP_DONE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+pub static SLEEP_QUIESCE_SEQ: AtomicU32 = AtomicU32::new(1);
+pub static EXT_SLEEP_DONE: AtomicU32 = AtomicU32::new(0);
+pub static STORAGE_SLEEP_DONE: AtomicU32 = AtomicU32::new(0);
 pub static SLEEP_READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 pub static UI_FIRST_FRAME_USB: Signal<CriticalSectionRawMutex, ()> = Signal::new();

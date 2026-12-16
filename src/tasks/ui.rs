@@ -1,26 +1,6 @@
 //! UI controller task: ST7789 renderer, input/event dispatch, and 30s/60s idle dimmer.
 
 use crate::{
-    sys::{
-        bus::{
-            APP_EVENTS, AUDIO_BUSY, AUDIO_COMMANDS, AUDIO_GPIO40_LOCK, AUDIO_REC_SECS,
-            AUDIO_SPEAKER_ACTIVE, AUDIO_VU_PCT, AppEvent, AudioCommand, BATTERY_TELEMETRY,
-            BLE_COMMANDS, BleCommand, DISPLAY_REINIT_NEEDED, EXT_COMMANDS, ExtCommand,
-            INPUT_EVENTS, INPUT_STOP, INPUT_STOPPED, IR_COMMANDS, IR_TELEMETRY, IrCommand,
-            LED_COMMANDS, LedCommand, NFC_COMMANDS, NFC_SLEEP_DONE, NRF24_COMMANDS, NfcCommand,
-            Nrf24Command, POWER_COMMANDS, PowerCommand, RF_COMMANDS, RF_SLEEP_DONE, RF_TELEMETRY,
-            RfCommand, RfTelemetry, SCRIPT_ABORT, SCRIPT_COMMANDS, SCRIPT_INPUT, SD_STATUS,
-            SLEEP_READY, STORAGE_COMMANDS, ScriptCommand, StorageCommand, UI_CONFIG_READY,
-            UI_FIRST_FRAME_EXT, UI_FIRST_FRAME_USB, USB_COMMANDS, USB_JIGGLER_ACTIVE, USB_MSC_ACTIVE, USB_MSC_READ_SECTORS,
-            USB_MSC_WRITE_SECTORS, UsbCommand, WIFI_COMMANDS, WIFI_PCAP_ACTIVE_CHANNEL,
-            WIFI_PCAP_BEACON_COUNT, WIFI_PCAP_EAPOL_COUNT, WIFI_TX_BEACON_COUNT,
-            WIFI_TX_DEAUTH_COUNT, WifiCommand, set_active_keymap,
-        },
-        staging::{
-            DEVICE_CONFIG_STAGING, DIR_PAGE_STAGING, FILE_PREVIEW_STAGING, FILE_VIEWER_STAGING,
-            SCRIPT_CANVAS_STAGING,
-        },
-    },
     hal::{
         board::DisplayDevice,
         display::{STRIP_BUF_BYTES, ScreenRotation, St7789},
@@ -43,16 +23,48 @@ use crate::{
         flipper_fs::{ApConfig, BootApp, DeviceConfig, VIEWER_WINDOW_BYTES},
         sd_browser::{EtherFolder, matches_ext},
     },
+    sys::{
+        bus::{
+            APP_EVENTS, AUDIO_BUSY, AUDIO_COMMANDS, AUDIO_GPIO40_LOCK, AUDIO_REC_SECS,
+            AUDIO_SPEAKER_ACTIVE, AUDIO_VU_PCT, AppEvent, AudioCommand, BATTERY_TELEMETRY,
+            BLE_COMMANDS, BleCommand, DISPLAY_REINIT_NEEDED, EXT_COMMANDS, EXT_SLEEP_DONE,
+            ExtCommand, INPUT_EVENTS, INPUT_STOP, INPUT_STOPPED, IR_COMMANDS, IR_TELEMETRY,
+            IrCommand, LED_COMMANDS, LedCommand, MSC_SD_RPC_GATE, NFC_COMMANDS, NFC_SLEEP_DONE,
+            NRF24_COMMANDS, NfcCommand, Nrf24Command, POWER_COMMANDS, PowerCommand, RF_COMMANDS,
+            RF_SLEEP_DONE, RF_TELEMETRY, RfCommand, RfTelemetry, SCRIPT_CANCEL_EPOCH,
+            SCRIPT_COMMANDS, SCRIPT_INPUT, SD_QUIESCING, SD_STATUS, SLEEP_QUIESCE_SEQ, SLEEP_READY,
+            STORAGE_COMMANDS, STORAGE_SLEEP_DONE, ScriptCommand, StorageCommand, UI_CONFIG_READY,
+            UI_FIRST_FRAME_EXT, UI_FIRST_FRAME_USB, USB_COMMANDS, USB_JIGGLER_ACTIVE,
+            USB_MSC_ACTIVE, USB_MSC_READ_SECTORS, USB_MSC_WRITE_SECTORS, UsbCommand,
+            WEBUI_SD_RPC_GATE, WIFI_COMMANDS, WIFI_PCAP_ACTIVE_CHANNEL, WIFI_PCAP_BEACON_COUNT,
+            WIFI_PCAP_EAPOL_COUNT, WIFI_TX_BEACON_COUNT, WIFI_TX_DEAUTH_COUNT, WifiCommand,
+            set_active_keymap,
+        },
+        staging::{
+            DEVICE_CONFIG_STAGING, DIR_PAGE_STAGING, FILE_PREVIEW_STAGING, FILE_VIEWER_STAGING,
+            SCRIPT_CANVAS_STAGING,
+        },
+    },
     ui::{
         dashboard::{ActiveView, ClipboardEntry, DashboardState, FileActionItem, WifiOpMode},
         keyboard::{KeyboardPurpose, QwertyOutcome},
         menu::MenuAction,
     },
 };
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU32, Ordering};
 use embassy_futures::select::{Either3, Either6, select3, select6};
 use embassy_time::{Duration, Instant, Timer};
 use heapless::String;
+
+async fn wait_for_quiesce_ack(ack: &AtomicU32, generation: u32, timeout: Duration) -> bool {
+    embassy_time::with_timeout(timeout, async {
+        while ack.load(Ordering::Acquire) != generation {
+            Timer::after(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
 
 async fn sync_and_save_config(dash: &DashboardState) {
     {
@@ -239,6 +251,7 @@ async fn handle_input_event(
     event: InputEvent,
     dash: &mut DashboardState,
     display: &mut St7789,
+    toast_deadline: &mut Option<Instant>,
 ) {
     match event {
         InputEvent::EncoderStep(raw_step) => {
@@ -521,9 +534,11 @@ async fn handle_input_event(
                                 let fname = dash.file_action_target.clone();
                                 let fpath = dash.dir_path.clone();
                                 dash.enter_script_runner();
+                                let cancel_epoch = SCRIPT_CANCEL_EPOCH.load(Ordering::Acquire);
                                 let _ = STORAGE_COMMANDS.try_send(StorageCommand::LoadScriptForVm {
                                     path: fpath,
                                     filename: fname,
+                                    cancel_epoch,
                                 });
                             }
                             FileActionItem::ViewTextHex => {
@@ -816,9 +831,11 @@ async fn handle_input_event(
                         let fname = dash.file_preview.name.clone();
                         let fpath = dash.dir_path.clone();
                         dash.enter_script_runner();
+                        let cancel_epoch = SCRIPT_CANCEL_EPOCH.load(Ordering::Acquire);
                         let _ = STORAGE_COMMANDS.try_send(StorageCommand::LoadScriptForVm {
                             path: fpath,
                             filename: fname,
+                            cancel_epoch,
                         });
                     } else if matches_ext(dash.file_preview.name.as_str(), "TXT")
                         && dash.dir_path.as_str().contains("scripts")
@@ -1133,7 +1150,9 @@ async fn handle_input_event(
                                 });
                             }
                             MenuAction::ScriptRunBuiltin(idx) => {
-                                let _ = SCRIPT_COMMANDS.try_send(ScriptCommand::RunBuiltin(idx));
+                                let cancel_epoch = SCRIPT_CANCEL_EPOCH.load(Ordering::Acquire);
+                                let _ = SCRIPT_COMMANDS
+                                    .try_send(ScriptCommand::RunBuiltin { idx, cancel_epoch });
                             }
                             MenuAction::AudioRtttlPlayer => {
                                 let _ = AUDIO_COMMANDS.try_send(AudioCommand::SetVolume(dash.volume));
@@ -1371,9 +1390,8 @@ async fn handle_input_event(
                         let slot = SCRIPT_CANVAS_STAGING.lock().await;
                         slot.as_ref().is_some_and(|c| c.running)
                     };
-                    SCRIPT_ABORT.store(true, Ordering::Release);
+                    SCRIPT_CANCEL_EPOCH.fetch_add(1, Ordering::AcqRel);
                     let _ = SCRIPT_INPUT.try_send(ScriptInput::Back);
-                    let _ = SCRIPT_COMMANDS.try_send(ScriptCommand::Abort);
                     if still_running {
                         dash.dirty_body = true;
                         return;
@@ -1395,7 +1413,10 @@ async fn handle_input_event(
             dash.dirty_status = true;
         }
         InputEvent::DeepSleepRequested => {
-            INPUT_STOP.signal(());
+            let generation = SLEEP_QUIESCE_SEQ.fetch_add(1, Ordering::AcqRel);
+            INPUT_STOPPED.reset();
+            RF_SLEEP_DONE.reset();
+            NFC_SLEEP_DONE.reset();
             let _ = RF_COMMANDS.try_send(RfCommand::Sleep);
             let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
             let _ = NFC_COMMANDS.try_send(NfcCommand::PowerDown);
@@ -1404,13 +1425,60 @@ async fn handle_input_event(
             let _ = USB_COMMANDS.try_send(UsbCommand::Abort);
             let _ = AUDIO_COMMANDS.try_send(AudioCommand::Stop);
             let _ = NRF24_COMMANDS.try_send(Nrf24Command::Stop);
-            let _ = EXT_COMMANDS.try_send(ExtCommand::Stop);
-            let _ = embassy_time::with_timeout(Duration::from_millis(250), INPUT_STOPPED.wait())
-                .await;
-            let _ = embassy_time::with_timeout(Duration::from_millis(250), RF_SLEEP_DONE.wait())
-                .await;
-            let _ = embassy_time::with_timeout(Duration::from_millis(250), NFC_SLEEP_DONE.wait())
-                .await;
+            let ext_stop_queued = EXT_COMMANDS
+                .try_send(ExtCommand::Quiesce { generation })
+                .is_ok();
+            let rf_stopped =
+                embassy_time::with_timeout(Duration::from_secs(1), RF_SLEEP_DONE.wait())
+                    .await
+                    .is_ok();
+            let nfc_stopped =
+                embassy_time::with_timeout(Duration::from_secs(1), NFC_SLEEP_DONE.wait())
+                    .await
+                    .is_ok();
+            let ext_stopped = ext_stop_queued
+                && wait_for_quiesce_ack(&EXT_SLEEP_DONE, generation, Duration::from_secs(6)).await;
+            if !rf_stopped || !nfc_stopped || !ext_stopped {
+                show_shutdown_error(dash, toast_deadline, "SLEEP STOP ERR");
+                return;
+            }
+
+            SD_QUIESCING.store(true, Ordering::Release);
+            let rpc_gates_quiesced = embassy_time::with_timeout(Duration::from_secs(5), async {
+                let _webui_gate = WEBUI_SD_RPC_GATE.lock().await;
+                let _msc_gate = MSC_SD_RPC_GATE.lock().await;
+            })
+            .await
+            .is_ok();
+            if !rpc_gates_quiesced {
+                SD_QUIESCING.store(false, Ordering::Release);
+                show_shutdown_error(dash, toast_deadline, "SLEEP SD ERR");
+                return;
+            }
+
+            let storage_quiesced = embassy_time::with_timeout(
+                Duration::from_secs(5),
+                STORAGE_COMMANDS.send(StorageCommand::Quiesce { generation }),
+            )
+            .await
+            .is_ok()
+                && wait_for_quiesce_ack(&STORAGE_SLEEP_DONE, generation, Duration::from_secs(5))
+                    .await;
+            if !storage_quiesced {
+                SD_QUIESCING.store(false, Ordering::Release);
+                show_shutdown_error(dash, toast_deadline, "SLEEP SD ERR");
+                return;
+            }
+
+            INPUT_STOP.signal(());
+            if embassy_time::with_timeout(Duration::from_secs(1), INPUT_STOPPED.wait())
+                .await
+                .is_err()
+            {
+                SD_QUIESCING.store(false, Ordering::Release);
+                show_shutdown_error(dash, toast_deadline, "SLEEP STOP ERR");
+                return;
+            }
             Timer::after(Duration::from_millis(80)).await;
             let _ = LED_COMMANDS.try_send(LedCommand::SetUser {
                 color: dash.led_color,
@@ -1421,6 +1489,15 @@ async fn handle_input_event(
             SLEEP_READY.signal(());
         }
     }
+}
+
+fn show_shutdown_error(
+    dash: &mut DashboardState,
+    toast_deadline: &mut Option<Instant>,
+    message: &'static str,
+) {
+    dash.show_toast(message);
+    *toast_deadline = Some(Instant::now() + Duration::from_secs(3));
 }
 
 async fn handle_app_event(
@@ -1434,7 +1511,12 @@ async fn handle_app_event(
         AppEvent::DirReady => {
             let page_opt = { DIR_PAGE_STAGING.lock().await.take() };
             if let Some(page) = page_opt {
+                let overflow = page.overflow;
                 dash.set_dir_page(page);
+                if overflow {
+                    dash.show_toast("DIR LIMIT 32 - MORE HIDDEN");
+                    *toast_deadline = Some(Instant::now() + Duration::from_secs(3));
+                }
             }
         }
         AppEvent::PreviewReady => {
@@ -1747,7 +1829,7 @@ pub async fn ui_task(
                         continue;
                     }
                 }
-                handle_input_event(ev, dash, &mut display).await;
+                handle_input_event(ev, dash, &mut display, &mut toast_deadline).await;
                 while let Ok(queued) = INPUT_EVENTS.try_receive() {
                     if matches!(
                         queued,
@@ -1758,7 +1840,7 @@ pub async fn ui_task(
                     ) {
                         last_activity = Instant::now();
                     }
-                    handle_input_event(queued, dash, &mut display).await;
+                    handle_input_event(queued, dash, &mut display, &mut toast_deadline).await;
                 }
             }
             Either3::First(Either6::Second(telem)) => match telem {

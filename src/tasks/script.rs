@@ -27,7 +27,7 @@ use crate::{
         bus::{
             APP_EVENTS, AUDIO_COMMANDS, AppEvent, AudioCommand, DUCKY_ABORT, DUCKY_STREAM,
             DuckyStreamMsg, IR_COMMANDS, IrCommand, LED_COMMANDS, LedCommand, NFC_COMMANDS,
-            NfcCommand, RF_COMMANDS, RfCommand, SCRIPT_ABORT, SCRIPT_COMMANDS, SCRIPT_INPUT,
+            NfcCommand, RF_COMMANDS, RfCommand, SCRIPT_CANCEL_EPOCH, SCRIPT_COMMANDS, SCRIPT_INPUT,
             ScriptCommand, USB_COMMANDS, UsbCommand, WIFI_COMMANDS, WebUiSdRequest,
             WebUiSdResponse, WifiCommand, active_keymap, webui_sd_rpc_read, webui_sd_rpc_write,
         },
@@ -47,6 +47,7 @@ use static_cell::StaticCell;
 static ACTIVE_SCRIPT_SRC: StaticCell<ScriptSourceBuf> = StaticCell::new();
 
 struct DeviceScriptHost {
+    cancel_epoch: u32,
     used_led: bool,
     used_wifi: bool,
     used_rf: bool,
@@ -57,8 +58,9 @@ struct DeviceScriptHost {
 }
 
 impl DeviceScriptHost {
-    const fn new() -> Self {
+    const fn new(cancel_epoch: u32) -> Self {
         Self {
+            cancel_epoch,
             used_led: false,
             used_wifi: false,
             used_rf: false,
@@ -69,10 +71,14 @@ impl DeviceScriptHost {
         }
     }
 
+    fn is_aborted(&self) -> bool {
+        SCRIPT_CANCEL_EPOCH.load(Ordering::Acquire) != self.cancel_epoch
+    }
+
     async fn send_ducky_abortable(&self, msg: DuckyStreamMsg) -> bool {
         let abort_poll = async {
             loop {
-                if SCRIPT_ABORT.load(Ordering::Acquire) {
+                if self.is_aborted() {
                     break;
                 }
                 Timer::after(Duration::from_millis(25)).await;
@@ -90,7 +96,7 @@ impl DeviceScriptHost {
     async fn abortable_delay(&self, ms: u32) {
         let mut remaining = ms.min(60_000);
         while remaining > 0 {
-            if SCRIPT_ABORT.load(Ordering::Acquire) {
+            if self.is_aborted() {
                 break;
             }
             let step = remaining.min(25);
@@ -210,7 +216,7 @@ impl ScriptHost for DeviceScriptHost {
 
     async fn input_wait(&mut self) -> ScriptInput {
         loop {
-            if SCRIPT_ABORT.load(Ordering::Acquire) {
+            if self.is_aborted() {
                 return ScriptInput::Back;
             }
             if let Ok(ev) = SCRIPT_INPUT.try_receive() {
@@ -424,7 +430,7 @@ impl ScriptHost for DeviceScriptHost {
     }
 
     fn check_abort(&mut self) -> bool {
-        SCRIPT_ABORT.load(Ordering::Acquire)
+        self.is_aborted()
     }
 
     async fn yield_step(&mut self) {
@@ -439,15 +445,12 @@ pub async fn script_task(vm: &'static mut ScriptVm) {
     loop {
         let cmd = SCRIPT_COMMANDS.receive().await;
         match cmd {
-            ScriptCommand::Abort => {
-                SCRIPT_ABORT.store(true, Ordering::Release);
-            }
-            ScriptCommand::RunBuiltin(idx) => {
+            ScriptCommand::RunBuiltin { idx, cancel_epoch } => {
                 let (name, code) = BUILTIN_SCRIPTS[(idx as usize) % BUILTIN_SCRIPTS.len()];
                 active_src.set_from_str(name, code);
-                run_loaded_script(vm, active_src).await;
+                run_loaded_script(vm, active_src, cancel_epoch).await;
             }
-            ScriptCommand::RunStaged => {
+            ScriptCommand::RunStaged { cancel_epoch } => {
                 active_src.name.clear();
                 active_src.len = 0;
                 {
@@ -462,15 +465,17 @@ pub async fn script_task(vm: &'static mut ScriptVm) {
                     }
                 }
                 if active_src.len > 0 {
-                    run_loaded_script(vm, active_src).await;
+                    run_loaded_script(vm, active_src, cancel_epoch).await;
                 }
             }
         }
     }
 }
 
-async fn run_loaded_script(vm: &mut ScriptVm, src_buf: &ScriptSourceBuf) {
-    SCRIPT_ABORT.store(false, Ordering::Release);
+async fn run_loaded_script(vm: &mut ScriptVm, src_buf: &ScriptSourceBuf, cancel_epoch: u32) {
+    if SCRIPT_CANCEL_EPOCH.load(Ordering::Acquire) != cancel_epoch {
+        return;
+    }
     while SCRIPT_INPUT.try_receive().is_ok() {}
 
     {
@@ -480,7 +485,7 @@ async fn run_loaded_script(vm: &mut ScriptVm, src_buf: &ScriptSourceBuf) {
     }
     let _ = APP_EVENTS.try_send(AppEvent::ScriptUpdated);
 
-    let mut host = DeviceScriptHost::new();
+    let mut host = DeviceScriptHost::new(cancel_epoch);
     let result = vm.run(src_buf.as_str(), &mut host).await;
 
     host.cleanup().await;

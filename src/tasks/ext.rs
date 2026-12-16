@@ -17,9 +17,9 @@ use crate::{
     },
     sys::{
         bus::{
-            APP_EVENTS, AppEvent, EXT_COMMANDS, ExtCommand, GROVE_43_44_LOCK, IR_GROVE_ACTIVE,
-            LED_COMMANDS, LedCommand, NRF24_COMMANDS, Nrf24Command, UI_FIRST_FRAME_EXT,
-            WebUiSdRequest, WebUiSdResponse, webui_sd_rpc, webui_sd_rpc_write,
+            APP_EVENTS, AppEvent, EXT_COMMANDS, EXT_SLEEP_DONE, ExtCommand, GROVE_43_44_LOCK,
+            IR_GROVE_ACTIVE, LED_COMMANDS, LedCommand, NRF24_COMMANDS, Nrf24Command,
+            UI_FIRST_FRAME_EXT, WebUiSdRequest, WebUiSdResponse, webui_sd_rpc, webui_sd_rpc_write,
         },
         staging::{
             EXT_SENSORS_STAGING, GPS_FIX_STAGING, NRF24_SNIFF_STAGING, NRF24_SPECTRUM_STAGING,
@@ -418,8 +418,15 @@ pub async fn ext_task(mut dev: ExtDevices) {
             }
             AnyCmd::Ext(ExtCommand::StartGps { baud }) => run_gps_reader(&mut dev, baud).await,
             AnyCmd::Ext(ExtCommand::StartSensors) => run_sensors_monitor(&mut dev).await,
-            AnyCmd::Nrf24(Nrf24Command::Stop | Nrf24Command::SetChannel(_) | Nrf24Command::SetRate(_))
-            | AnyCmd::Ext(ExtCommand::Stop | ExtCommand::ToggleGpsLog) => None,
+            AnyCmd::Ext(ExtCommand::Stop) => None,
+            AnyCmd::Ext(ExtCommand::Quiesce { generation }) => {
+                EXT_SLEEP_DONE.store(generation, Ordering::Release);
+                None
+            }
+            AnyCmd::Nrf24(
+                Nrf24Command::Stop | Nrf24Command::SetChannel(_) | Nrf24Command::SetRate(_),
+            )
+            | AnyCmd::Ext(ExtCommand::ToggleGpsLog) => None,
         };
     }
 }

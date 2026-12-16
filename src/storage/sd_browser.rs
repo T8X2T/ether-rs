@@ -393,14 +393,16 @@ pub struct DirPage {
     pub page: usize,
     pub page_size: usize,
     pub total_entries: usize,
+    pub available_entries: usize,
+    pub overflow: bool,
 }
 
 impl DirPage {
     pub fn total_pages(&self) -> usize {
-        if self.page_size == 0 || self.total_entries == 0 {
+        if self.page_size == 0 || self.available_entries == 0 {
             1
         } else {
-            self.total_entries.div_ceil(self.page_size)
+            self.available_entries.div_ceil(self.page_size)
         }
     }
 
@@ -418,6 +420,8 @@ impl DirPage {
 pub struct SdBrowser {
     folder: EtherFolder,
     entries: Vec<DirEntry, MAX_PAGE_ENTRIES>,
+    total_entries: usize,
+    overflow: bool,
 }
 
 impl SdBrowser {
@@ -425,6 +429,8 @@ impl SdBrowser {
         Self {
             folder,
             entries: Vec::new(),
+            total_entries: 0,
+            overflow: false,
         }
     }
 
@@ -436,12 +442,16 @@ impl SdBrowser {
     #[allow(dead_code)]
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.total_entries = 0;
+        self.overflow = false;
     }
 
     #[allow(dead_code)]
     pub fn reset_folder(&mut self, folder: EtherFolder) {
         self.folder = folder;
         self.entries.clear();
+        self.total_entries = 0;
+        self.overflow = false;
     }
 
     pub fn push_filtered(&mut self, name: &str, is_dir: bool, size_bytes: u32, allowed_ext: &str) {
@@ -466,7 +476,10 @@ impl SdBrowser {
             return;
         }
         if let Some(entry) = DirEntry::new_with_lfn(short_name, lfn_opt, is_dir, size_bytes) {
-            let _ = self.entries.push(entry);
+            self.total_entries = self.total_entries.saturating_add(1);
+            if self.entries.push(entry).is_err() {
+                self.overflow = true;
+            }
         }
     }
 
@@ -476,11 +489,15 @@ impl SdBrowser {
 
     pub fn page(&self, page: usize, page_size: usize) -> DirPage {
         let size = page_size.clamp(1, MAX_PAGE_ENTRIES);
-        let total = self.entries.len();
-        let total_pages = if total == 0 { 1 } else { total.div_ceil(size) };
+        let available_entries = self.entries.len();
+        let total_pages = if available_entries == 0 {
+            1
+        } else {
+            available_entries.div_ceil(size)
+        };
         let clamped_page = page.min(total_pages - 1);
         let start = clamped_page * size;
-        let end = (start + size).min(total);
+        let end = (start + size).min(available_entries);
 
         let mut out = Vec::new();
         for item in &self.entries[start..end] {
@@ -492,7 +509,9 @@ impl SdBrowser {
             entries: out,
             page: clamped_page,
             page_size: size,
-            total_entries: total,
+            total_entries: self.total_entries,
+            available_entries,
+            overflow: self.overflow,
         }
     }
 }
@@ -536,6 +555,25 @@ mod tests {
         assert!(!p1.has_next());
         assert_eq!(p1.entries[0].name.as_str(), "beta.TXT");
         assert_eq!(p1.entries[1].name.as_str(), "zeta.txt");
+    }
+
+    #[test]
+    fn sd_browser_reports_entries_beyond_bounded_listing() {
+        let mut browser = SdBrowser::new(EtherFolder::SubGhz);
+        for idx in 0..40 {
+            let mut name: String<16> = String::new();
+            let _ = write!(name, "CAP{:03}.SUB", idx);
+            browser.push_filtered(name.as_str(), false, 1, "*");
+        }
+        browser.finalize_sorted();
+
+        let page = browser.page(1, 16);
+        assert_eq!(page.total_entries, 40);
+        assert_eq!(page.available_entries, MAX_PAGE_ENTRIES);
+        assert!(page.overflow);
+        assert_eq!(page.total_pages(), 2);
+        assert_eq!(page.entries.len(), 16);
+        assert_eq!(page.page, 1);
     }
 
     #[test]

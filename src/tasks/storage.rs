@@ -40,9 +40,9 @@ use crate::{
             APP_EVENTS, AppEvent, DUCKY_ABORT, DUCKY_STREAM, DuckyStreamMsg, IR_COMMANDS,
             IrCommand, LED_CONFIG_READY, MSC_SD_REQ, MSC_SD_RESP, MscSdRequest, MscSdResponse,
             NFC_COMMANDS, NfcCommand, RF_COMMANDS, RfCommand, SCRIPT_COMMANDS, SD_STATUS,
-            STORAGE_COMMANDS, ScriptCommand, StorageCommand, TELEMETRY_SNAPSHOT,
-            TaggedWebUiSdRequest, TaggedWebUiSdResponse, UI_CONFIG_READY, USB_COMMANDS,
-            USB_MSC_ACTIVE, UsbCommand, WEBUI_SD_REQ, WEBUI_SD_RESP, WebUiSdRequest,
+            STORAGE_COMMANDS, STORAGE_SLEEP_DONE, ScriptCommand, StorageCommand,
+            TELEMETRY_SNAPSHOT, TaggedWebUiSdRequest, TaggedWebUiSdResponse, UI_CONFIG_READY,
+            USB_COMMANDS, USB_MSC_ACTIVE, UsbCommand, WEBUI_SD_REQ, WEBUI_SD_RESP, WebUiSdRequest,
             WebUiSdResponse, active_keymap,
         },
         staging::{
@@ -1084,11 +1084,25 @@ pub async fn storage_task(dev: SdCardDevice) {
                 continue;
             }
         };
-        if USB_MSC_ACTIVE.load(Ordering::Acquire) && !matches!(cmd, StorageCommand::MountRefresh) {
+        if USB_MSC_ACTIVE.load(Ordering::Acquire)
+            && !matches!(
+                cmd,
+                StorageCommand::MountRefresh | StorageCommand::Quiesce { .. }
+            )
+        {
             let _ = APP_EVENTS.try_send(AppEvent::SavedFile("SD LOCKED BY USB MSC"));
             continue;
         }
         match cmd {
+            StorageCommand::Quiesce { generation } => {
+                while let Ok(req) = MSC_SD_REQ.try_receive() {
+                    handle_msc_sd_req(&mut storage, spi_bus, req).await;
+                }
+                while let Ok(req) = WEBUI_SD_REQ.try_receive() {
+                    handle_webui_sd_req(&mut storage, spi_bus, req).await;
+                }
+                STORAGE_SLEEP_DONE.store(generation, Ordering::Release);
+            }
             StorageCommand::MountRefresh => {
                 storage.mark_uninit();
                 if let Some((cap, cfg)) = mount_and_init_chunked(
@@ -1141,6 +1155,8 @@ pub async fn storage_task(dev: SdCardDevice) {
                                 page: 0,
                                 page_size: 16,
                                 total_entries: 0,
+                                available_entries: 0,
+                                overflow: false,
                             }
                         }
                     });
@@ -1384,7 +1400,11 @@ pub async fn storage_task(dev: SdCardDevice) {
                     .await;
                 }
             }
-            StorageCommand::LoadScriptForVm { path, filename } => {
+            StorageCommand::LoadScriptForVm {
+                path,
+                filename,
+                cancel_epoch,
+            } => {
                 {
                     let mut slot = SCRIPT_SOURCE_STAGING.lock().await;
                     let buf = slot.get_or_insert_with(ScriptSourceBuf::empty);
@@ -1431,7 +1451,7 @@ pub async fn storage_task(dev: SdCardDevice) {
                     }
                 }
                 if ok {
-                    let _ = SCRIPT_COMMANDS.try_send(ScriptCommand::RunStaged);
+                    let _ = SCRIPT_COMMANDS.try_send(ScriptCommand::RunStaged { cancel_epoch });
                 } else {
                     let _ = APP_EVENTS.try_send(AppEvent::SavedFile("SCRIPT LOAD ERR"));
                 }

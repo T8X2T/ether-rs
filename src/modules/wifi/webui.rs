@@ -478,6 +478,10 @@ async fn handle_list(socket: &mut TcpSocket<'_>, target: &str) {
     }
 
     let page = { WEBUI_DIR_STAGING.lock().await.take() };
+    let (total_entries, overflow) = page
+        .as_ref()
+        .map(|p| (p.total_entries, p.overflow))
+        .unwrap_or((0, false));
     if let Some(p) = page {
         for (idx, e) in p.entries.iter().enumerate() {
             chunk.clear();
@@ -498,7 +502,13 @@ async fn handle_list(socket: &mut TcpSocket<'_>, target: &str) {
         }
     }
 
-    let _ = send_http_chunk(socket, b"]}").await;
+    chunk.clear();
+    let _ = write!(
+        chunk,
+        "],\"total_entries\":{},\"overflow\":{}}}",
+        total_entries, overflow
+    );
+    let _ = send_http_chunk(socket, chunk.as_bytes()).await;
     let _ = write_all(socket, b"0\r\n\r\n").await;
 }
 
