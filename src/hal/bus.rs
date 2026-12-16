@@ -1,0 +1,121 @@
+//! Shared bus gates and I2C recovery wrapper.
+
+use core::sync::atomic::{AtomicU32, Ordering};
+use embassy_embedded_hal::shared_bus::asynch::{i2c::I2cDevice, spi::SpiDevice};
+use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, mutex::Mutex};
+use embedded_hal_async::i2c::{
+    Error as I2cError, ErrorKind, ErrorType, I2c as AsyncI2c, Operation,
+};
+use esp_hal::{
+    Async,
+    gpio::Output,
+    i2c::master::{Config as I2cConfig, Error as EspI2cError, I2c},
+    spi::{
+        Mode as SpiMode,
+        master::{Config as SpiConfig, ConfigError as SpiConfigError, SpiDmaBus},
+    },
+    time::{Duration as HalDuration, Rate},
+};
+use static_cell::StaticCell;
+
+#[derive(Clone, Copy, Debug)]
+pub enum RecoverableI2cError {
+    NotInitialized,
+    Bus(EspI2cError),
+}
+
+impl I2cError for RecoverableI2cError {
+    fn kind(&self) -> ErrorKind {
+        match self {
+            Self::NotInitialized => ErrorKind::Other,
+            Self::Bus(err) => err.kind(),
+        }
+    }
+}
+
+pub struct RecoverableI2c(Option<I2c<'static, Async>>);
+
+impl RecoverableI2c {
+    pub const fn new(i2c: I2c<'static, Async>) -> Self {
+        Self(Some(i2c))
+    }
+
+    pub(crate) fn take_inner(&mut self) -> Option<I2c<'static, Async>> {
+        self.0.take()
+    }
+
+    pub(crate) fn replace_inner(&mut self, i2c: Option<I2c<'static, Async>>) {
+        self.0 = i2c;
+    }
+}
+
+impl ErrorType for RecoverableI2c {
+    type Error = RecoverableI2cError;
+}
+
+impl AsyncI2c for RecoverableI2c {
+    async fn transaction(
+        &mut self,
+        address: u8,
+        operations: &mut [Operation<'_>],
+    ) -> Result<(), Self::Error> {
+        match self.0.as_mut() {
+            Some(bus) => AsyncI2c::transaction(bus, address, operations)
+                .await
+                .map_err(RecoverableI2cError::Bus),
+            None => Err(RecoverableI2cError::NotInitialized),
+        }
+    }
+}
+
+pub type SharedSpiBus = Mutex<CriticalSectionRawMutex, SpiDmaBus<'static, Async>>;
+pub type SharedSpiDevice =
+    SpiDevice<'static, CriticalSectionRawMutex, SpiDmaBus<'static, Async>, Output<'static>>;
+
+pub type SharedI2cBus = Mutex<CriticalSectionRawMutex, RecoverableI2c>;
+pub type SharedI2cDevice = I2cDevice<'static, CriticalSectionRawMutex, RecoverableI2c>;
+
+pub static SPI_BUS: StaticCell<SharedSpiBus> = StaticCell::new();
+static CURRENT_SPI_KHZ: AtomicU32 = AtomicU32::new(0);
+pub static SPI_TRANSACTION_GATE: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
+pub static I2C_BUS: StaticCell<SharedI2cBus> = StaticCell::new();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RfBand {
+    Mhz315,
+    Mhz433,
+    Mhz868Or915,
+}
+
+pub fn init_spi_freq_cache(khz: u32) {
+    CURRENT_SPI_KHZ.store(khz, Ordering::Relaxed);
+}
+
+/// Reconfigure the shared SPI2 clock while the caller holds `SPI_TRANSACTION_GATE`.
+/// All CS lines are deasserted (HIGH) between `SpiDevice` transactions.
+pub async fn set_spi_freq_khz(
+    bus_mutex: &'static SharedSpiBus,
+    khz: u32,
+) -> Result<(), SpiConfigError> {
+    if CURRENT_SPI_KHZ.load(Ordering::Relaxed) == khz {
+        return Ok(());
+    }
+    let mut bus = bus_mutex.lock().await;
+    let cfg = SpiConfig::default()
+        .with_frequency(Rate::from_khz(khz))
+        .with_mode(SpiMode::_0);
+    bus.apply_config(&cfg)?;
+    CURRENT_SPI_KHZ.store(khz, Ordering::Relaxed);
+    Ok(())
+}
+
+pub fn default_i2c_config() -> I2cConfig {
+    use esp_hal::i2c::master::{BusTimeout, FsmTimeout, SoftwareTimeout};
+
+    I2cConfig::default()
+        .with_frequency(Rate::from_khz(100))
+        .with_timeout(BusTimeout::Maximum)
+        .with_software_timeout(SoftwareTimeout::Transaction(HalDuration::from_millis(50)))
+        .with_scl_st_timeout(FsmTimeout::new_const::<23>())
+        .with_scl_main_st_timeout(FsmTimeout::new_const::<23>())
+}

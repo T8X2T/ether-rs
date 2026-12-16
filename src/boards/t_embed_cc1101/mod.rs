@@ -1,26 +1,15 @@
 //! Board definition for the LilyGO T-Embed CC1101 (ESP32-S3).
 
-#[allow(dead_code)]
-pub const BOARD_NAME: &str = "LilyGO T-Embed CC1101";
+use crate::boards::api::{BoardCapabilities, BoardInfo};
 
 #[allow(dead_code)]
-pub const HAS_CC1101: bool = true;
+pub const BOARD_NAME: &str = "LilyGO T-Embed CC1101";
+pub const BOARD_INFO: BoardInfo = BoardInfo {
+    name: BOARD_NAME,
+    soc: "ESP32-S3",
+};
 #[allow(dead_code)]
-pub const HAS_PN532: bool = true;
-#[allow(dead_code)]
-pub const HAS_PMIC: bool = true;
-#[allow(dead_code)]
-pub const HAS_FUEL_GAUGE: bool = true;
-#[allow(dead_code)]
-pub const HAS_RGB_RING: bool = true;
-#[allow(dead_code)]
-pub const HAS_IR: bool = true;
-#[allow(dead_code)]
-pub const HAS_SD: bool = true;
-#[allow(dead_code)]
-pub const HAS_USB_OTG: bool = true;
-#[allow(dead_code)]
-pub const HAS_AUDIO: bool = true;
+pub const BOARD_CAPABILITIES: BoardCapabilities = BoardCapabilities::BUILD;
 
 #[allow(dead_code)]
 pub const SCREEN_WIDTH: u16 = 320;
@@ -59,9 +48,10 @@ pub const SPI_FREQ_CC1101_KHZ: u32 = 4_000;
 #[cfg(target_arch = "xtensa")]
 mod xtensa_impl {
     use super::*;
-    use crate::hal::board::{
-        I2C_BUS, RecoverableI2c, SPI_BUS, SharedI2cBus, SharedI2cDevice, SharedSpiBus, SharedSpiDevice,
-        default_i2c_config, init_spi_freq_cache, recover_i2c_bus,
+    use crate::boards::api::{BoardResourceContract, DisplaySpec};
+    use crate::hal::bus::{
+        I2C_BUS, RecoverableI2c, SPI_BUS, SharedI2cBus, SharedI2cDevice, SharedSpiBus,
+        SharedSpiDevice, default_i2c_config, init_spi_freq_cache,
     };
     use embassy_embedded_hal::shared_bus::asynch::{i2c::I2cDevice, spi::SpiDevice};
     use embassy_sync::mutex::Mutex;
@@ -70,7 +60,7 @@ mod xtensa_impl {
         Async,
         dma::{DmaRxBuf, DmaTxBuf},
         dma_buffers,
-        gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull},
+        gpio::{DriveMode, Flex, Input, InputConfig, Level, Output, OutputConfig, Pull},
         i2c::master::I2c,
         ledc::{
             LSGlobalClkSource, Ledc, LowSpeed,
@@ -78,10 +68,11 @@ mod xtensa_impl {
             timer::{self as ledc_timer, TimerIFace as _},
         },
         peripherals::{
-            DMA_CH0, DMA_CH1, GPIO0, GPIO1, GPIO2, GPIO3, GPIO4, GPIO5, GPIO6, GPIO7, GPIO8, GPIO9,
-            GPIO10, GPIO11, GPIO12, GPIO13, GPIO14, GPIO15, GPIO16, GPIO17, GPIO18, GPIO19, GPIO20,
-            GPIO21, GPIO38, GPIO39, GPIO40, GPIO41, GPIO42, GPIO43, GPIO44, GPIO45, GPIO46, GPIO47,
-            GPIO48, I2C0, I2S0, LEDC, RMT, SPI2, UART1, USB0,
+            BT, DMA_CH0, DMA_CH1, GPIO0, GPIO1, GPIO2, GPIO3, GPIO4, GPIO5, GPIO6, GPIO7, GPIO8,
+            GPIO9, GPIO10, GPIO11, GPIO12, GPIO13, GPIO14, GPIO15, GPIO16, GPIO17, GPIO18, GPIO19,
+            GPIO20, GPIO21, GPIO38, GPIO39, GPIO40, GPIO41, GPIO42, GPIO43, GPIO44, GPIO45, GPIO46,
+            GPIO47, GPIO48, I2C0, I2S0, LEDC, LPWR, PSRAM, Peripherals, RMT, RNG, SPI2,
+            SW_INTERRUPT, TIMG0, TIMG1, UART1, USB0, WIFI,
         },
         rmt::{ChannelCreator, Rmt},
         spi::{
@@ -126,6 +117,14 @@ mod xtensa_impl {
         pub pmic: SharedI2cDevice,
         pub gauge: SharedI2cDevice,
         pub i2c_bus: &'static SharedI2cBus,
+        pub config: PowerGaugeConfig,
+    }
+
+    #[derive(Clone, Copy)]
+    pub struct PowerGaugeConfig {
+        pub pmic_i2c_addr: u8,
+        pub gauge_i2c_addr: u8,
+        pub design_capacity_mah: u16,
     }
 
     /// Placeholder kept for board compatibility; `GPIO43`/`GPIO44` are now owned by `IrTransceiver`
@@ -162,6 +161,16 @@ mod xtensa_impl {
         pub fn power_off(&mut self) {
             self.power_on.set_low();
         }
+
+        pub async fn wait_for_power_button_release(&mut self) {
+            let mut button = Input::new(
+                unsafe { GPIO6::steal() },
+                InputConfig::default().with_pull(Pull::Up),
+            );
+            if button.is_low() {
+                button.wait_for_high().await;
+            }
+        }
     }
 
     pub struct UsbOtgResources {
@@ -186,6 +195,35 @@ mod xtensa_impl {
         pub spi_bus: &'static SharedSpiBus,
         pub i2c: SharedI2cDevice,
         pub uart1: UART1<'static>,
+        pub grove_pins: GrovePinLease,
+    }
+
+    pub struct GrovePinLease;
+
+    impl GrovePinLease {
+        /// Caller must hold `GROVE_43_44_LOCK` and verify onboard IR is inactive.
+        pub unsafe fn gps_rx(&self) -> GPIO44<'static> {
+            unsafe { GPIO44::steal() }
+        }
+
+        /// Caller must hold `GROVE_43_44_LOCK` and verify onboard IR is inactive.
+        pub unsafe fn gps_tx(&self) -> GPIO43<'static> {
+            unsafe { GPIO43::steal() }
+        }
+
+        /// Caller must hold `GROVE_43_44_LOCK`.
+        pub unsafe fn park(&self) {
+            let _ = Output::new(
+                unsafe { GPIO44::steal() },
+                Level::High,
+                OutputConfig::default(),
+            );
+            let _ = Output::new(
+                unsafe { GPIO43::steal() },
+                Level::Low,
+                OutputConfig::default(),
+            );
+        }
     }
 
     pub struct BoardPeripherals {
@@ -248,14 +286,141 @@ mod xtensa_impl {
         pub uart1: UART1<'static>,
     }
 
-    pub async fn init_board(mut res: BoardResources) -> BoardPeripherals {
+    pub struct BoardStartup {
+        pub board_resources: BoardResources,
+        pub timg0: TIMG0<'static>,
+        pub timg1: TIMG1<'static>,
+        pub rng: RNG<'static>,
+        pub sw_interrupt: SW_INTERRUPT<'static>,
+        pub wifi: WIFI<'static>,
+        pub bt: BT<'static>,
+        pub psram: PSRAM<'static>,
+        pub lpwr: LPWR<'static>,
+    }
+
+    pub fn init(peripherals: Peripherals) -> BoardStartup {
+        let Peripherals {
+            SPI2,
+            DMA_CH0,
+            GPIO11,
+            GPIO10,
+            GPIO9,
+            GPIO41,
+            GPIO16,
+            GPIO21,
+            LEDC,
+            GPIO12,
+            GPIO3,
+            GPIO38,
+            GPIO47,
+            GPIO48,
+            GPIO13,
+            GPIO44,
+            GPIO43,
+            I2C0,
+            GPIO8,
+            GPIO18,
+            GPIO17,
+            GPIO45,
+            GPIO4,
+            GPIO5,
+            GPIO0,
+            GPIO6,
+            GPIO15,
+            RMT,
+            GPIO2,
+            GPIO1,
+            GPIO14,
+            USB0,
+            GPIO20,
+            GPIO19,
+            I2S0,
+            DMA_CH1,
+            GPIO46,
+            GPIO40,
+            GPIO7,
+            GPIO39,
+            GPIO42,
+            UART1,
+            TIMG0,
+            TIMG1,
+            RNG,
+            SW_INTERRUPT,
+            WIFI,
+            BT,
+            PSRAM,
+            LPWR,
+            ..
+        } = peripherals;
+
+        BoardStartup {
+            board_resources: BoardResources {
+                spi2: SPI2,
+                dma_ch0: DMA_CH0,
+                sck: GPIO11,
+                miso: GPIO10,
+                mosi: GPIO9,
+                tft_cs: GPIO41,
+                tft_dc: GPIO16,
+                tft_bl: GPIO21,
+                ledc: LEDC,
+                cc_cs: GPIO12,
+                cc_gdo0: GPIO3,
+                cc_gdo2: GPIO38,
+                cc_sw1: GPIO47,
+                cc_sw0: GPIO48,
+                sd_cs: GPIO13,
+                nrf24_cs: GPIO44,
+                nrf24_ce: GPIO43,
+                i2c0: I2C0,
+                sda: GPIO8,
+                scl: GPIO18,
+                pn532_irq: GPIO17,
+                pn532_rst: GPIO45,
+                enc_a: GPIO4,
+                enc_b: GPIO5,
+                enc_key: GPIO0,
+                back_btn: GPIO6,
+                power_on: GPIO15,
+                rmt: RMT,
+                ir_tx: GPIO2,
+                ir_rx: GPIO1,
+                rgb_led: GPIO14,
+                usb0: USB0,
+                usb_dp: GPIO20,
+                usb_dm: GPIO19,
+                i2s0: I2S0,
+                dma_ch1: DMA_CH1,
+                i2s_bclk: GPIO46,
+                i2s_ws_tft_rst: GPIO40,
+                i2s_dout: GPIO7,
+                i2s_mclk_mic_clk: GPIO39,
+                pdm_mic_data: GPIO42,
+                uart1: UART1,
+            },
+            timg0: TIMG0,
+            timg1: TIMG1,
+            rng: RNG,
+            sw_interrupt: SW_INTERRUPT,
+            wifi: WIFI,
+            bt: BT,
+            psram: PSRAM,
+            lpwr: LPWR,
+        }
+    }
+
+    pub async fn initialize_board(mut res: BoardResources) -> BoardPeripherals {
         let power_on = Output::new(res.power_on, Level::High, OutputConfig::default());
         // Allow GPIO15 (BOARD_PWR_EN) rail to settle (>= 20 ms per architecture spec) before peripherals and LEDs.
         Timer::after_millis(20).await;
 
         // Park nRF24 CS (GPIO44 HIGH) and CE (GPIO43 LOW) immediately at boot for SPI2 safety;
         // raw pins are then handed to `RmtChannels` so `IrTransceiver` keeps them parked in Onboard mode.
-        let _ = Output::new(res.nrf24_cs.reborrow(), Level::High, OutputConfig::default());
+        let _ = Output::new(
+            res.nrf24_cs.reborrow(),
+            Level::High,
+            OutputConfig::default(),
+        );
         let _ = Output::new(res.nrf24_ce.reborrow(), Level::Low, OutputConfig::default());
 
         let mut ledc = Ledc::new(res.ledc);
@@ -348,6 +513,11 @@ mod xtensa_impl {
                 pmic: I2cDevice::new(i2c_mutex),
                 gauge: I2cDevice::new(i2c_mutex),
                 i2c_bus: i2c_mutex,
+                config: PowerGaugeConfig {
+                    pmic_i2c_addr: BQ25896_I2C_ADDR,
+                    gauge_i2c_addr: BQ27220_I2C_ADDR,
+                    design_capacity_mah: BATTERY_DESIGN_CAPACITY_MAH,
+                },
             },
             encoder: EncoderInputs {
                 ina: Input::new(res.enc_a, InputConfig::default().with_pull(Pull::Up)),
@@ -383,8 +553,94 @@ mod xtensa_impl {
                 spi_bus: spi_mutex,
                 i2c: I2cDevice::new(i2c_mutex),
                 uart1: res.uart1,
+                grove_pins: GrovePinLease,
             },
         }
+    }
+
+    pub async fn recover_i2c_bus(sda_pin: &mut GPIO8<'static>, scl_pin: &mut GPIO18<'static>) {
+        let od_cfg = OutputConfig::default().with_drive_mode(DriveMode::OpenDrain);
+        let mut sda = Flex::new(sda_pin.reborrow());
+        let mut scl = Flex::new(scl_pin.reborrow());
+        sda.apply_output_config(&od_cfg);
+        scl.apply_output_config(&od_cfg);
+        sda.set_output_enable(true);
+        scl.set_output_enable(true);
+        sda.set_input_enable(true);
+        scl.set_input_enable(true);
+
+        sda.set_high();
+        scl.set_high();
+        Timer::after_micros(5).await;
+
+        for _ in 0..9 {
+            if sda.is_high() {
+                break;
+            }
+            scl.set_low();
+            Timer::after_micros(5).await;
+            scl.set_high();
+            Timer::after_micros(5).await;
+        }
+
+        sda.set_low();
+        Timer::after_micros(5).await;
+        scl.set_high();
+        Timer::after_micros(5).await;
+        sda.set_high();
+        Timer::after_micros(5).await;
+    }
+
+    pub async fn recover_i2c0_runtime(i2c_bus: &'static SharedI2cBus) {
+        struct ReinitGuard<'a>(&'a mut RecoverableI2c);
+        impl Drop for ReinitGuard<'_> {
+            fn drop(&mut self) {
+                let sda = unsafe { GPIO8::steal() };
+                let scl = unsafe { GPIO18::steal() };
+                if let Ok(reinit) = I2c::new(unsafe { I2C0::steal() }, default_i2c_config()) {
+                    self.0
+                        .replace_inner(Some(reinit.with_sda(sda).with_scl(scl).into_async()));
+                }
+            }
+        }
+
+        let mut guard = i2c_bus.lock().await;
+        drop(guard.take_inner());
+        let _reinit = ReinitGuard(&mut guard);
+        let mut sda = unsafe { GPIO8::steal() };
+        let mut scl = unsafe { GPIO18::steal() };
+        recover_i2c_bus(&mut sda, &mut scl).await;
+    }
+
+    #[allow(dead_code)]
+    pub struct TEmbedDisplaySpec;
+
+    impl DisplaySpec for TEmbedDisplaySpec {
+        type Color = embedded_graphics_core::pixelcolor::Rgb565;
+        type Driver = crate::hal::display::St7789;
+
+        const WIDTH: u16 = SCREEN_WIDTH;
+        const HEIGHT: u16 = SCREEN_HEIGHT;
+        const STRIP_LINES: u16 = STRIP_HEIGHT;
+        const PIXEL_BYTES: usize = 2;
+        const X_OFFSET: u16 = DISPLAY_X_OFFSET;
+        const Y_OFFSET: u16 = DISPLAY_Y_OFFSET;
+    }
+
+    #[allow(dead_code)]
+    pub type ActiveDisplaySpec = TEmbedDisplaySpec;
+
+    impl BoardResourceContract for BoardPeripherals {
+        type Display = DisplayDevice;
+        type Cc1101 = Cc1101Device;
+        type SdCard = SdCardDevice;
+        type Nfc = Pn532Device;
+        type Power = PowerGaugeDevices;
+        type Input = EncoderInputs;
+        type Rmt = RmtChannels;
+        type Usb = UsbOtgResources;
+        type Audio = AudioResources;
+        type External = ExtDevices;
     }
 }
 

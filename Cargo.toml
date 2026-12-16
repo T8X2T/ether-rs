@@ -10,7 +10,36 @@ path = "src/main.rs"
 
 [features]
 default = ["board-t-embed-cc1101"]
-board-t-embed-cc1101 = []
+board-t-embed-cc1101 = [
+    "has-cc1101",
+    "has-pn532",
+    "has-ir",
+    "has-sd",
+    "has-audio",
+    "has-led",
+    "has-battery-gauge",
+    "has-nrf24",
+    "has-gps",
+    "has-usb",
+    "has-wifi",
+    "has-ble",
+    "has-power-hold",
+    "has-grove-sensors",
+]
+has-cc1101 = []
+has-pn532 = []
+has-ir = []
+has-sd = []
+has-audio = []
+has-led = []
+has-battery-gauge = []
+has-nrf24 = []
+has-gps = []
+has-usb = []
+has-wifi = []
+has-ble = []
+has-power-hold = []
+has-grove-sensors = []
 
 [dependencies]
 embassy-sync = "0.6.2"

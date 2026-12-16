@@ -1,5 +1,4 @@
-use crate::boards::active::BATTERY_DESIGN_CAPACITY_MAH;
-use crate::hal::board::{BQ25896_I2C_ADDR, BQ27220_I2C_ADDR, PowerGaugeDevices, SharedI2cBus};
+use crate::hal::board::{PowerGaugeDevices, SharedI2cBus};
 use embassy_time::{Duration, Timer};
 use embedded_hal_async::i2c::I2c as AsyncI2c;
 
@@ -50,9 +49,9 @@ impl BatteryMonitor {
         // BQ25896 REG02: enable continuous 1 Hz ADC conversion (CONV_START | CONV_RATE = 0xC0).
         self.pmic_modify_reg(0x02, |r| r | 0xC0).await?;
 
-        // Best-effort BQ27220 design capacity programming (1300 mAh for T-Embed CC1101).
+        // Best-effort programming of the board-configured gauge design capacity.
         let _ = self
-            .ensure_gauge_design_capacity(BATTERY_DESIGN_CAPACITY_MAH)
+            .ensure_gauge_design_capacity(self.devs.config.design_capacity_mah)
             .await;
         Ok(())
     }
@@ -117,7 +116,7 @@ impl BatteryMonitor {
         let mut buf = [0u8; 1];
         self.devs
             .pmic
-            .write_read(BQ25896_I2C_ADDR, &[reg], &mut buf)
+            .write_read(self.devs.config.pmic_i2c_addr, &[reg], &mut buf)
             .await
             .map_err(|_| ())?;
         Ok(buf[0])
@@ -126,7 +125,7 @@ impl BatteryMonitor {
     async fn pmic_write_reg(&mut self, reg: u8, val: u8) -> Result<(), ()> {
         self.devs
             .pmic
-            .write(BQ25896_I2C_ADDR, &[reg, val])
+            .write(self.devs.config.pmic_i2c_addr, &[reg, val])
             .await
             .map_err(|_| ())
     }
@@ -140,7 +139,7 @@ impl BatteryMonitor {
         let mut buf = [0u8; 2];
         self.devs
             .gauge
-            .write_read(BQ27220_I2C_ADDR, &[reg], &mut buf)
+            .write_read(self.devs.config.gauge_i2c_addr, &[reg], &mut buf)
             .await
             .map_err(|_| ())?;
         Ok(u16::from_le_bytes(buf))
@@ -150,7 +149,7 @@ impl BatteryMonitor {
         let [lo, hi] = val.to_le_bytes();
         self.devs
             .gauge
-            .write(BQ27220_I2C_ADDR, &[reg, lo, hi])
+            .write(self.devs.config.gauge_i2c_addr, &[reg, lo, hi])
             .await
             .map_err(|_| ())
     }

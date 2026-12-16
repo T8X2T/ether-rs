@@ -11,9 +11,7 @@ use crate::{
             gps::{GPX_FOOTER, GPX_HEADER, GpsBaud, GpsFix, format_gpx_trkpt, parse_nmea_line},
             sensors::probe_and_read_sensors,
         },
-        nrf24::driver::{
-            Nrf24DataRate, Nrf24Radio, Nrf24Spectrum, parse_promiscuous_esb_frame,
-        },
+        nrf24::driver::{Nrf24DataRate, Nrf24Radio, Nrf24Spectrum, parse_promiscuous_esb_frame},
     },
     sys::{
         bus::{
@@ -30,11 +28,7 @@ use core::fmt::Write as _;
 use core::sync::atomic::Ordering;
 use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_time::{Duration, Instant, Timer};
-use esp_hal::{
-    gpio::{Level, Output, OutputConfig},
-    peripherals::{GPIO43, GPIO44},
-    uart::{Config as UartConfig, Uart},
-};
+use esp_hal::uart::{Config as UartConfig, Uart};
 use heapless::String;
 
 #[derive(Clone, Copy)]
@@ -48,12 +42,6 @@ async fn next_cmd() -> AnyCmd {
         Either::First(c) => AnyCmd::Nrf24(c),
         Either::Second(c) => AnyCmd::Ext(c),
     }
-}
-
-fn park_grove_43_44() {
-    // Restore T-Embed Plus nRF24 safe idle levels (CS=GPIO44 HIGH, CE=GPIO43 LOW).
-    let _ = Output::new(unsafe { GPIO44::steal() }, Level::High, OutputConfig::default());
-    let _ = Output::new(unsafe { GPIO43::steal() }, Level::Low, OutputConfig::default());
 }
 
 async fn run_nrf24_scanner(dev: &mut ExtDevices) -> Option<AnyCmd> {
@@ -190,12 +178,14 @@ async fn run_gps_reader(dev: &mut ExtDevices, baud: GpsBaud) -> Option<AnyCmd> {
 
     let cfg = UartConfig::default().with_baudrate(baud.bps());
     let Ok(uart) = Uart::new(dev.uart1.reborrow(), cfg) else {
-        park_grove_43_44();
+        // SAFETY: the Grove pin lock is held for this reader.
+        unsafe { dev.grove_pins.park() };
         return None;
     };
     let mut uart = uart
-        .with_rx(unsafe { GPIO44::steal() })
-        .with_tx(unsafe { GPIO43::steal() })
+        // SAFETY: the Grove pin lock is held and onboard IR was checked above.
+        .with_rx(unsafe { dev.grove_pins.gps_rx() })
+        .with_tx(unsafe { dev.grove_pins.gps_tx() })
         .into_async();
 
     let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
@@ -371,7 +361,8 @@ async fn run_gps_reader(dev: &mut ExtDevices, baud: GpsBaud) -> Option<AnyCmd> {
     }
 
     drop(uart);
-    park_grove_43_44();
+    // SAFETY: the Grove pin lock is held until this function returns.
+    unsafe { dev.grove_pins.park() };
     let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
     ret
 }

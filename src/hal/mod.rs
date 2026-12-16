@@ -1,5 +1,7 @@
 #[cfg(target_arch = "xtensa")]
 pub mod board;
+#[cfg(target_arch = "xtensa")]
+pub mod bus;
 pub mod display;
 pub mod input;
 pub mod led;
