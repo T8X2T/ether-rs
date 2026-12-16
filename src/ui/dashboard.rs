@@ -1,6 +1,6 @@
 use crate::boards::board::{BOARD_CAPABILITIES, BOARD_INFO};
 #[cfg(target_arch = "xtensa")]
-use crate::hal::display::{DisplayPort, SCREEN_HEIGHT, SCREEN_WIDTH, STRIP_HEIGHT};
+use crate::hal::display::{DisplayPort, STRIP_HEIGHT};
 use crate::hal::{
     display::{DisplayBrightness, ScreenRotation},
     led::{LedBrightness, LedColor},
@@ -36,7 +36,10 @@ use crate::storage::{
 use core::fmt::Write;
 #[cfg(target_arch = "xtensa")]
 use embedded_graphics::{
-    mono_font::{MonoTextStyle, ascii::FONT_6X10},
+    mono_font::{
+        MonoTextStyle,
+        ascii::{FONT_4X6, FONT_6X10, FONT_8X13},
+    },
     pixelcolor::Rgb565,
     prelude::*,
     primitives::{Line, PrimitiveStyle, Rectangle},
@@ -46,6 +49,8 @@ use heapless::{Deque, String, Vec};
 
 #[cfg(target_arch = "xtensa")]
 use super::keyboard::{KEY_BKSP, KEY_OK, KEY_SHIFT, KEY_SPACE, KEY_SYM, QwertyKey};
+#[cfg(target_arch = "xtensa")]
+use super::layout::{DESIGN_HEIGHT, DESIGN_WIDTH, Layout};
 use super::{
     keyboard::{KeyboardPurpose, QwertyState},
     menu::{MenuAction, MenuId, MenuNavigator},
@@ -1676,12 +1681,17 @@ impl DashboardState {
 
     #[cfg(target_arch = "xtensa")]
     pub async fn render_dirty(&mut self, display: &mut impl DisplayPort) {
+        let layout = Layout::active();
         let bg = Rgb565::BLACK;
-        let y_start = if self.dirty_status { 0 } else { 20 };
+        let y_start = if self.dirty_status {
+            0
+        } else {
+            layout.y(20).max(0) as u16
+        };
         let y_end = if self.dirty_body {
-            SCREEN_HEIGHT
+            layout.height()
         } else if self.dirty_status {
-            30
+            (layout.y(30).max(0) as u16).min(layout.height())
         } else {
             return;
         };
@@ -1692,16 +1702,16 @@ impl DashboardState {
             display.begin_strip(y, bg);
             if self.active_view == ActiveView::SubGhzWaterfall {
                 let wf_guard = crate::modules::rf::waterfall::WATERFALL_STATE.lock().await;
-                self.draw_frame(display, y, wf_guard.as_ref(), None, None);
+                self.draw_frame(display, &layout, y, wf_guard.as_ref(), None, None);
             } else if matches!(
                 self.active_view,
                 ActiveView::NfcLive | ActiveView::NfcInspector
             ) {
                 let nfc_guard = crate::sys::staging::NFC_SAVE_STAGING.lock().await;
-                self.draw_frame(display, y, None, nfc_guard.as_ref(), None);
+                self.draw_frame(display, &layout, y, None, nfc_guard.as_ref(), None);
             } else if self.active_view == ActiveView::FileViewer {
                 let vw_guard = crate::sys::staging::FILE_VIEWER_STAGING.lock().await;
-                self.draw_frame(display, y, None, None, vw_guard.as_ref());
+                self.draw_frame(display, &layout, y, None, None, vw_guard.as_ref());
             } else if matches!(
                 self.active_view,
                 ActiveView::Nrf24Scanner
@@ -1710,9 +1720,9 @@ impl DashboardState {
                     | ActiveView::ExtSensors
                     | ActiveView::ScriptRunner
             ) {
-                self.draw_ext_frame(display, y).await;
+                self.draw_ext_frame(display, &layout, y).await;
             } else {
-                self.draw_frame(display, y, None, None, None);
+                self.draw_frame(display, &layout, y, None, None, None);
             }
             if display.flush_strip().await.is_err() {
                 flush_ok = false;
@@ -1730,6 +1740,7 @@ impl DashboardState {
     fn draw_frame(
         &self,
         display: &mut impl DisplayPort,
+        layout: &Layout,
         strip_y: u16,
         waterfall: Option<&crate::modules::rf::waterfall::PsramWaterfall>,
         nfc_dump: Option<&crate::modules::nfc::protocols::NfcDump>,
@@ -1742,32 +1753,37 @@ impl DashboardState {
         let warn = Rgb565::RED;
         let chg = Rgb565::new(ar, ag, ab);
 
-        let text_pri = MonoTextStyle::new(&FONT_6X10, pri);
-        let text_sec = MonoTextStyle::new(&FONT_6X10, sec);
-        let text_sel = MonoTextStyle::new(&FONT_6X10, Rgb565::BLACK);
-        let text_warn = MonoTextStyle::new(&FONT_6X10, warn);
-        let text_chg = MonoTextStyle::new(&FONT_6X10, chg);
+        let font = match layout.font().char_width {
+            4 => &FONT_4X6,
+            8 => &FONT_8X13,
+            _ => &FONT_6X10,
+        };
+        let text_pri = MonoTextStyle::new(font, pri);
+        let text_sec = MonoTextStyle::new(font, sec);
+        let text_sel = MonoTextStyle::new(font, Rgb565::BLACK);
+        let text_warn = MonoTextStyle::new(font, warn);
+        let text_chg = MonoTextStyle::new(font, chg);
 
         if let Some(sec_left) = self.sleep_countdown {
-            let _ = Rectangle::new(Point::new(0, 0), Size::new(SCREEN_WIDTH as u32, 22))
+            let _ = Rectangle::new(layout.point(0, 0), layout.panel_size(0, 0, 22))
                 .into_styled(PrimitiveStyle::with_fill(warn))
                 .draw(display);
             let mut msg: String<32> = String::new();
             let _ = write!(msg, "DEEP SLEEP IN {}/3", sec_left);
-            let _ = Text::new(&msg, Point::new(96, 14), text_sel).draw(display);
+            let _ = Text::new(&msg, layout.header_point(96), text_sel).draw(display);
         } else if let Some(toast) = self.toast_msg {
-            let _ = Rectangle::new(Point::new(0, 0), Size::new(SCREEN_WIDTH as u32, 22))
+            let _ = Rectangle::new(layout.point(0, 0), layout.panel_size(0, 0, 22))
                 .into_styled(PrimitiveStyle::with_fill(pri))
                 .draw(display);
-            let _ = Text::new(toast, Point::new(8, 14), text_sel).draw(display);
+            let _ = Text::new(toast, layout.header_point(8), text_sel).draw(display);
         } else {
-            let _ = Text::new(self.active_title, Point::new(6, 14), text_pri).draw(display);
+            let _ = Text::new(self.active_title, layout.header_point(6), text_pri).draw(display);
 
             if BOARD_CAPABILITIES.sd {
                 let sd_style = if self.sd_mounted { text_pri } else { text_warn };
                 let _ = Text::new(
                     if self.sd_mounted { "SD:OK" } else { "NO SD" },
-                    Point::new(164, 14),
+                    layout.header_point(164),
                     sd_style,
                 )
                 .draw(display);
@@ -1788,19 +1804,22 @@ impl DashboardState {
                 } else {
                     text_sec
                 };
-                let _ = Text::new(&bat, Point::new(204, 14), bat_style).draw(display);
+                let _ = Text::new(&bat, layout.header_point(204), bat_style).draw(display);
             }
         }
 
-        let _ = Line::new(Point::new(0, 21), Point::new(SCREEN_WIDTH as i32 - 1, 21))
-            .into_styled(PrimitiveStyle::with_stroke(dim, 1))
-            .draw(display);
+        let _ = Line::new(
+            layout.point(0, 21),
+            layout.point(DESIGN_WIDTH as i32 - 1, 21),
+        )
+        .into_styled(PrimitiveStyle::with_stroke(dim, 1))
+        .draw(display);
 
         match self.active_view {
             ActiveView::Menu => {
-                const VISIBLE_ROWS: usize = 5;
-                let start = if self.nav.selected >= VISIBLE_ROWS {
-                    self.nav.selected + 1 - VISIBLE_ROWS
+                let visible_rows = layout.visible_rows(28, 26, 22, false);
+                let start = if self.nav.selected >= visible_rows {
+                    self.nav.selected + 1 - visible_rows
                 } else {
                     0
                 };
@@ -1811,22 +1830,22 @@ impl DashboardState {
                     .iter()
                     .enumerate()
                     .skip(start)
-                    .take(VISIBLE_ROWS)
+                    .take(visible_rows)
                 {
                     let y = 28 + ((row - start) as i32 * 26);
-                    let rect = Rectangle::new(Point::new(8, y), Size::new(304, 22));
+                    let rect = Rectangle::new(layout.point(8, y), layout.panel_size(8, 8, 22));
                     if row == self.nav.selected {
                         let _ = rect
                             .into_styled(PrimitiveStyle::with_fill(pri))
                             .draw(display);
-                        let _ =
-                            Text::new(entry.label, Point::new(16, y + 14), text_sel).draw(display);
+                        let _ = Text::new(entry.label, layout.point(16, y + 14), text_sel)
+                            .draw(display);
                     } else {
                         let _ = rect
                             .into_styled(PrimitiveStyle::with_stroke(dim, 1))
                             .draw(display);
-                        let _ =
-                            Text::new(entry.label, Point::new(16, y + 14), text_sec).draw(display);
+                        let _ = Text::new(entry.label, layout.point(16, y + 14), text_sec)
+                            .draw(display);
                     }
                     if matches!(
                         entry.action,
@@ -1879,7 +1898,7 @@ impl DashboardState {
                             }
                             _ => {}
                         }
-                        let _ = Text::new(&badge, Point::new(242, y + 14), st).draw(display);
+                        let _ = Text::new(&badge, layout.point(242, y + 14), st).draw(display);
                     }
                 }
             }
@@ -1892,28 +1911,30 @@ impl DashboardState {
                     "Freq: {}.{:02} MHz   Pulses: {}",
                     mhz_int, mhz_frac, self.pulse_count
                 );
-                let _ = Text::new(&hdr, Point::new(10, 38), text_pri).draw(display);
+                let _ = Text::new(&hdr, layout.point(10, 38), text_pri).draw(display);
 
                 let latest_rssi = self.rssi_history.back().copied().unwrap_or(-120);
                 let mut rssi_lbl: String<24> = String::new();
                 let _ = write!(rssi_lbl, "RSSI: {} dBm", latest_rssi);
-                let _ = Text::new(&rssi_lbl, Point::new(10, 54), text_sec).draw(display);
+                let _ = Text::new(&rssi_lbl, layout.point(10, 54), text_sec).draw(display);
 
-                let bar_w = (((latest_rssi.clamp(-120, -20) + 120) as i32) * 296) / 100;
-                let _ = Rectangle::new(Point::new(10, 62), Size::new(bar_w.max(2) as u32, 8))
+                let bar_w = (((latest_rssi.clamp(-120, -20) + 120) as i32)
+                    * layout.panel_width(10, 14) as i32)
+                    / 100;
+                let _ = Rectangle::new(layout.point(10, 62), layout.size(bar_w.max(2) as u32, 8))
                     .into_styled(PrimitiveStyle::with_fill(pri))
                     .draw(display);
 
-                let _ = Rectangle::new(Point::new(10, 74), Size::new(300, 48))
+                let _ = Rectangle::new(layout.point(10, 74), layout.panel_size(10, 10, 48))
                     .into_styled(PrimitiveStyle::with_stroke(dim, 1))
                     .draw(display);
 
                 let mut prev_pt: Option<Point> = None;
                 for (i, &rssi) in self.rssi_history.iter().enumerate() {
-                    let x = 14 + ((i as i32 * 292) / 63);
+                    let x = 14 + ((i as i32 * layout.panel_width(14, 14) as i32) / 63);
                     let norm = (rssi.clamp(-120, -20) + 120) as i32;
                     let y = 118 - ((norm * 40) / 100);
-                    let pt = Point::new(x, y);
+                    let pt = layout.point(x, y);
                     if let Some(p0) = prev_pt {
                         let _ = Line::new(p0, pt)
                             .into_styled(PrimitiveStyle::with_stroke(pri, 1))
@@ -1968,17 +1989,17 @@ impl DashboardState {
                             let _ = write!(k_line, "Key: 0x{:X}  [SEL:TX HOLD:Save]", dec.key);
                         }
                     }
-                    let _ = Text::new(&p_line, Point::new(10, 136), text_pri).draw(display);
-                    let _ = Text::new(&k_line, Point::new(10, 152), text_sec).draw(display);
+                    let _ = Text::new(&p_line, layout.point(10, 136), text_pri).draw(display);
+                    let _ = Text::new(&k_line, layout.footer_point(10, 0), text_sec).draw(display);
                 } else if self.pulse_count > 0 {
                     let _ = Text::new(
                         "RAW OOK Captured [SEL:TX HOLD:Save]",
-                        Point::new(10, 144),
+                        layout.point(10, 144),
                         text_chg,
                     )
                     .draw(display);
                 } else {
-                    let _ = Text::new("Waiting OOK frame...", Point::new(10, 144), text_sec)
+                    let _ = Text::new("Waiting OOK frame...", layout.point(10, 144), text_sec)
                         .draw(display);
                 }
             }
@@ -2003,7 +2024,7 @@ impl DashboardState {
                     "Peak: {}.{:02} MHz ({} dBm)",
                     mhz_int, mhz_frac, self.analyzer_peak_dbm
                 );
-                let _ = Text::new(&hdr, Point::new(10, 36), peak_style).draw(display);
+                let _ = Text::new(&hdr, layout.point(10, 36), peak_style).draw(display);
 
                 let peak_bar_idx = crate::modules::rf::cc1101::analyzer_bar_for_freq(peak_mhz);
                 for (i, &rssi) in self.analyzer_rssi.iter().enumerate() {
@@ -2018,10 +2039,10 @@ impl DashboardState {
                     } else {
                         pri
                     };
-                    let _ = Rectangle::new(Point::new(x, 142 - h), Size::new(26, h as u32))
+                    let _ = Rectangle::new(layout.point(x, 142 - h), layout.size(26, h as u32))
                         .into_styled(PrimitiveStyle::with_fill(color))
                         .draw(display);
-                    let _ = Text::new(LABELS[i], Point::new(x + 3, 156), text_sec).draw(display);
+                    let _ = Text::new(LABELS[i], layout.point(x + 3, 156), text_sec).draw(display);
                 }
             }
             ActiveView::SubGhzWaterfall => {
@@ -2041,7 +2062,7 @@ impl DashboardState {
                     "{}  Pk:{}.{:02} ({}dBm)",
                     band.label, pk_i, pk_f, self.waterfall_peak_dbm
                 );
-                let _ = Text::new(&l1, Point::new(6, 33), text_pri).draw(display);
+                let _ = Text::new(&l1, layout.point(6, 33), text_pri).draw(display);
 
                 let mut l2: String<48> = String::new();
                 let _ = write!(
@@ -2055,23 +2076,30 @@ impl DashboardState {
                         "NO PSRAM"
                     }
                 );
-                let _ = Text::new(&l2, Point::new(6, 44), text_sec).draw(display);
+                let _ = Text::new(&l2, layout.point(6, 44), text_sec).draw(display);
 
                 // Waterfall plot region: y = 48..144 (96 rows), x = 0..320 (64 bins * 5px)
-                const WF_TOP: u16 = 48;
-                const WF_BOT: u16 = WF_TOP + WATERFALL_ROWS as u16;
+                const WF_TOP: i32 = 48;
+                const WF_BOT: i32 = WF_TOP + WATERFALL_ROWS as i32;
+                let wf_top = layout.y(WF_TOP) as u16;
+                let wf_bottom = layout.y(WF_BOT) as u16;
                 let strip_end = strip_y.saturating_add(STRIP_HEIGHT);
                 if let Some(wf) = waterfall {
-                    let y0 = WF_TOP.max(strip_y);
-                    let y1 = WF_BOT.min(strip_end);
+                    let y0 = wf_top.max(strip_y);
+                    let y1 = wf_bottom.min(strip_end);
                     for py in y0..y1 {
-                        let age = (py - WF_TOP) as usize;
+                        let age = if wf_bottom > wf_top {
+                            ((py - wf_top) as usize * WATERFALL_ROWS)
+                                / (wf_bottom - wf_top) as usize
+                        } else {
+                            0
+                        };
                         if let Some(row) = wf.row_at_age(age) {
                             for (bin, &dbm) in row.iter().enumerate() {
                                 let col = rssi_to_rgb565(dbm);
                                 let _ = Rectangle::new(
-                                    Point::new((bin * 5) as i32, py as i32),
-                                    Size::new(5, 1),
+                                    layout.point((bin * 5) as i32, py as i32),
+                                    layout.size(5, 1),
                                 )
                                 .into_styled(PrimitiveStyle::with_fill(col))
                                 .draw(display);
@@ -2081,20 +2109,19 @@ impl DashboardState {
                     // Cursor crosshair & peak marker
                     let cur_x = (self.waterfall_cursor_bin as i32) * 5 + 2;
                     let _ = Line::new(
-                        Point::new(cur_x, WF_TOP as i32),
-                        Point::new(cur_x, WF_BOT as i32 - 1),
+                        layout.point(cur_x, WF_TOP as i32),
+                        layout.point(cur_x, WF_BOT - 1),
                     )
                     .into_styled(PrimitiveStyle::with_stroke(sec, 1))
                     .draw(display);
                     let pk_x = (self.waterfall_peak_bin as i32) * 5 + 2;
-                    let _ =
-                        Rectangle::new(Point::new(pk_x - 1, WF_TOP as i32 - 2), Size::new(3, 2))
-                            .into_styled(PrimitiveStyle::with_fill(warn))
-                            .draw(display);
+                    let _ = Rectangle::new(layout.point(pk_x - 1, WF_TOP - 2), layout.size(3, 2))
+                        .into_styled(PrimitiveStyle::with_fill(warn))
+                        .draw(display);
                 } else {
                     let _ = Text::new(
                         "PSRAM unavailable - Waterfall disabled",
-                        Point::new(36, 96),
+                        layout.point(36, 96),
                         text_chg,
                     )
                     .draw(display);
@@ -2102,7 +2129,7 @@ impl DashboardState {
 
                 let _ = Text::new(
                     "[ENC:Cursor  SEL:RX  HOLD:Band]",
-                    Point::new(6, 158),
+                    layout.footer_point(6, 6),
                     text_sec,
                 )
                 .draw(display);
@@ -2155,19 +2182,19 @@ impl DashboardState {
                     let selected = idx == self.custom_tx_row;
                     if selected {
                         let fill = if self.custom_tx_editing { chg } else { pri };
-                        let _ = Rectangle::new(Point::new(6, y), Size::new(308, 16))
+                        let _ = Rectangle::new(layout.point(6, y), layout.panel_size(6, 6, 16))
                             .into_styled(PrimitiveStyle::with_fill(fill))
                             .draw(display);
                     }
                     let style = if selected { text_sel } else { text_sec };
-                    let _ = Text::new(line.as_str(), Point::new(12, y + 11), style).draw(display);
+                    let _ = Text::new(line.as_str(), layout.point(12, y + 11), style).draw(display);
                 }
                 let hint = if self.custom_tx_editing {
                     "[ENC:Edit  SEL:Done  HOLD:Digit]"
                 } else {
                     "[ENC:Nav  SEL:Edit/TX  BACK:Exit]"
                 };
-                let _ = Text::new(hint, Point::new(12, 162), text_pri).draw(display);
+                let _ = Text::new(hint, layout.footer_point(12, 10), text_pri).draw(display);
             }
             ActiveView::IrLive => {
                 if let Some(ir) = self.last_ir {
@@ -2180,21 +2207,21 @@ impl DashboardState {
                         ir.protocol.carrier_hz() / 1000
                     );
                     let _ = write!(l2, "Addr: 0x{:04X}  Cmd: 0x{:02X}", ir.address, ir.command);
-                    let _ = Text::new(&l1, Point::new(14, 52), text_pri).draw(display);
-                    let _ = Text::new(&l2, Point::new(14, 74), text_sec).draw(display);
+                    let _ = Text::new(&l1, layout.point(14, 52), text_pri).draw(display);
+                    let _ = Text::new(&l2, layout.point(14, 74), text_sec).draw(display);
                     let _ = Text::new(
                         "[SEL: Replay  HOLD: Save .ir]",
-                        Point::new(14, 118),
+                        layout.point(14, 118),
                         text_sec,
                     )
                     .draw(display);
                 } else if self.ir_raw_pulses > 0 {
                     let mut l1: String<40> = String::new();
                     let _ = write!(l1, "RAW IR: {} pulses captured", self.ir_raw_pulses);
-                    let _ = Text::new(&l1, Point::new(14, 54), text_chg).draw(display);
+                    let _ = Text::new(&l1, layout.point(14, 54), text_chg).draw(display);
                     let _ = Text::new(
                         "[SEL: Replay  HOLD: Save .ir]",
-                        Point::new(14, 118),
+                        layout.point(14, 118),
                         text_sec,
                     )
                     .draw(display);
@@ -2205,7 +2232,7 @@ impl DashboardState {
                         "Listening IR ({})...",
                         self.ir_pin_mode.short_pins()
                     );
-                    let _ = Text::new(&wait_lbl, Point::new(14, 60), text_pri).draw(display);
+                    let _ = Text::new(&wait_lbl, layout.point(14, 60), text_pri).draw(display);
                 }
             }
             ActiveView::IrUniversal => {
@@ -2218,7 +2245,7 @@ impl DashboardState {
                     codes.len(),
                     self.ir_pin_mode.short_pins()
                 );
-                let _ = Text::new(&hdr, Point::new(8, 35), text_pri).draw(display);
+                let _ = Text::new(&hdr, layout.point(8, 35), text_pri).draw(display);
 
                 if self.ir_univ_sweeping {
                     let mut prog: String<48> = String::new();
@@ -2230,31 +2257,36 @@ impl DashboardState {
                         self.ir_univ_brand,
                         self.ir_univ_action
                     );
-                    let _ = Text::new(&prog, Point::new(10, 62), text_chg).draw(display);
+                    let _ = Text::new(&prog, layout.point(10, 62), text_chg).draw(display);
 
-                    let _ = Rectangle::new(Point::new(10, 82), Size::new(300, 18))
+                    let _ = Rectangle::new(layout.point(10, 82), layout.panel_size(10, 10, 18))
                         .into_styled(PrimitiveStyle::with_stroke(dim, 1))
                         .draw(display);
                     let total = self.ir_univ_total.max(1) as u32;
-                    let fill_w = ((self.ir_univ_sent as u32) * 296) / total;
+                    let progress_width = layout.panel_width(12, 12);
+                    let fill_w = ((self.ir_univ_sent as u32) * progress_width) / total;
                     if fill_w > 0 {
-                        let _ = Rectangle::new(Point::new(12, 84), Size::new(fill_w.min(296), 14))
-                            .into_styled(PrimitiveStyle::with_fill(pri))
-                            .draw(display);
+                        let _ = Rectangle::new(
+                            layout.point(12, 84),
+                            layout.size(fill_w.min(progress_width), 14),
+                        )
+                        .into_styled(PrimitiveStyle::with_fill(pri))
+                        .draw(display);
                     }
-                    let _ = Text::new("[BACK: Abort Sweep]", Point::new(10, 154), text_warn)
+                    let _ = Text::new("[BACK: Abort Sweep]", layout.point(10, 154), text_warn)
                         .draw(display);
                 } else {
-                    const ROWS: usize = 5;
+                    let rows = layout.visible_rows(52, 19, 17, true);
                     let total_items = codes.len() + 2;
-                    let start = if self.ir_univ_selected >= ROWS {
-                        self.ir_univ_selected + 1 - ROWS
+                    let start = if self.ir_univ_selected >= rows {
+                        self.ir_univ_selected + 1 - rows
                     } else {
                         0
                     };
-                    for idx in start..(start + ROWS).min(total_items) {
+                    for idx in start..(start + rows).min(total_items) {
                         let y = 52 + ((idx - start) as i32) * 19;
-                        let rect = Rectangle::new(Point::new(8, y - 12), Size::new(304, 17));
+                        let rect =
+                            Rectangle::new(layout.point(8, y - 12), layout.panel_size(8, 8, 17));
                         let st = if idx == self.ir_univ_selected {
                             let _ = rect
                                 .into_styled(PrimitiveStyle::with_fill(pri))
@@ -2287,11 +2319,11 @@ impl DashboardState {
                                 entry.frame.protocol.flipper_name()
                             );
                         }
-                        let _ = Text::new(&line, Point::new(12, y), st).draw(display);
+                        let _ = Text::new(&line, layout.point(12, y), st).draw(display);
                     }
                     let _ = Text::new(
                         "[ENC:Pick  SEL:TX/Cat  HOLD:Sweep]",
-                        Point::new(8, 158),
+                        layout.footer_point(8, 6),
                         text_chg,
                     )
                     .draw(display);
@@ -2318,7 +2350,7 @@ impl DashboardState {
                         text_chg
                     }
                 };
-                let _ = Text::new(&hw_line, Point::new(14, 38), hw_style).draw(display);
+                let _ = Text::new(&hw_line, layout.point(14, 38), hw_style).draw(display);
 
                 if let Some(dev_type) = self.last_nfc_type {
                     let mut l1: String<48> = String::new();
@@ -2365,13 +2397,13 @@ impl DashboardState {
                             let _ = write!(l1, "Type: EMV ISO-DEP");
                             let _ = write!(l2, "No EMV app responded");
                         }
-                        let _ = Text::new(&l1, Point::new(10, 56), text_pri).draw(display);
-                        let _ = Text::new(&l2, Point::new(10, 74), text_chg).draw(display);
-                        let _ = Text::new(&l3, Point::new(10, 92), text_sec).draw(display);
-                        let _ = Text::new(&l4, Point::new(10, 110), text_sec).draw(display);
+                        let _ = Text::new(&l1, layout.point(10, 56), text_pri).draw(display);
+                        let _ = Text::new(&l2, layout.point(10, 74), text_chg).draw(display);
+                        let _ = Text::new(&l3, layout.point(10, 92), text_sec).draw(display);
+                        let _ = Text::new(&l4, layout.point(10, 110), text_sec).draw(display);
                         let _ = Text::new(
                             "[ENC:Mask  SEL:Scan  HOLD:Save]",
-                            Point::new(10, 144),
+                            layout.point(10, 144),
                             text_sec,
                         )
                         .draw(display);
@@ -2402,13 +2434,13 @@ impl DashboardState {
                             "135 pgs  Lock: {}",
                             if amiibo.is_locked() { "LOCKED" } else { "OPEN" }
                         );
-                        let _ = Text::new(&l1, Point::new(10, 56), text_pri).draw(display);
-                        let _ = Text::new(&l2, Point::new(10, 74), text_sec).draw(display);
-                        let _ = Text::new(&l3, Point::new(10, 92), text_chg).draw(display);
-                        let _ = Text::new(&l4, Point::new(10, 110), text_sec).draw(display);
+                        let _ = Text::new(&l1, layout.point(10, 56), text_pri).draw(display);
+                        let _ = Text::new(&l2, layout.point(10, 74), text_sec).draw(display);
+                        let _ = Text::new(&l3, layout.point(10, 92), text_chg).draw(display);
+                        let _ = Text::new(&l4, layout.point(10, 110), text_sec).draw(display);
                         let _ = Text::new(
                             "[ENC:Inspect SEL:Scan H:Save]",
-                            Point::new(10, 144),
+                            layout.point(10, 144),
                             text_sec,
                         )
                         .draw(display);
@@ -2437,16 +2469,16 @@ impl DashboardState {
                                 self.nfc_blocks, self.nfc_pages
                             );
                         }
-                        let _ = Text::new(&l1, Point::new(10, 56), text_pri).draw(display);
-                        let _ = Text::new(&l2, Point::new(10, 74), text_sec).draw(display);
-                        let _ = Text::new(&l3, Point::new(10, 92), text_sec).draw(display);
-                        let _ = Text::new(&l4, Point::new(10, 110), text_chg).draw(display);
+                        let _ = Text::new(&l1, layout.point(10, 56), text_pri).draw(display);
+                        let _ = Text::new(&l2, layout.point(10, 74), text_sec).draw(display);
+                        let _ = Text::new(&l3, layout.point(10, 92), text_sec).draw(display);
+                        let _ = Text::new(&l4, layout.point(10, 110), text_chg).draw(display);
                         let hint = if self.nfc_blocks > 0 || self.nfc_pages > 0 {
                             "[ENC:Inspect SEL:Scan H:Save]"
                         } else {
                             "[SEL: Rescan  HOLD: Save .nfc]"
                         };
-                        let _ = Text::new(hint, Point::new(10, 144), text_sec).draw(display);
+                        let _ = Text::new(hint, layout.point(10, 144), text_sec).draw(display);
                     }
                 } else {
                     let scan_msg = match self.active_title {
@@ -2454,10 +2486,10 @@ impl DashboardState {
                         "SRIX4K / ST25TB" => "Scanning ST25TB (Type-B)...",
                         _ => "Scanning ISO14443A...",
                     };
-                    let _ = Text::new(scan_msg, Point::new(14, 70), text_sec).draw(display);
-                    let _ = Text::new("Present tag to antenna", Point::new(14, 92), text_sec)
+                    let _ = Text::new(scan_msg, layout.point(14, 70), text_sec).draw(display);
+                    let _ = Text::new("Present tag to antenna", layout.point(14, 92), text_sec)
                         .draw(display);
-                    let _ = Text::new("[SEL: Rescan  BACK: Menu]", Point::new(14, 138), text_sec)
+                    let _ = Text::new("[SEL: Rescan  BACK: Menu]", layout.point(14, 138), text_sec)
                         .draw(display);
                 }
             }
@@ -2476,7 +2508,7 @@ impl DashboardState {
                         dump.blocks.len(),
                         dump.pages.len()
                     );
-                    let _ = Text::new(&hdr, Point::new(6, 33), text_pri).draw(display);
+                    let _ = Text::new(&hdr, layout.point(6, 33), text_pri).draw(display);
 
                     let mut meta: String<52> = String::new();
                     let _ = meta.push_str("UID:");
@@ -2484,16 +2516,16 @@ impl DashboardState {
                         let _ = write!(meta, "{:02X}", b);
                     }
                     let _ = write!(meta, " SAK:{:02X} ATS:{}B", dump.sak, dump.ats.len());
-                    let _ = Text::new(&meta, Point::new(6, 45), text_sec).draw(display);
+                    let _ = Text::new(&meta, layout.point(6, 45), text_sec).draw(display);
 
-                    const VIS_ROWS: usize = 6;
+                    let visible_rows = layout.visible_rows(60, 15, 10, true);
                     if !dump.blocks.is_empty() {
                         // 2 rows (8 bytes each) per 16-byte MIFARE block
                         let total_rows = dump.blocks.len() * 2;
                         let start = self
                             .nfc_inspect_offset
-                            .min(total_rows.saturating_sub(VIS_ROWS));
-                        for i in 0..VIS_ROWS {
+                            .min(total_rows.saturating_sub(visible_rows));
+                        for i in 0..visible_rows {
                             let row = start + i;
                             if row >= total_rows {
                                 break;
@@ -2522,16 +2554,16 @@ impl DashboardState {
                                     blk_i as u8,
                                 );
                             let style = if is_trailer { text_chg } else { text_sec };
-                            let _ = Text::new(&line, Point::new(6, y), style).draw(display);
+                            let _ = Text::new(&line, layout.point(6, y), style).draw(display);
                         }
                     } else if !dump.pages.is_empty() {
                         let total_rows = dump.pages.len();
                         let start = self
                             .nfc_inspect_offset
-                            .min(total_rows.saturating_sub(VIS_ROWS));
+                            .min(total_rows.saturating_sub(visible_rows));
                         let is_srix = dump.device_type == NfcDeviceType::Srix4k;
                         let is_amiibo = dump.amiibo_info().is_some();
-                        for i in 0..VIS_ROWS {
+                        for i in 0..visible_rows {
                             let pg_i = start + i;
                             if pg_i >= total_rows {
                                 break;
@@ -2575,20 +2607,21 @@ impl DashboardState {
                                 pg_i as u8,
                             );
                             let style = if protected { text_chg } else { text_sec };
-                            let _ = Text::new(&line, Point::new(6, y), style).draw(display);
+                            let _ = Text::new(&line, layout.point(6, y), style).draw(display);
                         }
                     } else {
-                        let _ = Text::new("No blocks/pages in dump", Point::new(14, 88), text_sec)
-                            .draw(display);
+                        let _ =
+                            Text::new("No blocks/pages in dump", layout.point(14, 88), text_sec)
+                                .draw(display);
                     }
                     let _ = Text::new(
                         "[ENC:Scroll  SEL:Write  HOLD:Emu]",
-                        Point::new(6, 160),
+                        layout.point(6, 160),
                         text_pri,
                     )
                     .draw(display);
                 } else {
-                    let _ = Text::new("No NFC dump staged", Point::new(14, 88), text_warn)
+                    let _ = Text::new("No NFC dump staged", layout.point(14, 88), text_warn)
                         .draw(display);
                 }
             }
@@ -2600,21 +2633,23 @@ impl DashboardState {
                     "DONE"
                 };
                 let _ = write!(hdr, "TV-B-Gone: {} ({})", self.tvbgone_proto, state_str);
-                let _ = Text::new(&hdr, Point::new(14, 48), text_pri).draw(display);
+                let _ = Text::new(&hdr, layout.point(14, 48), text_pri).draw(display);
 
                 let total = self.tvbgone_total.max(1) as i32;
-                let fill_w = (((self.tvbgone_sent as i32) * 290) / total).clamp(2, 290);
-                let _ = Rectangle::new(Point::new(14, 66), Size::new(292, 12))
+                let progress_width = layout.panel_width(15, 15) as i32;
+                let fill_w = (((self.tvbgone_sent as i32) * progress_width) / total)
+                    .clamp(2, progress_width);
+                let _ = Rectangle::new(layout.point(14, 66), layout.panel_size(14, 14, 12))
                     .into_styled(PrimitiveStyle::with_stroke(dim, 1))
                     .draw(display);
-                let _ = Rectangle::new(Point::new(15, 67), Size::new(fill_w as u32, 10))
+                let _ = Rectangle::new(layout.point(15, 67), layout.size(fill_w as u32, 10))
                     .into_styled(PrimitiveStyle::with_fill(pri))
                     .draw(display);
 
                 let mut prog: String<32> = String::new();
                 let _ = write!(prog, "Code: {} / {}", self.tvbgone_sent, self.tvbgone_total);
-                let _ = Text::new(&prog, Point::new(14, 102), text_sec).draw(display);
-                let _ = Text::new("[BACK: Abort]", Point::new(14, 134), text_sec).draw(display);
+                let _ = Text::new(&prog, layout.point(14, 102), text_sec).draw(display);
+                let _ = Text::new("[BACK: Abort]", layout.point(14, 134), text_sec).draw(display);
             }
             ActiveView::WifiScan => {
                 let aps = self.wifi_aps.as_slice();
@@ -2625,20 +2660,21 @@ impl DashboardState {
                     "ch 1/6/11"
                 };
                 let _ = write!(hdr, "Wi-Fi APs: {} ({})", aps.len(), hop_label);
-                let _ = Text::new(&hdr, Point::new(10, 36), text_pri).draw(display);
+                let _ = Text::new(&hdr, layout.point(10, 36), text_pri).draw(display);
                 if aps.is_empty() {
-                    let _ = Text::new("Passive scan waiting...", Point::new(10, 66), text_sec)
+                    let _ = Text::new("Passive scan waiting...", layout.point(10, 66), text_sec)
                         .draw(display);
                 } else {
-                    const ROWS: usize = 4;
-                    let start = if self.wifi_selected >= ROWS {
-                        self.wifi_selected + 1 - ROWS
+                    let rows = layout.visible_rows(54, 22, 18, true);
+                    let start = if self.wifi_selected >= rows {
+                        self.wifi_selected + 1 - rows
                     } else {
                         0
                     };
-                    for (idx, ap) in aps.iter().enumerate().skip(start).take(ROWS) {
+                    for (idx, ap) in aps.iter().enumerate().skip(start).take(rows) {
                         let y = 54 + ((idx - start) as i32 * 22);
-                        let rect = Rectangle::new(Point::new(8, y - 12), Size::new(304, 18));
+                        let rect =
+                            Rectangle::new(layout.point(8, y - 12), layout.panel_size(8, 8, 18));
                         let st = if idx == self.wifi_selected {
                             let _ = rect
                                 .into_styled(PrimitiveStyle::with_fill(pri))
@@ -2665,12 +2701,12 @@ impl DashboardState {
                             ap.rssi,
                             ap.auth.as_str()
                         );
-                        let _ = Text::new(&line, Point::new(12, y), st).draw(display);
+                        let _ = Text::new(&line, layout.point(12, y), st).draw(display);
                     }
                 }
                 let _ = Text::new(
                     "[ENC: Scroll  SEL: Detail  BACK: Stop]",
-                    Point::new(10, 152),
+                    layout.footer_point(10, 0),
                     text_sec,
                 )
                 .draw(display);
@@ -2702,13 +2738,13 @@ impl DashboardState {
                     self.webui_clients,
                     self.webui_requests
                 );
-                let _ = Text::new(&l1, Point::new(14, 46), status_style).draw(display);
-                let _ = Text::new(&l2, Point::new(14, 70), text_sec).draw(display);
-                let _ = Text::new(&l3, Point::new(14, 94), text_chg).draw(display);
-                let _ = Text::new(&l4, Point::new(14, 118), text_sec).draw(display);
+                let _ = Text::new(&l1, layout.point(14, 46), status_style).draw(display);
+                let _ = Text::new(&l2, layout.point(14, 70), text_sec).draw(display);
+                let _ = Text::new(&l3, layout.point(14, 94), text_chg).draw(display);
+                let _ = Text::new(&l4, layout.point(14, 118), text_sec).draw(display);
                 let _ = Text::new(
                     "[SEL: Edit AP  BACK: Stop SoftAP]",
-                    Point::new(14, 152),
+                    layout.footer_point(14, 0),
                     text_sec,
                 )
                 .draw(display);
@@ -2754,10 +2790,10 @@ impl DashboardState {
                         let _ = write!(l1, "Idle");
                     }
                 }
-                let _ = Text::new(&l1, Point::new(12, 44), text_pri).draw(display);
-                let _ = Text::new(&l2, Point::new(12, 68), text_sec).draw(display);
-                let _ = Text::new(&l3, Point::new(12, 92), text_chg).draw(display);
-                let _ = Text::new("[SEL/BACK: Stop & Clear]", Point::new(12, 150), text_sec)
+                let _ = Text::new(&l1, layout.point(12, 44), text_pri).draw(display);
+                let _ = Text::new(&l2, layout.point(12, 68), text_sec).draw(display);
+                let _ = Text::new(&l3, layout.point(12, 92), text_chg).draw(display);
+                let _ = Text::new("[SEL/BACK: Stop & Clear]", layout.point(12, 150), text_sec)
                     .draw(display);
             }
             ActiveView::WifiDetail => {
@@ -2799,50 +2835,53 @@ impl DashboardState {
                             "Beacon"
                         }
                     );
-                    let _ = Text::new(&l1, Point::new(12, 44), text_pri).draw(display);
-                    let _ = Text::new(&l2, Point::new(12, 68), text_sec).draw(display);
-                    let _ = Text::new(&l3, Point::new(12, 92), text_sec).draw(display);
-                    let _ = Text::new(&l4, Point::new(12, 116), text_chg).draw(display);
+                    let _ = Text::new(&l1, layout.point(12, 44), text_pri).draw(display);
+                    let _ = Text::new(&l2, layout.point(12, 68), text_sec).draw(display);
+                    let _ = Text::new(&l3, layout.point(12, 92), text_sec).draw(display);
+                    let _ = Text::new(&l4, layout.point(12, 116), text_chg).draw(display);
                 } else {
-                    let _ = Text::new("AP no longer in table", Point::new(12, 68), text_warn)
+                    let _ = Text::new("AP no longer in table", layout.point(12, 68), text_warn)
                         .draw(display);
                 }
                 let _ = Text::new(
                     "[SEL: Join STA  HOLD: Deauth  BACK: Scan]",
-                    Point::new(12, 150),
+                    layout.point(12, 150),
                     text_sec,
                 )
                 .draw(display);
             }
             ActiveView::BleLive { advert_mode } => {
                 if advert_mode {
-                    let _ = Text::new("BLE Advertising Active", Point::new(14, 48), text_pri)
+                    let _ = Text::new("BLE Advertising Active", layout.point(14, 48), text_pri)
                         .draw(display);
-                    let _ = Text::new(self.ble_advert_label, Point::new(14, 72), text_sec)
+                    let _ = Text::new(self.ble_advert_label, layout.point(14, 72), text_sec)
                         .draw(display);
                     let mut cnt: String<32> = String::new();
                     let _ = write!(cnt, "Adv PDUs: {}", self.ble_advert_count);
-                    let _ = Text::new(&cnt, Point::new(14, 96), text_sec).draw(display);
-                    let _ = Text::new("[BACK: Stop Advert]", Point::new(14, 134), text_sec)
+                    let _ = Text::new(&cnt, layout.point(14, 96), text_sec).draw(display);
+                    let _ = Text::new("[BACK: Stop Advert]", layout.point(14, 134), text_sec)
                         .draw(display);
                 } else {
                     let devs = self.ble_devices.as_slice();
                     let mut hdr: String<32> = String::new();
                     let _ = write!(hdr, "BLE Devices: {}", devs.len());
-                    let _ = Text::new(&hdr, Point::new(10, 36), text_pri).draw(display);
+                    let _ = Text::new(&hdr, layout.point(10, 36), text_pri).draw(display);
                     if devs.is_empty() {
-                        let _ = Text::new("Listening ADV_IND...", Point::new(10, 66), text_sec)
+                        let _ = Text::new("Listening ADV_IND...", layout.point(10, 66), text_sec)
                             .draw(display);
                     } else {
-                        const ROWS: usize = 4;
-                        let start = if self.ble_selected >= ROWS {
-                            self.ble_selected + 1 - ROWS
+                        let rows = layout.visible_rows(54, 22, 18, true);
+                        let start = if self.ble_selected >= rows {
+                            self.ble_selected + 1 - rows
                         } else {
                             0
                         };
-                        for (idx, dev) in devs.iter().enumerate().skip(start).take(ROWS) {
+                        for (idx, dev) in devs.iter().enumerate().skip(start).take(rows) {
                             let y = 54 + ((idx - start) as i32 * 22);
-                            let rect = Rectangle::new(Point::new(8, y - 12), Size::new(304, 18));
+                            let rect = Rectangle::new(
+                                layout.point(8, y - 12),
+                                layout.panel_size(8, 8, 18),
+                            );
                             let st = if idx == self.ble_selected {
                                 let _ = rect
                                     .into_styled(PrimitiveStyle::with_fill(pri))
@@ -2873,12 +2912,12 @@ impl DashboardState {
                                 dev.rssi,
                                 trunc
                             );
-                            let _ = Text::new(&line, Point::new(12, y), st).draw(display);
+                            let _ = Text::new(&line, layout.point(12, y), st).draw(display);
                         }
                     }
                     let _ = Text::new(
                         "[ENC: Scroll  SEL: Detail  BACK: Stop]",
-                        Point::new(10, 152),
+                        layout.footer_point(10, 0),
                         text_sec,
                     )
                     .draw(display);
@@ -2944,15 +2983,15 @@ impl DashboardState {
                     } else {
                         let _ = l4.push_str("Adv: No MFR / UUID16 data");
                     }
-                    let _ = Text::new(&l1, Point::new(10, 44), text_pri).draw(display);
-                    let _ = Text::new(&l2, Point::new(10, 68), text_sec).draw(display);
-                    let _ = Text::new(&l3, Point::new(10, 92), text_sec).draw(display);
-                    let _ = Text::new(&l4, Point::new(10, 116), text_chg).draw(display);
+                    let _ = Text::new(&l1, layout.point(10, 44), text_pri).draw(display);
+                    let _ = Text::new(&l2, layout.point(10, 68), text_sec).draw(display);
+                    let _ = Text::new(&l3, layout.point(10, 92), text_sec).draw(display);
+                    let _ = Text::new(&l4, layout.point(10, 116), text_chg).draw(display);
                 } else {
-                    let _ = Text::new("Device no longer in table", Point::new(12, 68), text_warn)
+                    let _ = Text::new("Device no longer in table", layout.point(12, 68), text_warn)
                         .draw(display);
                 }
-                let _ = Text::new("[BACK: Return to Scan]", Point::new(10, 150), text_sec)
+                let _ = Text::new("[BACK: Return to Scan]", layout.point(10, 150), text_sec)
                     .draw(display);
             }
             ActiveView::UsbDucky => {
@@ -2979,10 +3018,10 @@ impl DashboardState {
                     "Lines : {}  HID Reports: {}",
                     self.ducky_lines, self.ducky_reports_sent
                 );
-                let _ = Text::new(&l1, Point::new(14, 48), text_pri).draw(display);
-                let _ = Text::new(&l2, Point::new(14, 72), text_chg).draw(display);
-                let _ = Text::new(&l3, Point::new(14, 96), text_sec).draw(display);
-                let _ = Text::new("[SEL: Re-Run  BACK: Menu]", Point::new(14, 134), text_sec)
+                let _ = Text::new(&l1, layout.point(14, 48), text_pri).draw(display);
+                let _ = Text::new(&l2, layout.point(14, 72), text_chg).draw(display);
+                let _ = Text::new(&l3, layout.point(14, 96), text_sec).draw(display);
+                let _ = Text::new("[SEL: Re-Run  BACK: Menu]", layout.point(14, 134), text_sec)
                     .draw(display);
             }
             ActiveView::UsbRemote => {
@@ -3003,17 +3042,17 @@ impl DashboardState {
                     "USB HID Remote  Jiggler: {}",
                     if self.usb_jiggler_on { "ON" } else { "OFF" }
                 );
-                let _ = Text::new(&hdr, Point::new(10, 35), text_pri).draw(display);
+                let _ = Text::new(&hdr, layout.point(10, 35), text_pri).draw(display);
 
-                const ROWS: usize = 5;
-                let start = if self.usb_remote_selected >= ROWS {
-                    self.usb_remote_selected + 1 - ROWS
+                let rows = layout.visible_rows(52, 19, 17, true);
+                let start = if self.usb_remote_selected >= rows {
+                    self.usb_remote_selected + 1 - rows
                 } else {
                     0
                 };
-                for idx in start..(start + ROWS).min(REMOTE_ITEMS.len()) {
+                for idx in start..(start + rows).min(REMOTE_ITEMS.len()) {
                     let y = 52 + ((idx - start) as i32) * 19;
-                    let rect = Rectangle::new(Point::new(8, y - 12), Size::new(304, 17));
+                    let rect = Rectangle::new(layout.point(8, y - 12), layout.panel_size(8, 8, 17));
                     let st = if idx == self.usb_remote_selected {
                         let _ = rect
                             .into_styled(PrimitiveStyle::with_fill(pri))
@@ -3032,11 +3071,11 @@ impl DashboardState {
                     } else {
                         let _ = line.push_str(REMOTE_ITEMS[idx]);
                     }
-                    let _ = Text::new(&line, Point::new(14, y), st).draw(display);
+                    let _ = Text::new(&line, layout.point(14, y), st).draw(display);
                 }
                 let _ = Text::new(
                     "[ENC:Pick  SEL:Send/Toggle  BACK:Exit]",
-                    Point::new(10, 158),
+                    layout.footer_point(10, 6),
                     text_chg,
                 )
                 .draw(display);
@@ -3052,7 +3091,7 @@ impl DashboardState {
                 } else {
                     text_pri
                 };
-                let _ = Text::new(st_lbl, Point::new(12, 42), st_style).draw(display);
+                let _ = Text::new(st_lbl, layout.point(12, 42), st_style).draw(display);
 
                 let mut l1: String<48> = String::new();
                 let mut l2: String<48> = String::new();
@@ -3067,17 +3106,17 @@ impl DashboardState {
                     "Sectors: RD {}  WR {} (512B)",
                     self.usb_msc_reads, self.usb_msc_writes
                 );
-                let _ = Text::new(&l1, Point::new(12, 68), text_sec).draw(display);
-                let _ = Text::new(&l2, Point::new(12, 92), text_pri).draw(display);
+                let _ = Text::new(&l1, layout.point(12, 68), text_sec).draw(display);
+                let _ = Text::new(&l2, layout.point(12, 92), text_pri).draw(display);
                 let _ = Text::new(
                     "Local SD writes paused while mounted",
-                    Point::new(12, 118),
+                    layout.point(12, 118),
                     text_sec,
                 )
                 .draw(display);
                 let _ = Text::new(
                     "[SEL: Mount/Eject   BACK: Eject & Exit]",
-                    Point::new(12, 148),
+                    layout.point(12, 148),
                     text_chg,
                 )
                 .draw(display);
@@ -3096,9 +3135,9 @@ impl DashboardState {
                     self.dir_page.page + 1,
                     self.dir_page.total_pages()
                 );
-                let _ = Text::new(&hdr, Point::new(10, 36), text_pri).draw(display);
+                let _ = Text::new(&hdr, layout.point(10, 36), text_pri).draw(display);
                 if self.dir_loading {
-                    let _ = Text::new("Reading FAT32 directory...", Point::new(10, 68), text_sec)
+                    let _ = Text::new("Reading FAT32 directory...", layout.point(10, 68), text_sec)
                         .draw(display);
                 } else if self.dir_page.entries.is_empty() {
                     let msg = if self.sd_mounted {
@@ -3106,11 +3145,11 @@ impl DashboardState {
                     } else {
                         "NO SD card mounted"
                     };
-                    let _ = Text::new(msg, Point::new(10, 68), text_warn).draw(display);
+                    let _ = Text::new(msg, layout.point(10, 68), text_warn).draw(display);
                 } else {
-                    const ROWS: usize = 4;
-                    let start = if self.dir_selected >= ROWS {
-                        self.dir_selected + 1 - ROWS
+                    let rows = layout.visible_rows(54, 22, 18, true);
+                    let start = if self.dir_selected >= rows {
+                        self.dir_selected + 1 - rows
                     } else {
                         0
                     };
@@ -3120,10 +3159,11 @@ impl DashboardState {
                         .iter()
                         .enumerate()
                         .skip(start)
-                        .take(ROWS)
+                        .take(rows)
                     {
                         let y = 54 + ((idx - start) as i32 * 22);
-                        let rect = Rectangle::new(Point::new(8, y - 12), Size::new(304, 18));
+                        let rect =
+                            Rectangle::new(layout.point(8, y - 12), layout.panel_size(8, 8, 18));
                         let is_sel = idx == self.dir_selected;
                         let st = if is_sel {
                             let _ = rect
@@ -3148,14 +3188,14 @@ impl DashboardState {
                         } else {
                             let _ = write!(line, "{} ({}B)", disp_nm, item.size_bytes);
                         }
-                        let _ = Text::new(&line, Point::new(12, y), st).draw(display);
+                        let _ = Text::new(&line, layout.point(12, y), st).draw(display);
                     }
                     let hint = if self.dir_page.total_pages() > 1 {
                         "[SEL: Open  HOLD: Actions/Pg  BACK: Up]"
                     } else {
                         "[SEL: Open  HOLD: Actions  BACK: Up]"
                     };
-                    let _ = Text::new(hint, Point::new(10, 152), text_sec).draw(display);
+                    let _ = Text::new(hint, layout.footer_point(10, 0), text_sec).draw(display);
                 }
             }
             ActiveView::FileActions => {
@@ -3172,18 +3212,18 @@ impl DashboardState {
                     format_lfn_display(label_src, 34, false, 0, &mut disp_nm);
                     let _ = write!(hdr, "Target: {}", disp_nm);
                 }
-                let _ = Text::new(&hdr, Point::new(10, 36), text_pri).draw(display);
+                let _ = Text::new(&hdr, layout.point(10, 36), text_pri).draw(display);
 
                 let actions = self.available_file_actions();
-                const VIS_ACT: usize = 4;
-                let start = if self.file_action_selected >= VIS_ACT {
-                    self.file_action_selected + 1 - VIS_ACT
+                let visible_actions = layout.visible_rows(56, 22, 18, true);
+                let start = if self.file_action_selected >= visible_actions {
+                    self.file_action_selected + 1 - visible_actions
                 } else {
                     0
                 };
-                for (idx, act) in actions.iter().enumerate().skip(start).take(VIS_ACT) {
+                for (idx, act) in actions.iter().enumerate().skip(start).take(visible_actions) {
                     let y = 56 + ((idx - start) as i32 * 22);
-                    let rect = Rectangle::new(Point::new(8, y - 12), Size::new(304, 18));
+                    let rect = Rectangle::new(layout.point(8, y - 12), layout.panel_size(8, 8, 18));
                     let st = if idx == self.file_action_selected {
                         let _ = rect
                             .into_styled(PrimitiveStyle::with_fill(pri))
@@ -3194,11 +3234,11 @@ impl DashboardState {
                     } else {
                         text_sec
                     };
-                    let _ = Text::new(act.label(), Point::new(16, y), st).draw(display);
+                    let _ = Text::new(act.label(), layout.point(16, y), st).draw(display);
                 }
                 let _ = Text::new(
                     "[ENC: Pick  SEL: Run  BACK: Cancel]",
-                    Point::new(10, 152),
+                    layout.footer_point(10, 0),
                     text_sec,
                 )
                 .draw(display);
@@ -3214,22 +3254,28 @@ impl DashboardState {
                         "[{}] {} (@{}/{}B)",
                         mode_lbl, disp_nm, win.window_offset, win.total_size
                     );
-                    let _ = Text::new(&hdr, Point::new(6, 35), text_pri).draw(display);
+                    let _ = Text::new(&hdr, layout.point(6, 35), text_pri).draw(display);
 
-                    const ROWS: usize = 6;
+                    let rows = layout.visible_rows(52, 16, 10, true);
                     let (lines, total_rows) = if self.viewer_hex_mode {
                         format_viewer_hex_page(
                             win.slice(),
                             win.window_offset,
                             self.viewer_scroll,
-                            ROWS,
+                            rows,
                         )
                     } else {
-                        format_viewer_text_page(win.slice(), self.viewer_scroll, 48, ROWS)
+                        format_viewer_text_page(
+                            win.slice(),
+                            self.viewer_scroll,
+                            layout.text_columns(layout.body().inset(16)),
+                            rows,
+                        )
                     };
                     for (i, line) in lines.iter().enumerate() {
                         let y = 52 + (i as i32) * 16;
-                        let _ = Text::new(line.as_str(), Point::new(6, y), text_sec).draw(display);
+                        let _ =
+                            Text::new(line.as_str(), layout.point(6, y), text_sec).draw(display);
                     }
                     let mut foot: String<52> = String::new();
                     let _ = write!(
@@ -3238,43 +3284,43 @@ impl DashboardState {
                         (self.viewer_scroll + 1).min(total_rows.max(1)),
                         total_rows.max(1)
                     );
-                    let _ = Text::new(&foot, Point::new(6, 158), text_chg).draw(display);
+                    let _ = Text::new(&foot, layout.footer_point(6, 6), text_chg).draw(display);
                 } else {
-                    let _ = Text::new("Loading file window...", Point::new(12, 84), text_sec)
+                    let _ = Text::new("Loading file window...", layout.point(12, 84), text_sec)
                         .draw(display);
                 }
             }
             ActiveView::ConfirmDelete => {
                 let mut msg: String<52> = String::new();
                 let _ = write!(msg, "Delete {}?", self.file_action_target);
-                let _ = Text::new(&msg, Point::new(14, 48), text_warn).draw(display);
-                let _ =
-                    Text::new("This cannot be undone.", Point::new(14, 68), text_sec).draw(display);
+                let _ = Text::new(&msg, layout.point(14, 48), text_warn).draw(display);
+                let _ = Text::new("This cannot be undone.", layout.point(14, 68), text_sec)
+                    .draw(display);
 
-                let cancel_rect = Rectangle::new(Point::new(24, 92), Size::new(120, 24));
-                let del_rect = Rectangle::new(Point::new(172, 92), Size::new(120, 24));
+                let cancel_rect = Rectangle::new(layout.point(24, 92), layout.size(120, 24));
+                let del_rect = Rectangle::new(layout.point(172, 92), layout.size(120, 24));
                 if !self.confirm_delete_yes {
                     let _ = cancel_rect
                         .into_styled(PrimitiveStyle::with_fill(pri))
                         .draw(display);
-                    let _ = Text::new("Cancel", Point::new(62, 108), text_sel).draw(display);
+                    let _ = Text::new("Cancel", layout.point(62, 108), text_sel).draw(display);
                     let _ = del_rect
                         .into_styled(PrimitiveStyle::with_stroke(warn, 1))
                         .draw(display);
-                    let _ = Text::new("DELETE", Point::new(212, 108), text_warn).draw(display);
+                    let _ = Text::new("DELETE", layout.point(212, 108), text_warn).draw(display);
                 } else {
                     let _ = cancel_rect
                         .into_styled(PrimitiveStyle::with_stroke(dim, 1))
                         .draw(display);
-                    let _ = Text::new("Cancel", Point::new(62, 108), text_sec).draw(display);
+                    let _ = Text::new("Cancel", layout.point(62, 108), text_sec).draw(display);
                     let _ = del_rect
                         .into_styled(PrimitiveStyle::with_fill(warn))
                         .draw(display);
-                    let _ = Text::new("DELETE", Point::new(212, 108), text_sel).draw(display);
+                    let _ = Text::new("DELETE", layout.point(212, 108), text_sel).draw(display);
                 }
                 let _ = Text::new(
                     "[ENC: Toggle  SEL: Confirm  BACK: Cancel]",
-                    Point::new(10, 150),
+                    layout.point(10, 150),
                     text_sec,
                 )
                 .draw(display);
@@ -3287,18 +3333,18 @@ impl DashboardState {
                 };
                 let mut hdr: String<48> = String::new();
                 let _ = write!(hdr, "I2S Speaker (Vol:{}%  Wave:{})", self.volume, wave_lbl);
-                let _ = Text::new(&hdr, Point::new(10, 35), text_pri).draw(display);
+                let _ = Text::new(&hdr, layout.point(10, 35), text_pri).draw(display);
 
                 let total_items = BUILTIN_RTTTLS.len() + 2;
-                const ROWS: usize = 5;
-                let start = if self.audio_selected >= ROWS {
-                    self.audio_selected + 1 - ROWS
+                let rows = layout.visible_rows(52, 19, 17, true);
+                let start = if self.audio_selected >= rows {
+                    self.audio_selected + 1 - rows
                 } else {
                     0
                 };
-                for idx in start..(start + ROWS).min(total_items) {
+                for idx in start..(start + rows).min(total_items) {
                     let y = 52 + ((idx - start) as i32) * 19;
-                    let rect = Rectangle::new(Point::new(8, y - 12), Size::new(304, 17));
+                    let rect = Rectangle::new(layout.point(8, y - 12), layout.panel_size(8, 8, 17));
                     let st = if idx == self.audio_selected {
                         let _ = rect
                             .into_styled(PrimitiveStyle::with_fill(pri))
@@ -3316,11 +3362,11 @@ impl DashboardState {
                     } else {
                         let _ = write!(line, "Browse SD : /ether/audio (.WAV/.RTTTL)");
                     }
-                    let _ = Text::new(&line, Point::new(14, y), st).draw(display);
+                    let _ = Text::new(&line, layout.point(14, y), st).draw(display);
                 }
                 let _ = Text::new(
                     "[ENC:Select  SEL:Play/Open  BACK:Stop]",
-                    Point::new(10, 156),
+                    layout.point(10, 156),
                     text_chg,
                 )
                 .draw(display);
@@ -3332,7 +3378,7 @@ impl DashboardState {
                     "IDLE - Press SEL to Record .WAV"
                 };
                 let st_style = if self.audio_busy { text_warn } else { text_pri };
-                let _ = Text::new(st_lbl, Point::new(12, 42), st_style).draw(display);
+                let _ = Text::new(st_lbl, layout.point(12, 42), st_style).draw(display);
 
                 let mut info: String<48> = String::new();
                 let _ = write!(
@@ -3340,41 +3386,45 @@ impl DashboardState {
                     "16kHz 16-bit Mono   Time: {:02}s / 60s   VU: {:>3}%",
                     self.audio_rec_secs, self.audio_vu_pct
                 );
-                let _ = Text::new(&info, Point::new(12, 66), text_sec).draw(display);
+                let _ = Text::new(&info, layout.point(12, 66), text_sec).draw(display);
 
                 // Live VU meter bar.
-                let _ = Rectangle::new(Point::new(12, 86), Size::new(296, 18))
+                let _ = Rectangle::new(layout.point(12, 86), layout.panel_size(12, 12, 18))
                     .into_styled(PrimitiveStyle::with_stroke(dim, 1))
                     .draw(display);
-                let fill_w = ((self.audio_vu_pct.min(100) as u32) * 292) / 100;
+                let meter_width = layout.panel_width(14, 14);
+                let warning_width = (meter_width * 220) / 292;
+                let fill_w = ((self.audio_vu_pct.min(100) as u32) * meter_width) / 100;
                 if fill_w > 0 {
-                    let normal_w = fill_w.min(220);
-                    let _ = Rectangle::new(Point::new(14, 88), Size::new(normal_w, 14))
+                    let normal_w = fill_w.min(warning_width);
+                    let _ = Rectangle::new(layout.point(14, 88), layout.size(normal_w, 14))
                         .into_styled(PrimitiveStyle::with_fill(pri))
                         .draw(display);
-                    if fill_w > 220 {
-                        let _ =
-                            Rectangle::new(Point::new(14 + 220, 88), Size::new(fill_w - 220, 14))
-                                .into_styled(PrimitiveStyle::with_fill(warn))
-                                .draw(display);
+                    if fill_w > warning_width {
+                        let _ = Rectangle::new(
+                            layout.point(14 + warning_width as i32, 88),
+                            layout.size(fill_w - warning_width, 14),
+                        )
+                        .into_styled(PrimitiveStyle::with_fill(warn))
+                        .draw(display);
                     }
                 }
                 let _ =
-                    Text::new("PDM Mic: available", Point::new(12, 124), text_chg).draw(display);
+                    Text::new("PDM Mic: available", layout.point(12, 124), text_chg).draw(display);
                 let _ = Text::new(
                     "[SEL: Rec / Stop   BACK: Save & Exit]",
-                    Point::new(12, 152),
+                    layout.footer_point(12, 0),
                     text_sec,
                 )
                 .draw(display);
             }
             ActiveView::QwertyKeyboard => {
                 // Input field box (y = 22..40)
-                let _ = Rectangle::new(Point::new(6, 22), Size::new(308, 18))
+                let _ = Rectangle::new(layout.point(6, 22), layout.panel_size(6, 6, 18))
                     .into_styled(PrimitiveStyle::with_stroke(pri, 1))
                     .draw(display);
                 if !self.qwerty.error_msg.is_empty() {
-                    let _ = Text::new(self.qwerty.error_msg, Point::new(10, 34), text_warn)
+                    let _ = Text::new(self.qwerty.error_msg, layout.point(10, 34), text_warn)
                         .draw(display);
                 } else {
                     let mut line: String<52> = String::new();
@@ -3386,7 +3436,7 @@ impl DashboardState {
                         let _ = line.push(ch);
                     }
                     let _ = line.push('_');
-                    let _ = Text::new(&line, Point::new(10, 34), text_pri).draw(display);
+                    let _ = Text::new(&line, layout.point(10, 34), text_pri).draw(display);
                 }
 
                 // 5-row Full On-Screen QWERTY Keyboard (y = 43..160)
@@ -3403,7 +3453,7 @@ impl DashboardState {
                         KEY_OK => (190, 139, 58),
                         _ => (252, 139, 62), // KEY_CANCEL
                     };
-                    let rect = Rectangle::new(Point::new(kx, ky), Size::new(kw, 21));
+                    let rect = Rectangle::new(layout.point(kx, ky), layout.size(kw, 21));
                     let selected = idx == self.qwerty.cursor;
                     let toggled = (idx == KEY_SHIFT && self.qwerty.shifted)
                         || (idx == KEY_SYM && self.qwerty.sym_mode);
@@ -3450,7 +3500,7 @@ impl DashboardState {
                     }
                     let text_w = (lbl.len() as i32) * 6;
                     let tx = kx + ((kw as i32 - text_w) / 2).max(2);
-                    let _ = Text::new(&lbl, Point::new(tx, ky + 14), st).draw(display);
+                    let _ = Text::new(&lbl, layout.point(tx, ky + 14), st).draw(display);
                 }
             }
             ActiveView::FilePreview => {
@@ -3471,11 +3521,11 @@ impl DashboardState {
                         self.file_preview.line_count
                     );
                 }
-                let _ = Text::new(&hdr, Point::new(10, 38), text_pri).draw(display);
+                let _ = Text::new(&hdr, layout.point(10, 38), text_pri).draw(display);
                 if self.file_preview.ir_signals.len() > 1 {
-                    const ROWS: usize = 4;
-                    let start = if self.ir_signal_selected >= ROWS {
-                        self.ir_signal_selected + 1 - ROWS
+                    let rows = layout.visible_rows(58, 21, 18, true);
+                    let start = if self.ir_signal_selected >= rows {
+                        self.ir_signal_selected + 1 - rows
                     } else {
                         0
                     };
@@ -3485,10 +3535,11 @@ impl DashboardState {
                         .iter()
                         .enumerate()
                         .skip(start)
-                        .take(ROWS)
+                        .take(rows)
                     {
                         let y = 58 + ((idx - start) as i32 * 21);
-                        let rect = Rectangle::new(Point::new(8, y - 12), Size::new(304, 18));
+                        let rect =
+                            Rectangle::new(layout.point(8, y - 12), layout.panel_size(8, 8, 18));
                         let st = if idx == self.ir_signal_selected {
                             let _ = rect
                                 .into_styled(PrimitiveStyle::with_fill(pri))
@@ -3505,23 +3556,29 @@ impl DashboardState {
                             if sig.is_raw { "RAW" } else { "PAR" },
                             sig.frequency_hz / 1000
                         );
-                        let _ = Text::new(&line, Point::new(12, y), st).draw(display);
+                        let _ = Text::new(&line, layout.point(12, y), st).draw(display);
                     }
                     let _ = Text::new(
                         "[ENC: Button  SEL: TX IR  BACK: Dir]",
-                        Point::new(10, 152),
+                        layout.footer_point(10, 0),
                         text_chg,
                     )
                     .draw(display);
                 } else {
                     if self.file_preview.lines.is_empty() {
                         let _ =
-                            Text::new("<Empty file>", Point::new(10, 64), text_sec).draw(display);
+                            Text::new("<Empty file>", layout.point(10, 64), text_sec).draw(display);
                     } else {
-                        for (i, line) in self.file_preview.lines.iter().take(4).enumerate() {
+                        for (i, line) in self
+                            .file_preview
+                            .lines
+                            .iter()
+                            .take(layout.visible_rows(62, 20, 10, true).min(4))
+                            .enumerate()
+                        {
                             let y = 62 + (i as i32 * 20);
-                            let _ =
-                                Text::new(line.as_str(), Point::new(10, y), text_sec).draw(display);
+                            let _ = Text::new(line.as_str(), layout.point(10, y), text_sec)
+                                .draw(display);
                         }
                     }
                     let footer = if matches_ext(self.file_preview.name.as_str(), "SUB") {
@@ -3544,7 +3601,7 @@ impl DashboardState {
                     } else {
                         "[SEL: Text/Hex  HOLD: Actions  BACK: Dir]"
                     };
-                    let _ = Text::new(footer, Point::new(10, 152), text_chg).draw(display);
+                    let _ = Text::new(footer, layout.footer_point(10, 0), text_chg).draw(display);
                 }
             }
             ActiveView::SdInfo => {
@@ -3561,22 +3618,26 @@ impl DashboardState {
                 } else {
                     text_warn
                 };
-                let _ = Text::new(&status, Point::new(12, 46), st).draw(display);
+                let _ = Text::new(&status, layout.point(12, 46), st).draw(display);
                 let mut board_line: String<52> = String::new();
                 let _ = write!(board_line, "Board : {}", BOARD_INFO.name);
-                let _ = Text::new(&board_line, Point::new(12, 68), text_sec).draw(display);
+                let _ = Text::new(&board_line, layout.point(12, 68), text_sec).draw(display);
                 let _ = Text::new(
                     "Root Dirs : /ether/{subghz,ir,nfc,scripts}",
-                    Point::new(12, 90),
+                    layout.point(12, 90),
                     text_sec,
                 )
                 .draw(display);
-                let _ = Text::new("[SEL: Remount  BACK: Menu]", Point::new(12, 146), text_chg)
-                    .draw(display);
+                let _ = Text::new(
+                    "[SEL: Remount  BACK: Menu]",
+                    layout.point(12, 146),
+                    text_chg,
+                )
+                .draw(display);
             }
             ActiveView::BatteryPmic => {
                 if !BOARD_CAPABILITIES.battery_gauge {
-                    let _ = Text::new("Battery gauge unavailable", Point::new(14, 48), text_warn)
+                    let _ = Text::new("Battery gauge unavailable", layout.point(14, 48), text_warn)
                         .draw(display);
                 } else {
                     let mut line1: String<40> = String::new();
@@ -3585,24 +3646,24 @@ impl DashboardState {
                     let _ = write!(line1, "Battery SoC : {}%", self.battery_soc);
                     let _ = write!(line2, "Voltage     : {} mV", self.battery_mv);
                     let _ = write!(line3, "Current     : {} mA", self.battery_ma);
-                    let _ = Text::new(&line1, Point::new(14, 48), text_pri).draw(display);
-                    let _ = Text::new(&line2, Point::new(14, 70), text_sec).draw(display);
-                    let _ = Text::new(&line3, Point::new(14, 92), text_sec).draw(display);
+                    let _ = Text::new(&line1, layout.point(14, 48), text_pri).draw(display);
+                    let _ = Text::new(&line2, layout.point(14, 70), text_sec).draw(display);
+                    let _ = Text::new(&line3, layout.point(14, 92), text_sec).draw(display);
                     let chg_str = if self.battery_charging {
                         "Charge      : CHARGING"
                     } else {
                         "Charge      : DISCHARGING"
                     };
-                    let _ = Text::new(chg_str, Point::new(14, 114), text_chg).draw(display);
+                    let _ = Text::new(chg_str, layout.point(14, 114), text_chg).draw(display);
                 }
             }
             ActiveView::DeviceInfo => {
                 let mut board_line: String<52> = String::new();
                 let _ = write!(board_line, "Board : {}", BOARD_INFO.name);
-                let _ = Text::new(&board_line, Point::new(14, 42), text_pri).draw(display);
+                let _ = Text::new(&board_line, layout.point(14, 42), text_pri).draw(display);
                 let mut soc_line: String<44> = String::new();
                 let _ = write!(soc_line, "SoC   : {}", BOARD_INFO.soc);
-                let _ = Text::new(&soc_line, Point::new(14, 58), text_sec).draw(display);
+                let _ = Text::new(&soc_line, layout.point(14, 58), text_sec).draw(display);
                 let mut ui_line: String<48> = String::new();
                 let _ = write!(
                     ui_line,
@@ -3611,7 +3672,7 @@ impl DashboardState {
                     self.rotation.label(),
                     self.screen_timeout_s.label()
                 );
-                let _ = Text::new(&ui_line, Point::new(14, 76), text_sec).draw(display);
+                let _ = Text::new(&ui_line, layout.point(14, 76), text_sec).draw(display);
                 let mut cfg_line: String<48> = String::new();
                 let _ = write!(
                     cfg_line,
@@ -3620,14 +3681,14 @@ impl DashboardState {
                     self.keymap.label(),
                     self.volume
                 );
-                let _ = Text::new(&cfg_line, Point::new(14, 94), text_sec).draw(display);
+                let _ = Text::new(&cfg_line, layout.point(14, 94), text_sec).draw(display);
                 let mut io_line: String<44> = String::new();
                 let _ = write!(
                     io_line,
                     "Input : {} (ticks: {})",
                     self.last_input_label, self.encoder_ticks
                 );
-                let _ = Text::new(&io_line, Point::new(14, 112), text_chg).draw(display);
+                let _ = Text::new(&io_line, layout.point(14, 112), text_chg).draw(display);
                 let mut hardware: String<42> = String::new();
                 let mut radios: String<42> = String::new();
                 let _ = hardware.push_str("HW:");
@@ -3680,8 +3741,8 @@ impl DashboardState {
                 if radios.len() == 4 {
                     let _ = radios.push_str(" none");
                 }
-                let _ = Text::new(&hardware, Point::new(14, 132), text_sec).draw(display);
-                let _ = Text::new(&radios, Point::new(14, 148), text_sec).draw(display);
+                let _ = Text::new(&hardware, layout.point(14, 132), text_sec).draw(display);
+                let _ = Text::new(&radios, layout.point(14, 148), text_sec).draw(display);
             }
             ActiveView::Nrf24Scanner
             | ActiveView::Nrf24Sniffer
@@ -3692,8 +3753,8 @@ impl DashboardState {
     }
 
     #[cfg(target_arch = "xtensa")]
-    async fn draw_ext_frame(&self, display: &mut impl DisplayPort, strip_y: u16) {
-        self.draw_frame(display, strip_y, None, None, None);
+    async fn draw_ext_frame(&self, display: &mut impl DisplayPort, layout: &Layout, strip_y: u16) {
+        self.draw_frame(display, layout, strip_y, None, None, None);
 
         let ((pr, pg, pb), _dim_rgb, (ar, ag, ab)) = self.theme.palette_rgb565();
         let pri = Rgb565::new(pr, pg, pb);
@@ -3704,27 +3765,33 @@ impl DashboardState {
         let warn = Rgb565::RED;
         let chg = Rgb565::new(ar, ag, ab);
 
-        let text_pri = MonoTextStyle::new(&FONT_6X10, pri);
-        let text_sec = MonoTextStyle::new(&FONT_6X10, sec);
+        let font = match layout.font().char_width {
+            4 => &FONT_4X6,
+            8 => &FONT_8X13,
+            _ => &FONT_6X10,
+        };
+        let text_pri = MonoTextStyle::new(font, pri);
+        let text_sec = MonoTextStyle::new(font, sec);
         #[cfg(any(feature = "has-nrf24", feature = "has-gps"))]
-        let text_warn = MonoTextStyle::new(&FONT_6X10, warn);
+        let text_warn = MonoTextStyle::new(font, warn);
         let text_chg = MonoTextStyle::new(&FONT_6X10, chg);
 
         match self.active_view {
             #[cfg(feature = "has-nrf24")]
             ActiveView::Nrf24Scanner => {
                 if self.nrf24_detected == Some(false) {
-                    let _ = Text::new("nRF24 NOT DETECTED", Point::new(16, 56), text_warn)
+                    let _ = Text::new("nRF24 NOT DETECTED", layout.point(16, 56), text_warn)
                         .draw(display);
                     let _ = Text::new(
                         "Check board nRF24 pins and SPI",
-                        Point::new(16, 80),
+                        layout.point(16, 80),
                         text_sec,
                     )
                     .draw(display);
-                    let _ = Text::new("Ensure IR Pins = Onboard", Point::new(16, 102), text_chg)
+                    let _ = Text::new("Ensure IR Pins = Onboard", layout.point(16, 102), text_chg)
                         .draw(display);
-                    let _ = Text::new("[BACK: Menu]", Point::new(16, 148), text_sec).draw(display);
+                    let _ =
+                        Text::new("[BACK: Menu]", layout.point(16, 148), text_sec).draw(display);
                     return;
                 }
                 let spec = crate::sys::staging::NRF24_SPECTRUM_STAGING.lock().await;
@@ -3738,9 +3805,9 @@ impl DashboardState {
                     pk_lvl,
                     spec.sweeps
                 );
-                let _ = Text::new(&hdr, Point::new(6, 35), text_pri).draw(display);
+                let _ = Text::new(&hdr, layout.point(6, 35), text_pri).draw(display);
 
-                let _ = Rectangle::new(Point::new(34, 44), Size::new(254, 92))
+                let _ = Rectangle::new(layout.point(34, 44), layout.panel_size(34, 32, 92))
                     .into_styled(PrimitiveStyle::with_stroke(dim, 1))
                     .draw(display);
                 for ch in 0..crate::modules::nrf24::driver::NRF24_CHANNELS {
@@ -3753,20 +3820,20 @@ impl DashboardState {
                         } else {
                             pri
                         };
-                        let _ = Rectangle::new(Point::new(x, 134 - h), Size::new(2, h as u32))
+                        let _ = Rectangle::new(layout.point(x, 134 - h), layout.size(2, h as u32))
                             .into_styled(PrimitiveStyle::with_fill(col))
                             .draw(display);
                     }
                 }
                 let _ = Text::new(
                     "2400      2440      2480     2525MHz",
-                    Point::new(34, 148),
+                    layout.point(34, 148),
                     text_sec,
                 )
                 .draw(display);
                 let _ = Text::new(
                     "[BACK: Stop & Park CS44/CE43]",
-                    Point::new(34, 162),
+                    layout.footer_point(34, 10),
                     text_chg,
                 )
                 .draw(display);
@@ -3774,15 +3841,16 @@ impl DashboardState {
             #[cfg(feature = "has-nrf24")]
             ActiveView::Nrf24Sniffer => {
                 if self.nrf24_detected == Some(false) {
-                    let _ = Text::new("nRF24 NOT DETECTED", Point::new(16, 56), text_warn)
+                    let _ = Text::new("nRF24 NOT DETECTED", layout.point(16, 56), text_warn)
                         .draw(display);
                     let _ = Text::new(
                         "Check board nRF24 pins and SPI",
-                        Point::new(16, 80),
+                        layout.point(16, 80),
                         text_sec,
                     )
                     .draw(display);
-                    let _ = Text::new("[BACK: Menu]", Point::new(16, 148), text_sec).draw(display);
+                    let _ =
+                        Text::new("[BACK: Menu]", layout.point(16, 148), text_sec).draw(display);
                     return;
                 }
                 let mut hdr: String<52> = String::new();
@@ -3793,18 +3861,19 @@ impl DashboardState {
                     2400u16 + self.nrf24_channel as u16,
                     self.nrf24_rate.label()
                 );
-                let _ = Text::new(&hdr, Point::new(6, 35), text_pri).draw(display);
+                let _ = Text::new(&hdr, layout.point(6, 35), text_pri).draw(display);
 
                 let tbl = crate::sys::staging::NRF24_SNIFF_STAGING.lock().await;
                 if tbl.items.is_empty() {
                     let _ = Text::new(
                         "Listening passive 2.4G ESB...",
-                        Point::new(12, 74),
+                        layout.point(12, 74),
                         text_sec,
                     )
                     .draw(display);
                 } else {
-                    for (i, dev) in tbl.items.iter().take(5).enumerate() {
+                    let rows = layout.visible_rows(54, 19, 10, true);
+                    for (i, dev) in tbl.items.iter().take(rows).enumerate() {
                         let y = 54 + (i as i32) * 19;
                         let mut line: String<52> = String::new();
                         let _ = write!(
@@ -3819,12 +3888,12 @@ impl DashboardState {
                             dev.channel,
                             dev.packets
                         );
-                        let _ = Text::new(&line, Point::new(8, y), text_sec).draw(display);
+                        let _ = Text::new(&line, layout.point(8, y), text_sec).draw(display);
                     }
                 }
                 let _ = Text::new(
                     "[ENC:Ch  SEL:Rate  BACK:Stop]",
-                    Point::new(8, 158),
+                    layout.footer_point(8, 6),
                     text_chg,
                 )
                 .draw(display);
@@ -3860,13 +3929,13 @@ impl DashboardState {
                     self.gps_points
                 );
                 let st1 = if fix.valid { text_pri } else { text_warn };
-                let _ = Text::new(&l1, Point::new(8, 42), st1).draw(display);
-                let _ = Text::new(&l2, Point::new(8, 66), text_sec).draw(display);
-                let _ = Text::new(&l3, Point::new(8, 90), text_sec).draw(display);
-                let _ = Text::new(&l4, Point::new(8, 116), text_chg).draw(display);
+                let _ = Text::new(&l1, layout.point(8, 42), st1).draw(display);
+                let _ = Text::new(&l2, layout.point(8, 66), text_sec).draw(display);
+                let _ = Text::new(&l3, layout.point(8, 90), text_sec).draw(display);
+                let _ = Text::new(&l4, layout.point(8, 116), text_chg).draw(display);
                 let _ = Text::new(
                     "[SEL: GPX Log  HOLD: Baud  BACK: Exit]",
-                    Point::new(8, 152),
+                    layout.footer_point(8, 0),
                     text_sec,
                 )
                 .draw(display);
@@ -3938,7 +4007,7 @@ impl DashboardState {
                 }
                 let _ = Text::new(
                     &l1,
-                    Point::new(8, 42),
+                    layout.point(8, 42),
                     if s.has_bme280 || s.has_bmp280 {
                         text_pri
                     } else {
@@ -3948,20 +4017,20 @@ impl DashboardState {
                 .draw(display);
                 let _ = Text::new(
                     &l2,
-                    Point::new(8, 66),
+                    layout.point(8, 66),
                     if s.has_bh1750 { text_pri } else { text_sec },
                 )
                 .draw(display);
                 let _ = Text::new(
                     &l3,
-                    Point::new(8, 90),
+                    layout.point(8, 90),
                     if s.has_ina219 { text_pri } else { text_sec },
                 )
                 .draw(display);
-                let _ = Text::new(&l4, Point::new(8, 116), text_chg).draw(display);
+                let _ = Text::new(&l4, layout.point(8, 116), text_chg).draw(display);
                 let _ = Text::new(
                     "[I2C0 Auto-Probe 1Hz   BACK: Menu]",
-                    Point::new(8, 152),
+                    layout.footer_point(8, 0),
                     text_sec,
                 )
                 .draw(display);
@@ -3977,35 +4046,35 @@ impl DashboardState {
                         canvas.status_msg.as_str()
                     );
                     let hdr_style = if canvas.running { text_pri } else { text_chg };
-                    let _ = Text::new(&hdr, Point::new(6, 33), hdr_style).draw(display);
+                    let _ = Text::new(&hdr, layout.point(6, 33), hdr_style).draw(display);
 
                     for op in &canvas.draw_ops {
                         match op {
                             crate::modules::script::api::ScriptDrawOp::Rect { x, y, w, h } => {
-                                let rx = (*x as i32).clamp(0, SCREEN_WIDTH as i32 - 1);
-                                let ry = (*y as i32).clamp(24, SCREEN_HEIGHT as i32 - 18);
-                                let rw = (*w as u32).min(SCREEN_WIDTH as u32);
-                                let rh = (*h as u32).min(SCREEN_HEIGHT as u32);
-                                let _ = Rectangle::new(Point::new(rx, ry), Size::new(rw, rh))
+                                let rx = (*x as i32).clamp(0, DESIGN_WIDTH as i32 - 1);
+                                let ry = (*y as i32).clamp(24, DESIGN_HEIGHT as i32 - 18);
+                                let rw = (*w as u32).min(DESIGN_WIDTH as u32);
+                                let rh = (*h as u32).min(DESIGN_HEIGHT as u32);
+                                let _ = layout
+                                    .clipped_rect(rx, ry, rw, rh)
                                     .into_styled(PrimitiveStyle::with_stroke(pri, 1))
                                     .draw(display);
                             }
                             crate::modules::script::api::ScriptDrawOp::Text { x, y, text } => {
-                                let tx = (*x as i32).clamp(0, SCREEN_WIDTH as i32 - 6);
-                                let ty = (*y as i32).clamp(32, SCREEN_HEIGHT as i32 - 16);
-                                let _ = Text::new(text.as_str(), Point::new(tx, ty), text_pri)
+                                let tx = (*x as i32).clamp(0, DESIGN_WIDTH as i32 - 6);
+                                let ty = (*y as i32).clamp(32, DESIGN_HEIGHT as i32 - 16);
+                                let _ = Text::new(text.as_str(), layout.point(tx, ty), text_pri)
                                     .draw(display);
                             }
                         }
                     }
 
                     if canvas.draw_ops.is_empty() {
-                        for (i, line) in canvas.console.iter().enumerate() {
+                        let rows = layout.visible_rows(48, 13, 10, true);
+                        for (i, line) in canvas.console.iter().take(rows).enumerate() {
                             let y = 48 + (i as i32) * 13;
-                            if y < 152 {
-                                let _ = Text::new(line.as_str(), Point::new(8, y), text_sec)
-                                    .draw(display);
-                            }
+                            let _ = Text::new(line.as_str(), layout.point(8, y), text_sec)
+                                .draw(display);
                         }
                     }
 
@@ -4014,10 +4083,10 @@ impl DashboardState {
                     } else {
                         "[DONE   BACK: Exit]"
                     };
-                    let _ = Text::new(footer, Point::new(8, 162), text_chg).draw(display);
+                    let _ = Text::new(footer, layout.footer_point(8, 10), text_chg).draw(display);
                 } else {
-                    let _ =
-                        Text::new("Loading script...", Point::new(12, 64), text_sec).draw(display);
+                    let _ = Text::new("Loading script...", layout.point(12, 64), text_sec)
+                        .draw(display);
                 }
             }
             _ => {}
