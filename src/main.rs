@@ -294,9 +294,16 @@ async fn main(spawner: Spawner) {
     if let Err(e) = spawner.spawn(script_task(SCRIPT_VM_STAGING.init(ScriptVm::new()))) {
         println!("[boot] spawn script_task failed: {:?}", e);
     }
-    let usb_device = unsafe { esp_hal::peripherals::USB_DEVICE::steal() };
-    if let Err(e) = spawner.spawn(cli_task(usb_device)) {
-        println!("[boot] spawn cli_task failed: {:?}", e);
+    let usb_cfg = crate::sys::usb_config::load_from_flash();
+    println!(
+        "[boot] UsbConfig: msc={} cli={}",
+        usb_cfg.usb_msc_enabled, usb_cfg.serial_cli_enabled
+    );
+    if usb_cfg.serial_cli_enabled && !usb_cfg.usb_msc_enabled {
+        let usb_device = unsafe { esp_hal::peripherals::USB_DEVICE::steal() };
+        if let Err(e) = spawner.spawn(cli_task(usb_device)) {
+            println!("[boot] spawn cli_task failed: {:?}", e);
+        }
     }
 
     let strip_buf = DISPLAY_STRIP_BUF.init([0u8; DISPLAY_STRIP_BUF_BYTES]);

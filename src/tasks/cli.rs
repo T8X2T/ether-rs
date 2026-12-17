@@ -7,6 +7,49 @@ use crate::{
 use embedded_io_async::{Read, Write};
 use esp_hal::usb_serial_jtag::UsbSerialJtag;
 
+pub async fn dispatch_cli_command<W: Write>(cmd: CliCommand, tx: &mut W) {
+    match cmd {
+        CliCommand::Help => {
+            let _ = tx.write_all(CLI_HELP_TEXT.as_bytes()).await;
+        }
+        CliCommand::Status => {
+            let _ = tx.write_all(b"ether-rs OK\r\n").await;
+        }
+        CliCommand::WifiScan => {
+            WIFI_COMMANDS
+                .send(WifiCommand::StartScan { hop_all: true })
+                .await;
+            let _ = tx.write_all(b"OK\r\n").await;
+        }
+        CliCommand::WifiPortal => {
+            WIFI_COMMANDS.send(WifiCommand::StartEvilPortal).await;
+            let _ = tx.write_all(b"OK\r\n").await;
+        }
+        CliCommand::WifiStop => {
+            WIFI_COMMANDS.send(WifiCommand::Stop).await;
+            let _ = tx.write_all(b"OK\r\n").await;
+        }
+        CliCommand::RfScan => {
+            RF_COMMANDS.send(RfCommand::StartRx).await;
+            let _ = tx.write_all(b"OK\r\n").await;
+        }
+        CliCommand::RfStop => {
+            RF_COMMANDS.send(RfCommand::StopRx).await;
+            let _ = tx.write_all(b"OK\r\n").await;
+        }
+        CliCommand::Reboot => {
+            let _ = tx.write_all(b"Rebooting...\r\n").await;
+            let _ = tx.flush().await;
+            esp_hal::system::software_reset();
+        }
+        CliCommand::Unknown => {
+            let _ = tx.write_all(b"Unknown command. Type 'help'\r\n").await;
+        }
+    }
+    let _ = tx.write_all(b"ether> ").await;
+    let _ = tx.flush().await;
+}
+
 #[embassy_executor::task]
 pub async fn cli_task(usb: esp_hal::peripherals::USB_DEVICE<'static>) {
     let (mut rx, mut tx) = UsbSerialJtag::new(usb).into_async().split();
@@ -29,48 +72,7 @@ pub async fn cli_task(usb: esp_hal::peripherals::USB_DEVICE<'static>) {
             let Some(cmd) = parse_cli_line(line) else {
                 continue;
             };
-
-            match cmd {
-                CliCommand::Help => {
-                    let _ = tx.write_all(CLI_HELP_TEXT.as_bytes()).await;
-                }
-                CliCommand::Status => {
-                    let _ = tx.write_all(b"ether-rs OK\r\n").await;
-                }
-                CliCommand::WifiScan => {
-                    WIFI_COMMANDS
-                        .send(WifiCommand::StartScan { hop_all: true })
-                        .await;
-                    let _ = tx.write_all(b"OK\r\n").await;
-                }
-                CliCommand::WifiPortal => {
-                    WIFI_COMMANDS.send(WifiCommand::StartEvilPortal).await;
-                    let _ = tx.write_all(b"OK\r\n").await;
-                }
-                CliCommand::WifiStop => {
-                    WIFI_COMMANDS.send(WifiCommand::Stop).await;
-                    let _ = tx.write_all(b"OK\r\n").await;
-                }
-                CliCommand::RfScan => {
-                    RF_COMMANDS.send(RfCommand::StartRx).await;
-                    let _ = tx.write_all(b"OK\r\n").await;
-                }
-                CliCommand::RfStop => {
-                    RF_COMMANDS.send(RfCommand::StopRx).await;
-                    let _ = tx.write_all(b"OK\r\n").await;
-                }
-                CliCommand::Reboot => {
-                    let _ = tx.write_all(b"Rebooting...\r\n").await;
-                    let _ = tx.flush().await;
-                    esp_hal::system::software_reset();
-                }
-                CliCommand::Unknown => {
-                    let _ = tx.write_all(b"Unknown command. Type 'help'\r\n").await;
-                }
-            }
-
-            let _ = tx.write_all(b"ether> ").await;
-            let _ = tx.flush().await;
+            dispatch_cli_command(cmd, &mut tx).await;
         }
     }
 }
