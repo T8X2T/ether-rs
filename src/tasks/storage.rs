@@ -1750,11 +1750,20 @@ async fn handle_msc_sd_req(storage: &mut StorageManager, spi_bus: SdSpiBus, req:
         }
         MscSdRequest::ReadSector { lba } => {
             let mut local = [0u8; 512];
-            let ok = sd_step(spi_bus, spi_bus.profile.data_khz, || {
+            let mut ok = sd_step(spi_bus, spi_bus.profile.data_khz, || {
                 storage.read_raw_sector(lba, &mut local)
             })
             .await
             .is_ok();
+            if !ok {
+                storage.mark_uninit();
+                let _ = sd_step(spi_bus, spi_bus.profile.init_khz, || storage.block_count()).await;
+                ok = sd_step(spi_bus, spi_bus.profile.data_khz, || {
+                    storage.read_raw_sector(lba, &mut local)
+                })
+                .await
+                .is_ok();
+            }
             if ok {
                 let mut guard = MSC_SECTOR_BUF.lock().await;
                 guard.copy_from_slice(&local);
@@ -1767,11 +1776,20 @@ async fn handle_msc_sd_req(storage: &mut StorageManager, spi_bus: SdSpiBus, req:
                 let guard = MSC_SECTOR_BUF.lock().await;
                 local.copy_from_slice(&*guard);
             }
-            let ok = sd_step(spi_bus, spi_bus.profile.data_khz, || {
+            let mut ok = sd_step(spi_bus, spi_bus.profile.data_khz, || {
                 storage.write_raw_sector(lba, &local)
             })
             .await
             .is_ok();
+            if !ok {
+                storage.mark_uninit();
+                let _ = sd_step(spi_bus, spi_bus.profile.init_khz, || storage.block_count()).await;
+                ok = sd_step(spi_bus, spi_bus.profile.data_khz, || {
+                    storage.write_raw_sector(lba, &local)
+                })
+                .await
+                .is_ok();
+            }
             MscSdResponse::Ok(ok)
         }
     };

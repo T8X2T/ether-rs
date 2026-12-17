@@ -161,7 +161,7 @@ mod xtensa_impl {
 
     const MSC_REQ_GET_MAX_LUN: u8 = 0xFE;
     const MSC_REQ_BOMSR: u8 = 0xFF;
-    const OUT_TRANSFER_TIMEOUT: Duration = Duration::from_secs(2);
+    const OUT_TRANSFER_TIMEOUT: Duration = Duration::from_secs(5);
 
     static BOT_RESET_GENERATION: AtomicU32 = AtomicU32::new(0);
     static BOT_RESET_SIGNAL: Signal<CriticalSectionRawMutex, u32> = Signal::new();
@@ -522,6 +522,7 @@ mod xtensa_impl {
                         }
                         let mut ok = true;
                         let mut sent_bytes: u32 = 0;
+                        let mut ep_err = false;
                         for b in 0..blocks {
                             let cur_lba = lba + b as u32;
                             if !msc_sd_read_sector(cur_lba, &mut sector).await {
@@ -531,17 +532,21 @@ mod xtensa_impl {
                             }
                             if !self.write_bulk_all(&sector).await {
                                 ok = false;
+                                ep_err = true;
                                 break;
                             }
                             sent_bytes = sent_bytes.saturating_add(SECTOR_SIZE);
                             USB_MSC_READ_SECTORS.fetch_add(1, Ordering::Relaxed);
+                            embassy_futures::yield_now().await;
                         }
-                        self.finish_data_in(
-                            &cbw,
-                            sent_bytes,
-                            if ok { CSW_STATUS_PASSED } else { CSW_STATUS_FAILED },
-                        )
-                        .await;
+                        if !ep_err {
+                            self.finish_data_in(
+                                &cbw,
+                                sent_bytes,
+                                if ok { CSW_STATUS_PASSED } else { CSW_STATUS_FAILED },
+                            )
+                            .await;
+                        }
                     }
                     SCSI_WRITE_10 => {
                         let (lba, blocks) = cbw.rw10_params();
@@ -596,6 +601,7 @@ mod xtensa_impl {
                                 break;
                             }
                             USB_MSC_WRITE_SECTORS.fetch_add(1, Ordering::Relaxed);
+                            embassy_futures::yield_now().await;
                         }
                         let rem_out = cbw.data_transfer_len.saturating_sub(recv_bytes);
                         let residue = if !ok && rem_out > 0 && (cbw.flags & 0x80) == 0 {
@@ -695,5 +701,57 @@ mod tests {
         assert_eq!(u32::from_be_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]), 1024);
         assert_eq!(fmt[8], 0x02);
         assert_eq!(&fmt[9..12], &[0x00, 0x02, 0x00]); // 512B block size
+    }
+
+    #[test]
+    fn multi_sector_read10_and_write10_cbw_csw_accounting() {
+        for (opcode, flags, tag) in [
+            (SCSI_READ_10, 0x80u8, 0xDEAD_BEEFu32),
+            (SCSI_WRITE_10, 0x00u8, 0xCAFE_BABEu32),
+        ] {
+            let lba = 2048u32;
+            let transfer_blocks = 8u16;
+            let expected_bytes = (transfer_blocks as u32) * SECTOR_SIZE;
+            assert_eq!(expected_bytes, 4096);
+
+            let mut raw = [0u8; CBW_LEN];
+            raw[0..4].copy_from_slice(&CBW_SIGNATURE.to_le_bytes());
+            raw[4..8].copy_from_slice(&tag.to_le_bytes());
+            raw[8..12].copy_from_slice(&expected_bytes.to_le_bytes());
+            raw[12] = flags;
+            raw[13] = 0;
+            raw[14] = 10;
+            raw[15] = opcode;
+            raw[17..21].copy_from_slice(&lba.to_be_bytes());
+            raw[22..24].copy_from_slice(&transfer_blocks.to_be_bytes());
+
+            let cbw = Cbw::parse(&raw).expect("valid multi-sector CBW");
+            assert_eq!(cbw.opcode(), opcode);
+            assert_eq!(cbw.rw10_params(), (lba, transfer_blocks));
+            assert_eq!(cbw.data_transfer_len, expected_bytes);
+
+            // Simulate streaming 8 sectors (each 512B = 8 x 64B USB FS packets)
+            let mut transferred = 0u32;
+            let mut usb_packets = 0u32;
+            for i in 0..transfer_blocks {
+                let _cur_lba = lba + i as u32;
+                let sector = [0u8; SECTOR_SIZE as usize];
+                for chunk in sector.chunks(64) {
+                    transferred += chunk.len() as u32;
+                    usb_packets += 1;
+                }
+            }
+            assert_eq!(transferred, expected_bytes);
+            assert_eq!(usb_packets, 64);
+            assert!(!needs_data_in_zlp(cbw.data_transfer_len, cbw.flags, transferred));
+
+            let residue = cbw.data_transfer_len.saturating_sub(transferred);
+            assert_eq!(residue, 0);
+            let csw = build_csw(cbw.tag, residue, CSW_STATUS_PASSED);
+            assert_eq!(&csw[0..4], &CSW_SIGNATURE.to_le_bytes());
+            assert_eq!(&csw[4..8], &tag.to_le_bytes());
+            assert_eq!(u32::from_le_bytes([csw[8], csw[9], csw[10], csw[11]]), 0);
+            assert_eq!(csw[12], CSW_STATUS_PASSED);
+        }
     }
 }
