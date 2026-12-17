@@ -168,7 +168,7 @@ mod xtensa_impl {
     const MSC_REQ_BOMSR: u8 = 0xFF;
     const OUT_TRANSFER_TIMEOUT: Duration = Duration::from_secs(5);
     #[cfg(feature = "has-sd")]
-    pub const MSC_BATCH_BLOCKS: usize = 8;
+    pub const MSC_BATCH_BLOCKS: usize = 16;
 
     static BOT_RESET_GENERATION: AtomicU32 = AtomicU32::new(0);
     static BOT_RESET_SIGNAL: Signal<CriticalSectionRawMutex, u32> = Signal::new();
@@ -176,44 +176,55 @@ mod xtensa_impl {
     static USB_MSC_CONFIGURED_SIG: Signal<CriticalSectionRawMutex, bool> = Signal::new();
 
     static MSC_READ_CMDS: AtomicU32 = AtomicU32::new(0);
+    static MSC_READ_GAP_US: AtomicU32 = AtomicU32::new(0);
+    static MSC_READ_GAP_CNT: AtomicU32 = AtomicU32::new(0);
     static MSC_READ_CMD_US: AtomicU32 = AtomicU32::new(0);
     static MSC_READ_SD_US: AtomicU32 = AtomicU32::new(0);
     static MSC_READ_USB_US: AtomicU32 = AtomicU32::new(0);
     static MSC_ERR_COUNT: AtomicU32 = AtomicU32::new(0);
     static MSC_RETRY_COUNT: AtomicU32 = AtomicU32::new(0);
+    static MSC_REINIT_COUNT: AtomicU32 = AtomicU32::new(0);
     static MSC_LAST_ACTIVITY_MS: AtomicU32 = AtomicU32::new(0);
 
     #[derive(Clone, Copy, Debug, Default)]
     pub struct MscPerfSnapshot {
         pub cmds: u32,
+        pub avg_gap_us: u32,
         pub avg_cmd_us: u32,
         pub avg_sd_us: u32,
         pub avg_usb_us: u32,
         pub errs: u32,
         pub retries: u32,
+        pub reinits: u32,
         pub last_activity_ms: u32,
     }
 
     pub fn reset_msc_perf() {
         MSC_READ_CMDS.store(0, Ordering::Relaxed);
+        MSC_READ_GAP_US.store(0, Ordering::Relaxed);
+        MSC_READ_GAP_CNT.store(0, Ordering::Relaxed);
         MSC_READ_CMD_US.store(0, Ordering::Relaxed);
         MSC_READ_SD_US.store(0, Ordering::Relaxed);
         MSC_READ_USB_US.store(0, Ordering::Relaxed);
         MSC_ERR_COUNT.store(0, Ordering::Relaxed);
         MSC_RETRY_COUNT.store(0, Ordering::Relaxed);
+        MSC_REINIT_COUNT.store(0, Ordering::Relaxed);
         MSC_LAST_ACTIVITY_MS.store(0, Ordering::Relaxed);
     }
 
     pub fn msc_perf_snapshot() -> MscPerfSnapshot {
         let cmds = MSC_READ_CMDS.load(Ordering::Relaxed);
         let denom = cmds.max(1);
+        let gap_cnt = MSC_READ_GAP_CNT.load(Ordering::Relaxed).max(1);
         MscPerfSnapshot {
             cmds,
+            avg_gap_us: MSC_READ_GAP_US.load(Ordering::Relaxed) / gap_cnt,
             avg_cmd_us: MSC_READ_CMD_US.load(Ordering::Relaxed) / denom,
             avg_sd_us: MSC_READ_SD_US.load(Ordering::Relaxed) / denom,
             avg_usb_us: MSC_READ_USB_US.load(Ordering::Relaxed) / denom,
             errs: MSC_ERR_COUNT.load(Ordering::Relaxed),
             retries: MSC_RETRY_COUNT.load(Ordering::Relaxed),
+            reinits: MSC_REINIT_COUNT.load(Ordering::Relaxed),
             last_activity_ms: MSC_LAST_ACTIVITY_MS.load(Ordering::Relaxed),
         }
     }
@@ -570,6 +581,7 @@ mod xtensa_impl {
         async fn run_with_backend(&mut self, mut backend: MscBackend<'_>) -> ! {
             let mut cbw_buf = [0u8; 64];
             let mut sector = [0u8; 512];
+            let mut prev_read_done: Option<Instant> = None;
 
             loop {
                 self.ep_out.wait_enabled().await;
@@ -579,6 +591,7 @@ mod xtensa_impl {
                     Ok(n) => n,
                     Err(_) => continue,
                 };
+                let cbw_rx_at = Instant::now();
                 let Some(cbw) = Cbw::parse(&cbw_buf[..n]) else {
                     continue;
                 };
@@ -670,8 +683,10 @@ mod xtensa_impl {
                     SCSI_START_STOP_UNIT => {
                         let loej = (cbw.cb[4] & 0x02) != 0;
                         let start = (cbw.cb[4] & 0x01) != 0;
-                        if loej && !start {
-                            // Host safely ejected the drive
+                        if start {
+                            USB_MSC_ACTIVE.store(true, Ordering::Release);
+                        } else if loej && matches!(backend, MscBackend::Rpc) {
+                            // Host safely ejected the drive in on-demand RPC mode
                             USB_MSC_ACTIVE.store(false, Ordering::Release);
                             self.was_mounted = false;
                             USB_MSC_CONFIGURED.store(false, Ordering::Release);
@@ -718,7 +733,15 @@ mod xtensa_impl {
                         }
                     }
                     SCSI_READ_10 => {
-                        let cmd_t0 = Instant::now();
+                        let cmd_t0 = cbw_rx_at;
+                        if let Some(prev) = prev_read_done {
+                            let gap = cmd_t0.saturating_duration_since(prev).as_micros() as u32;
+                            // Ignore multi-second user idle gaps between separate benchmarks
+                            if gap < 500_000 {
+                                MSC_READ_GAP_US.fetch_add(gap, Ordering::Relaxed);
+                                MSC_READ_GAP_CNT.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
                         let (lba, blocks) = cbw.rw10_params();
                         if !mounted || self.cached_blocks == 0 {
                             self.sense = (0x02, 0x3A, 0x00);
@@ -766,15 +789,29 @@ mod xtensa_impl {
                                         {
                                             true
                                         } else {
+                                            // Retry once without full card re-init
                                             MSC_RETRY_COUNT.fetch_add(1, Ordering::Relaxed);
-                                            storage.mark_uninit();
-                                            if set_spi_freq_khz(spi_bus, *init_khz).await.is_ok() {
-                                                let _ = storage.block_count();
-                                            }
-                                            set_spi_freq_khz(spi_bus, *data_khz).await.is_ok()
+                                            if set_spi_freq_khz(spi_bus, *data_khz).await.is_ok()
                                                 && storage
                                                     .read_raw_sectors(cur_lba, &mut batch[..chunk])
                                                     .is_ok()
+                                            {
+                                                true
+                                            } else {
+                                                MSC_REINIT_COUNT.fetch_add(1, Ordering::Relaxed);
+                                                storage.mark_uninit();
+                                                if set_spi_freq_khz(spi_bus, *init_khz).await.is_ok()
+                                                {
+                                                    let _ = storage.block_count();
+                                                }
+                                                set_spi_freq_khz(spi_bus, *data_khz).await.is_ok()
+                                                    && storage
+                                                        .read_raw_sectors(
+                                                            cur_lba,
+                                                            &mut batch[..chunk],
+                                                        )
+                                                        .is_ok()
+                                            }
                                         }
                                     };
                                     sd_us_total = sd_us_total
@@ -845,13 +882,14 @@ mod xtensa_impl {
                             usb_us_total =
                                 usb_us_total.saturating_add(csw_t0.elapsed().as_micros() as u32);
                         }
-                        let cmd_us = cmd_t0.elapsed().as_micros() as u32;
+                        let done_at = Instant::now();
+                        prev_read_done = Some(done_at);
+                        let cmd_us = done_at.saturating_duration_since(cmd_t0).as_micros() as u32;
                         MSC_READ_CMDS.fetch_add(1, Ordering::Relaxed);
                         MSC_READ_CMD_US.fetch_add(cmd_us, Ordering::Relaxed);
                         MSC_READ_SD_US.fetch_add(sd_us_total, Ordering::Relaxed);
                         MSC_READ_USB_US.fetch_add(usb_us_total, Ordering::Relaxed);
-                        MSC_LAST_ACTIVITY_MS
-                            .store(Instant::now().as_millis() as u32, Ordering::Relaxed);
+                        MSC_LAST_ACTIVITY_MS.store(done_at.as_millis() as u32, Ordering::Relaxed);
                     }
                     SCSI_WRITE_10 => {
                         let (lba, blocks) = cbw.rw10_params();
@@ -927,14 +965,24 @@ mod xtensa_impl {
                                             true
                                         } else {
                                             MSC_RETRY_COUNT.fetch_add(1, Ordering::Relaxed);
-                                            storage.mark_uninit();
-                                            if set_spi_freq_khz(spi_bus, *init_khz).await.is_ok() {
-                                                let _ = storage.block_count();
-                                            }
-                                            set_spi_freq_khz(spi_bus, *data_khz).await.is_ok()
+                                            if set_spi_freq_khz(spi_bus, *data_khz).await.is_ok()
                                                 && storage
                                                     .write_raw_sectors(cur_lba, &batch[..chunk])
                                                     .is_ok()
+                                            {
+                                                true
+                                            } else {
+                                                MSC_REINIT_COUNT.fetch_add(1, Ordering::Relaxed);
+                                                storage.mark_uninit();
+                                                if set_spi_freq_khz(spi_bus, *init_khz).await.is_ok()
+                                                {
+                                                    let _ = storage.block_count();
+                                                }
+                                                set_spi_freq_khz(spi_bus, *data_khz).await.is_ok()
+                                                    && storage
+                                                        .write_raw_sectors(cur_lba, &batch[..chunk])
+                                                        .is_ok()
+                                            }
                                         }
                                     };
                                     if !write_ok {

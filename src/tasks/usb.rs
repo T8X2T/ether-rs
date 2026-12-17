@@ -92,12 +92,12 @@ async fn draw_usb_storage_screen(
     let mut clk_label: String<16> = String::new();
     let _ = write!(clk_label, "SD {}MHz", sd_khz / 1000);
 
-    let mut perf_line: String<52> = String::new();
+    let mut perf_line: String<64> = String::new();
     if let Some(p) = perf {
         let _ = write!(
             perf_line,
-            "cmd={} sd={} usb={} e={} r={}",
-            p.avg_cmd_us, p.avg_sd_us, p.avg_usb_us, p.errs, p.retries
+            "gap={} cmd={} sd={} usb={} e={} r={} ri={}",
+            p.avg_gap_us, p.avg_cmd_us, p.avg_sd_us, p.avg_usb_us, p.errs, p.retries, p.reinits
         );
     }
 
@@ -154,7 +154,7 @@ async fn draw_usb_storage_screen(
 
         // Idle-only timing diagnostic line (populated only after >500ms idle with >=1 read)
         if !perf_line.is_empty() {
-            let _ = Text::new(&perf_line, Point::new(8, 154), text_dim).draw(display);
+            let _ = Text::new(&perf_line, Point::new(4, 154), text_dim).draw(display);
         }
 
         let _ = display.flush_strip().await;
@@ -259,6 +259,10 @@ pub async fn run_dedicated_usb_storage_mode(
                             let perf = (snap.cmds > 0).then_some(snap);
                             draw_usb_storage_screen(&mut display, connected, active_data_khz, perf)
                                 .await;
+                            {
+                                let _gate = SPI_TRANSACTION_GATE.lock().await;
+                                let _ = set_spi_freq_khz(spi_bus, active_data_khz).await;
+                            }
                             last_drawn_cmds = snap.cmds;
                         }
                     }
@@ -267,7 +271,7 @@ pub async fn run_dedicated_usb_storage_mode(
                         let now_ms = Instant::now().as_millis() as u32;
                         if snap.cmds > 0
                             && snap.cmds != last_drawn_cmds
-                            && now_ms.wrapping_sub(snap.last_activity_ms) >= 500
+                            && now_ms.wrapping_sub(snap.last_activity_ms) >= 600
                         {
                             draw_usb_storage_screen(
                                 &mut display,
@@ -276,6 +280,10 @@ pub async fn run_dedicated_usb_storage_mode(
                                 Some(snap),
                             )
                             .await;
+                            {
+                                let _gate = SPI_TRANSACTION_GATE.lock().await;
+                                let _ = set_spi_freq_khz(spi_bus, active_data_khz).await;
+                            }
                             last_drawn_cmds = snap.cmds;
                         }
                     }
