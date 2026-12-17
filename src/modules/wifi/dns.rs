@@ -114,8 +114,7 @@ pub fn build_dns_response(req: &[u8], ip: [u8; 4], out: &mut [u8]) -> Option<usi
 }
 
 #[cfg(all(target_arch = "xtensa", has_board_feature, feature = "has-wifi"))]
-pub async fn run_dns_server(stack: embassy_net::Stack<'static>, redirect_ip: [u8; 4]) {
-    use core::net::Ipv4Addr;
+pub async fn run_dns_server(stack: embassy_net::Stack<'_>, redirect_ip: [u8; 4]) {
     use embassy_net::udp::{PacketMetadata, UdpSocket};
 
     const DNS_PORT: u16 = 53;
@@ -128,18 +127,19 @@ pub async fn run_dns_server(stack: embassy_net::Stack<'static>, redirect_ip: [u8
 
     let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx_buf, &mut tx_meta, &mut tx_buf);
 
-    if let Err(e) = socket.bind(DNS_PORT).await {
+    if let Err(e) = socket.bind(DNS_PORT) {
         esp_println::println!("[dns] bind :53 failed: {:?}", e);
         return;
     }
 
     loop {
-        let Ok((n, src)) = socket.recv_from(&mut rx_buf).await else {
+        let mut pkt_buf = [0u8; 512];
+        let Ok((n, src)) = socket.recv_from(&mut pkt_buf).await else {
             continue;
         };
 
         let mut reply_buf = [0u8; 512];
-        if let Some(reply_len) = build_dns_response(&rx_buf[..n], redirect_ip, &mut reply_buf) {
+        if let Some(reply_len) = build_dns_response(&pkt_buf[..n], redirect_ip, &mut reply_buf) {
             let _ = reply_len;
             let _ = socket.send_to(&reply_buf[..reply_len], src).await;
         }

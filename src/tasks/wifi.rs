@@ -223,7 +223,7 @@ pub async fn wifi_task(
             }
             WifiCommand::StartEvilPortal => {
                 let ap_cfg = load_ap_config_from_sd().await;
-                PORTAL_CAPTURED_COUNT.store(0, Ordering::Relaxed);
+                crate::modules::wifi::portal::PORTAL_CAPTURED_COUNT.store(0, Ordering::Relaxed);
                 match WifiNetSession::start_ap(
                     wifi_ctrl,
                     wifi.reborrow(),
@@ -235,7 +235,7 @@ pub async fn wifi_task(
                 )
                 .await
                 {
-                    Ok(mut session) => {
+                    Ok(session) => {
                         _active_mode = WifiMode::Ap;
                         println!(
                             "[wifi] Evil Portal SoftAP '{}' ch={} up (http://192.168.4.1)",

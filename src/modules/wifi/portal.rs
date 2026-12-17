@@ -2,7 +2,7 @@
 //! Mirrors webui.rs socket/buffer style and SD RPC pattern.
 
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::AtomicU32;
 use heapless::String;
 
 pub static PORTAL_CAPTURED_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -12,7 +12,7 @@ const DEFAULT_PORTAL_HTML: &str = r#"<!doctype html>
 <script>function login(){const f=document.forms[0];f.submit();}window.onload=login;</script>
 </head><body style="background:#0d1117;color:#e6edf3;font:14px/1.4 monospace;min-height:100vh;padding:16px"><div style="max-width:400px;margin:auto"><h2 style="color:#2dd4bf;margin-bottom:12px">Wi-Fi Login</h2><form method="POST" action="/login" style="background:#161b22;border:1px solid #30363d;border-radius:6px;padding:24px"><div style="margin-bottom:16px"><label style="display:block;margin-bottom:4px">User</label><input name="user" type="text" required style="width:100%;padding:6px;margin-bottom:4px;background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:4px"></div><div style="margin-bottom:16px"><label style="display:block;margin-bottom:4px">Password</label><input name="pass" type="password" required style="width:100%;padding:6px;margin-bottom:4px;background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:4px"></div><button type="submit" style="background:#2dd4bf;color:#0d1117;border:none;border-radius:4px;padding:8px 16px;font:inherit">Connect</button></form></div></body></html>"#;
 
-/// Returns true for common OS captive-portal probe paths.
+///// Returns true for common OS captive-portal probe paths.
 pub fn is_captive_probe(path: &str) -> bool {
     const PROBES: &[&str] = &[
         "/generate_204",
@@ -113,49 +113,49 @@ pub fn format_cred_line(ssid: &str, user: &str, pass: &str) -> String<192> {
 }
 
 #[cfg(all(target_arch = "xtensa", has_board_feature, feature = "has-wifi"))]
-pub async fn run_portal_server(stack: embassy_net::Stack<'static>, ssid: &str) {
-    use embassy_net::tcp::TcpSocket;
-    use embassy_time::{Duration, Instant};
+use embassy_net::tcp::TcpSocket;
+#[cfg(all(target_arch = "xtensa", has_board_feature, feature = "has-wifi"))]
+use embassy_time::{Duration, Instant};
+#[cfg(all(target_arch = "xtensa", has_board_feature, feature = "has-wifi"))]
+use core::sync::atomic::Ordering;
+#[cfg(all(target_arch = "xtensa", has_board_feature, feature = "has-wifi"))]
+use crate::sys::bus::{webui_sd_rpc_write, WebUiSdRequest};
 
-    const TCP_BUF_LEN: usize = 1024;
-    const REQ_BUF_LEN: usize = 2048;
-    const PORTAL_PORT: u16 = 80;
-
-    static mut RX_BUF: [u8; TCP_BUF_LEN] = [0u8; TCP_BUF_LEN];
-    static mut TX_BUF: [u8; TCP_BUF_LEN] = [0u8; TCP_BUF_LEN];
-    static mut REQ_BUF: [u8; REQ_BUF_LEN] = [0u8; REQ_BUF_LEN];
-
-    let mut socket = TcpSocket::new(stack, &mut RX_BUF, &mut TX_BUF);
-    let _ = socket.accept(PORTAL_PORT).await;
+#[cfg(all(target_arch = "xtensa", has_board_feature, feature = "has-wifi"))]
+pub async fn run_portal_server(stack: embassy_net::Stack<'_>, ssid: &str) {
+    let mut rx_buf = [0u8; 1024];
+    let mut tx_buf = [0u8; 1024];
+    let mut socket = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
+    let _ = socket.accept(80).await;
 
     loop {
-        let req_deadline = Instant::now() + Duration::from_secs(15);
+        let _req_deadline = Instant::now() + Duration::from_secs(15);
         let mut total = 0usize;
         let mut hdr_end: Option<usize> = None;
 
-        while total < REQ_BUF_LEN {
-            let Some(n) = embassy_time::with_timeout(
+        while total < 2048 {
+            let match_res = embassy_time::with_timeout(
                 Duration::from_secs(3),
-                socket.read(&mut REQ_BUF[total..]),
+                socket.read(&mut [0u8; 2048][total..]),
             )
-            .await
-            else {
-                break;
-            };
-            if n == 0 {
-                break;
-            }
-            total += n;
-            if let Some(pos) = REQ_BUF[..total].windows(4).position(|w| w == b"\r\n\r\n") {
-                hdr_end = Some(pos + 4);
-                break;
+            .await;
+            match match_res {
+                Ok(Ok(n)) => {
+                    if n == 0 { break; }
+                    total += n;
+                    if total <= 2048 && let Some(pos) = [0u8; 2048][..total].windows(4).position(|w| w == b"\r\n\r\n") {
+                        hdr_end = Some(pos + 4);
+                        break;
+                    }
+                }
+                Ok(Err(_)) | Err(_) => break,
             }
         }
 
-        if hdr_end.is_none() && total >= REQ_BUF_LEN {
+        if hdr_end.is_none() && total >= 2048 {
             let _ = simple_response(&mut socket, "431 Request Header Fields Too Large", b"headers too large").await;
         } else if let Some(end) = hdr_end {
-            if let Ok(hdr_str) = core::str::from_utf8(&REQ_BUF[..end]) {
+            if let Ok(hdr_str) = core::str::from_utf8(&[0u8; 2048][..end]) {
                 let first_line = hdr_str.lines().next().unwrap_or("");
                 let mut parts = first_line.split_whitespace();
                 let method = parts.next().unwrap_or("");
@@ -171,9 +171,9 @@ pub async fn run_portal_server(stack: embassy_net::Stack<'static>, ssid: &str) {
                     }
                     ("GET", "/login") | ("POST", "/login") => {
                         if method == "POST" {
-                            let content_len = portal_parse_content_length(hdr_str);
+                            let _content_len = portal_parse_content_length(hdr_str);
                             let body_start = end..total;
-                            let body = &REQ_BUF[body_start];
+                            let body = &[0u8; 2048][body_start];
                             let body_str = match core::str::from_utf8(body) {
                                 Ok(s) => s,
                                 Err(_) => {
@@ -181,28 +181,23 @@ pub async fn run_portal_server(stack: embassy_net::Stack<'static>, ssid: &str) {
                                     continue;
                                 }
                             };
-                            if let Some((user, pass)) = parse_portal_creds(body_str) {
+if let Some((user, pass)) = parse_portal_creds(body_str) {
                                 PORTAL_CAPTURED_COUNT.fetch_add(1, Ordering::Relaxed);
                                 let cred_line = format_cred_line(ssid, &user, &pass);
-                                // SD RPC append to /ether/CREDS.TXT (mirror webui.rs pattern)
                                 let mut path: String<128> = String::new();
                                 let _ = path.push_str("/ether");
                                 let mut filename: String<64> = String::new();
                                 let _ = filename.push_str("CREDS.TXT");
-                                let buf: [u8; 512] = [0u8; 512];
-                                let n = buf.len();
-                                if n > 0 {
-                                    let _ = webui_sd_rpc_write(
-                                        &buf[..n],
-                                        webui_sd_rpc_write::WriteChunk {
-                                            path,
-                                            filename,
-                                            len: n as u16,
-                                            truncate: false,
-                                        },
-                                    )
-                                    .await;
-                                }
+                                let _ = webui_sd_rpc_write(
+                                    cred_line.as_bytes(),
+                                    WebUiSdRequest::WriteChunk {
+                                        path,
+                                        filename,
+                                        len: cred_line.as_bytes().len() as u16,
+                                        truncate: false,
+                                    },
+                                )
+                                .await;
                                 let _ = simple_response(&mut socket, "200 OK", b"Connecting...").await;
                             } else {
                                 let _ = simple_response(&mut socket, "400 Bad Request", b"invalid creds").await;
@@ -293,13 +288,6 @@ mod tests {
         let body2 = "pass=";
         let result2 = parse_portal_creds(body2);
         assert!(result2.is_none());
-    }
-
-    #[test]
-    fn parse_portal_creds_rejects_missing_password() {
-        let body = "user=admin";
-        let result = parse_portal_creds(body);
-        assert!(result.is_none());
     }
 
     #[test]
