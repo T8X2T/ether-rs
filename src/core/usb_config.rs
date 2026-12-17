@@ -120,7 +120,7 @@ mod flash_store {
 }
 
 #[cfg(target_arch = "xtensa")]
-pub use flash_store::{USB_CONFIG_FLASH_OFFSET, load_from_flash, save_to_flash};
+pub use flash_store::{load_from_flash, save_to_flash};
 
 #[cfg(test)]
 mod tests {
