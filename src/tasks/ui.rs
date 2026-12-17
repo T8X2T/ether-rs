@@ -67,6 +67,7 @@ async fn wait_for_quiesce_ack(ack: &AtomicU32, generation: u32, timeout: Duratio
     .is_ok()
 }
 
+#[inline(never)]
 async fn sync_and_save_config(dash: &DashboardState) {
     {
         let mut slot = DEVICE_CONFIG_STAGING.lock().await;
@@ -89,6 +90,7 @@ async fn sync_and_save_config(dash: &DashboardState) {
     let _ = STORAGE_COMMANDS.try_send(StorageCommand::SaveConfig);
 }
 
+#[inline(never)]
 fn apply_config_to_dashboard(dash: &mut DashboardState, cfg: &DeviceConfig) {
     dash.display_brightness = cfg.display_brightness;
     dash.led_color = cfg.led_color;
@@ -107,6 +109,7 @@ fn apply_config_to_dashboard(dash: &mut DashboardState, cfg: &DeviceConfig) {
     set_active_keymap(dash.keymap);
 }
 
+#[inline(never)]
 async fn handle_qwerty_submit(purpose: KeyboardPurpose, dash: &mut DashboardState) {
     match purpose {
         KeyboardPurpose::Mkdir => {
@@ -223,6 +226,7 @@ async fn handle_qwerty_submit(purpose: KeyboardPurpose, dash: &mut DashboardStat
     }
 }
 
+#[inline(never)]
 async fn handle_navigation(direction: NavigationDirection, count: u8, dash: &mut DashboardState) {
     let sign = match direction {
         NavigationDirection::Up | NavigationDirection::Left => -1i8,
@@ -320,6 +324,7 @@ async fn handle_navigation(direction: NavigationDirection, count: u8, dash: &mut
     }
 }
 
+#[inline(never)]
 async fn handle_input_event(
     event: InputEvent,
     dash: &mut DashboardState,
@@ -1546,6 +1551,7 @@ fn show_shutdown_error(
     *toast_deadline = Some(Instant::now() + Duration::from_secs(3));
 }
 
+#[inline(never)]
 async fn handle_app_event(
     app_ev: AppEvent,
     dash: &mut DashboardState,
@@ -1797,7 +1803,7 @@ pub async fn ui_task(
     dash: &'static mut DashboardState,
 ) {
     let mut display = DisplayDriver::new(display_dev, strip_buf);
-    DisplayPort::init(&mut display).await;
+    display.init().await;
 
     // Apply persisted config before illuminating the backlight (avoids default brightness/theme flash).
     if embassy_time::with_timeout(Duration::from_millis(1200), UI_CONFIG_READY.wait())

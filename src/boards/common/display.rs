@@ -85,6 +85,7 @@ impl<M: AudioDisplayMuxContract> St7789<M> {
         }
     }
 
+    #[inline(never)]
     pub async fn set_rotation(&mut self, rotation: ScreenRotation) {
         let _gate = SPI_TRANSACTION_GATE.lock().await;
         if set_spi_freq_khz(self.spi_bus, self.spi_profile.khz)
@@ -110,6 +111,7 @@ impl<M: AudioDisplayMuxContract> St7789<M> {
         self.bl.set_duty_hw(0);
     }
 
+    #[inline(never)]
     pub async fn init(&mut self) {
         self.set_backlight_off();
         let _ = self.write_cmd(cmd::SWRESET).await;
@@ -150,6 +152,7 @@ impl<M: AudioDisplayMuxContract> St7789<M> {
     }
 
     /// Re-initializes ST7789 registers and orientation after shared audio/display pin use.
+    #[inline(never)]
     pub async fn reinit_after_audio(
         &mut self,
         rotation: ScreenRotation,
@@ -205,6 +208,7 @@ impl<M: AudioDisplayMuxContract> St7789<M> {
         self.canvas.begin_strip(y_start, bg);
     }
 
+    #[inline(never)]
     pub async fn flush_strip(&mut self) -> Result<(), ()> {
         let y0 = self.canvas.y().min(SCREEN_HEIGHT.saturating_sub(1));
         let rows = STRIP_HEIGHT.min(SCREEN_HEIGHT.saturating_sub(y0));
@@ -326,6 +330,7 @@ impl<M: AudioDisplayMuxContract> DisplayPort for St7789<M> {
         St7789::flush_strip(self).await
     }
 
+    #[inline(never)]
     async fn init(&mut self) {
         St7789::init(self).await;
     }
