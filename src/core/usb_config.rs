@@ -94,28 +94,39 @@ impl UsbConfig {
 #[cfg(target_arch = "xtensa")]
 mod flash_store {
     use super::*;
-    use embedded_storage::{ReadStorage, Storage};
+    use embedded_storage::nor_flash::{NorFlash, ReadNorFlash};
     use esp_storage::FlashStorage;
 
-    /// Dedicated 4 KiB flash sector at the start of the standard ESP-IDF NVS partition (`0x9000`).
-    pub const USB_CONFIG_FLASH_OFFSET: u32 = 0x9000;
+    /// Dedicated 4 KiB flash sector at the end of the standard 24 KiB NVS partition (`0x9000..0xF000`),
+    /// clear of the bootloader, partition table, NVS header, `phy_init` (`0xF000`), and `app0` (`0x10000`).
+    const USB_CONFIG_FLASH_OFFSET: u32 = 0xE000;
+    const FLASH_SECTOR_SIZE: u32 = 4096;
+
+    #[repr(C, align(4))]
+    struct AlignedConfig([u8; USB_CONFIG_BYTES]);
 
     /// Reads `UsbConfig` from internal flash, falling back to `UsbConfig::default()` if erased/corrupt.
     pub fn load_from_flash() -> UsbConfig {
         let mut flash = FlashStorage::new();
-        let mut buf = [0xFFu8; USB_CONFIG_BYTES];
-        if flash.read(USB_CONFIG_FLASH_OFFSET, &mut buf).is_ok() {
-            UsbConfig::from_bytes(&buf).unwrap_or_default()
+        let mut buf = AlignedConfig([0xFFu8; USB_CONFIG_BYTES]);
+        if flash.read(USB_CONFIG_FLASH_OFFSET, &mut buf.0).is_ok() {
+            UsbConfig::from_bytes(&buf.0).unwrap_or_default()
         } else {
             UsbConfig::default()
         }
     }
 
-    /// Writes `UsbConfig` to internal flash. Returns `true` on success.
+    /// Erases the dedicated 4 KiB flash sector and writes `UsbConfig`. Returns `true` on success.
     pub fn save_to_flash(cfg: UsbConfig) -> bool {
         let mut flash = FlashStorage::new();
-        let bytes = cfg.to_bytes();
-        flash.write(USB_CONFIG_FLASH_OFFSET, &bytes).is_ok()
+        let aligned = AlignedConfig(cfg.to_bytes());
+        flash
+            .erase(
+                USB_CONFIG_FLASH_OFFSET,
+                USB_CONFIG_FLASH_OFFSET + FLASH_SECTOR_SIZE,
+            )
+            .is_ok()
+            && flash.write(USB_CONFIG_FLASH_OFFSET, &aligned.0).is_ok()
     }
 }
 

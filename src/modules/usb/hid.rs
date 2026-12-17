@@ -16,7 +16,7 @@ use esp_hal::otg_fs::{
 };
 use static_cell::StaticCell;
 
-static EP_OUT_BUF: StaticCell<[u8; 512]> = StaticCell::new();
+static EP_OUT_BUF: StaticCell<[u8; 1024]> = StaticCell::new();
 static CONFIG_DESCRIPTOR: StaticCell<[u8; 256]> = StaticCell::new();
 static BOS_DESCRIPTOR: StaticCell<[u8; 64]> = StaticCell::new();
 static CONTROL_BUF: StaticCell<[u8; 64]> = StaticCell::new();
@@ -37,7 +37,7 @@ pub struct UsbMscDevice<'d> {
 }
 
 pub fn init_usb_composite(res: UsbOtgResources) -> UsbCompositeDevice<'static> {
-    let ep_out_buffer = EP_OUT_BUF.init([0; 512]);
+    let ep_out_buffer = EP_OUT_BUF.init([0; 1024]);
     let usb = Usb::new(res.usb0, res.dp, res.dm);
     let driver = OtgDriver::new(usb, ep_out_buffer, OtgConfig::default());
 
@@ -86,7 +86,7 @@ pub fn init_usb_composite(res: UsbOtgResources) -> UsbCompositeDevice<'static> {
 /// Initializes USB-OTG in persistent Mass Storage mode, optionally adding a CDC-ACM Serial CLI
 /// interface on the same composite device when `include_cdc` is `true`.
 pub fn init_usb_msc_mode(res: UsbOtgResources, include_cdc: bool) -> UsbMscDevice<'static> {
-    let ep_out_buffer = EP_OUT_BUF.init([0; 512]);
+    let ep_out_buffer = EP_OUT_BUF.init([0; 1024]);
     let usb = Usb::new(res.usb0, res.dp, res.dm);
     let driver = OtgDriver::new(usb, ep_out_buffer, OtgConfig::default());
 

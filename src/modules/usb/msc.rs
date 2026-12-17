@@ -27,6 +27,7 @@ pub const SCSI_READ_CAPACITY_10: u8 = 0x25;
 pub const SCSI_READ_10: u8 = 0x28;
 pub const SCSI_WRITE_10: u8 = 0x2A;
 pub const SCSI_SYNCHRONIZE_CACHE_10: u8 = 0x35;
+pub const SCSI_MODE_SENSE_10: u8 = 0x5A;
 
 pub const SECTOR_SIZE: u32 = 512;
 
@@ -240,6 +241,16 @@ mod xtensa_impl {
             }
         }
 
+        /// Pre-populates block count when booting directly into USB Mass Storage mode so the
+        /// host OS sees ready media immediately on enumeration without a spurious Unit Attention.
+        pub fn set_initial_blocks(&mut self, blocks: u32) {
+            if blocks > 0 {
+                self.was_mounted = true;
+                self.unit_attention = false;
+                self.cached_blocks = blocks;
+            }
+        }
+
         async fn write_bulk_all(&mut self, data: &[u8]) -> bool {
             for chunk in data.chunks(64) {
                 if self.ep_in.write(chunk).await.is_err() {
@@ -348,6 +359,8 @@ mod xtensa_impl {
                     self.was_mounted = true;
                     self.unit_attention = true;
                     self.cached_blocks = msc_sd_block_count().await;
+                } else if mounted && self.cached_blocks == 0 {
+                    self.cached_blocks = msc_sd_block_count().await;
                 } else if !mounted && self.was_mounted {
                     self.was_mounted = false;
                     self.unit_attention = false;
@@ -418,6 +431,17 @@ mod xtensa_impl {
                     }
                     SCSI_MODE_SENSE_6 => {
                         let resp = [0x03u8, 0x00, 0x00, 0x00];
+                        let len = (cbw.data_transfer_len as usize).min(resp.len());
+                        let _ = self.write_bulk_all(&resp[..len]).await;
+                        self.send_csw(
+                            cbw.tag,
+                            cbw.data_transfer_len.saturating_sub(len as u32),
+                            CSW_STATUS_PASSED,
+                        )
+                        .await;
+                    }
+                    SCSI_MODE_SENSE_10 => {
+                        let resp = [0x00u8, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
                         let len = (cbw.data_transfer_len as usize).min(resp.len());
                         let _ = self.write_bulk_all(&resp[..len]).await;
                         self.send_csw(

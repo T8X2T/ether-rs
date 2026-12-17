@@ -1737,9 +1737,15 @@ pub async fn storage_task(dev: SdCardDevice) {
 async fn handle_msc_sd_req(storage: &mut StorageManager, spi_bus: SdSpiBus, req: MscSdRequest) {
     let resp = match req {
         MscSdRequest::QueryBlocks => {
-            let blocks = sd_step(spi_bus, spi_bus.profile.data_khz, || storage.block_count())
+            let mut blocks = sd_step(spi_bus, spi_bus.profile.data_khz, || storage.block_count())
                 .await
                 .unwrap_or(0);
+            if blocks == 0 {
+                storage.mark_uninit();
+                blocks = sd_step(spi_bus, spi_bus.profile.init_khz, || storage.block_count())
+                    .await
+                    .unwrap_or(0);
+            }
             MscSdResponse::Blocks(blocks)
         }
         MscSdRequest::ReadSector { lba } => {

@@ -14,7 +14,7 @@ use crate::{
         APP_EVENTS, AppEvent, DUCKY_ABORT, DUCKY_STREAM, DuckyStreamMsg, LED_COMMANDS, LedCommand,
         STORAGE_COMMANDS, StorageCommand, UI_FIRST_FRAME_USB, USB_COMMANDS, USB_JIGGLER_ACTIVE,
         USB_MSC_ACTIVE, USB_MSC_READ_SECTORS, USB_MSC_WRITE_SECTORS, UsbCommand, active_keymap,
-        set_active_keymap,
+        msc_sd_block_count, set_active_keymap,
     },
     sys::usb_config::UsbConfig,
     tasks::cli::dispatch_cli_command,
@@ -208,11 +208,22 @@ pub async fn usb_hid_task(usb_res: UsbOtgResources, boot_cfg: UsbConfig) {
             b: 0,
         }));
 
+        // Ensure SD card is initialized and block capacity is ready before USB enumeration begins.
+        let mut initial_blocks = 0u32;
+        for _ in 0..5 {
+            initial_blocks = msc_sd_block_count().await;
+            if initial_blocks > 0 {
+                break;
+            }
+            Timer::after(Duration::from_millis(150)).await;
+        }
+
         let UsbMscDevice {
             mut device,
             mut msc,
             cdc,
         } = init_usb_msc_mode(usb_res, boot_cfg.serial_cli_enabled);
+        msc.set_initial_blocks(initial_blocks);
 
         if let Some(cdc_class) = cdc {
             let _ = join3(device.run(), msc.run(), run_cdc_cli(cdc_class)).await;
