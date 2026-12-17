@@ -73,7 +73,6 @@ pub enum ActiveView {
     WifiDetail,
     WifiAttack,
     WifiWebUi,
-    WifiEvilPortal,
     BleLive { advert_mode: bool },
     BleDetail,
     UsbDucky,
@@ -943,14 +942,6 @@ impl DashboardState {
                 self.dirty_body = true;
                 Some(entry.action)
             }
-            MenuAction::WifiEvilPortal => {
-                self.active_view = ActiveView::WifiEvilPortal;
-                self.active_title = "Evil Portal";
-                self.dirty_status = true;
-                self.dirty_body = true;
-                Some(entry.action)
-            }
-
             MenuAction::WifiEditApConfig => Some(entry.action),
             MenuAction::WifiStaConnect => {
                 let init = self.wifi_sta_ssid.clone();
