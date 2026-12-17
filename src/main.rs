@@ -15,7 +15,7 @@ mod modules;
 #[cfg_attr(feature = "board-minimal-esp32s3", allow(dead_code, unused_imports))]
 #[cfg(has_board_feature)]
 mod storage;
-#[cfg(all(target_arch = "xtensa", has_board_feature))]
+#[cfg(has_board_feature)]
 #[path = "core/mod.rs"]
 #[cfg_attr(feature = "board-minimal-esp32s3", allow(dead_code, unused_imports))]
 mod sys;

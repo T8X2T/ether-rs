@@ -68,6 +68,8 @@ esp-wifi = { version = "0.15.0", features = ["esp32s3", "wifi", "ble", "coex", "
 esp-wifi-sys = { version = "0.7.1", features = ["esp32s3"] }
 embassy-net = { version = "0.7.1", features = ["tcp", "udp", "dhcpv4", "medium-ethernet", "proto-ipv4"] }
 esp-alloc = "0.8.0"
+esp-storage = { version = "0.7.0", features = ["esp32s3"] }
+embedded-storage = "0.3.1"
 
 [profile.dev]
 opt-level = "s"

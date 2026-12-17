@@ -1,0 +1,184 @@
+//! Persistent USB configuration (Mass Storage + Serial CLI toggles).
+//!
+//! Serialized into a deterministic, versioned 8-byte record with magic and checksum,
+//! and stored in a dedicated ESP32-S3 internal flash sector so settings survive reboots
+//! even when the SD card is detached.
+
+pub const USB_CONFIG_MAGIC: [u8; 4] = *b"USBC";
+pub const USB_CONFIG_VERSION: u8 = 1;
+pub const USB_CONFIG_BYTES: usize = 8;
+
+const FLAG_USB_MSC: u8 = 1 << 0;
+const FLAG_SERIAL_CLI: u8 = 1 << 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UsbConfig {
+    pub usb_msc_enabled: bool,
+    pub serial_cli_enabled: bool,
+}
+
+impl Default for UsbConfig {
+    fn default() -> Self {
+        Self {
+            usb_msc_enabled: false,
+            serial_cli_enabled: true,
+        }
+    }
+}
+
+impl UsbConfig {
+    pub const fn new(usb_msc_enabled: bool, serial_cli_enabled: bool) -> Self {
+        Self {
+            usb_msc_enabled,
+            serial_cli_enabled,
+        }
+    }
+
+    const fn checksum(version: u8, flags: u8) -> u8 {
+        USB_CONFIG_MAGIC[0]
+            ^ USB_CONFIG_MAGIC[1]
+            ^ USB_CONFIG_MAGIC[2]
+            ^ USB_CONFIG_MAGIC[3]
+            ^ version
+            ^ flags
+            ^ 0xA5
+    }
+
+    pub const fn to_bytes(self) -> [u8; USB_CONFIG_BYTES] {
+        let mut flags = 0u8;
+        if self.usb_msc_enabled {
+            flags |= FLAG_USB_MSC;
+        }
+        if self.serial_cli_enabled {
+            flags |= FLAG_SERIAL_CLI;
+        }
+        let cksum = Self::checksum(USB_CONFIG_VERSION, flags);
+        [
+            USB_CONFIG_MAGIC[0],
+            USB_CONFIG_MAGIC[1],
+            USB_CONFIG_MAGIC[2],
+            USB_CONFIG_MAGIC[3],
+            USB_CONFIG_VERSION,
+            flags,
+            cksum,
+            !cksum,
+        ]
+    }
+
+    pub fn from_bytes(raw: &[u8]) -> Option<Self> {
+        if raw.len() < USB_CONFIG_BYTES {
+            return None;
+        }
+        if raw[0..4] != USB_CONFIG_MAGIC {
+            return None;
+        }
+        let version = raw[4];
+        if version != USB_CONFIG_VERSION {
+            return None;
+        }
+        let flags = raw[5];
+        if (flags & !(FLAG_USB_MSC | FLAG_SERIAL_CLI)) != 0 {
+            return None;
+        }
+        let cksum = Self::checksum(version, flags);
+        if raw[6] != cksum || raw[7] != !cksum {
+            return None;
+        }
+        Some(Self {
+            usb_msc_enabled: (flags & FLAG_USB_MSC) != 0,
+            serial_cli_enabled: (flags & FLAG_SERIAL_CLI) != 0,
+        })
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+mod flash_store {
+    use super::*;
+    use embedded_storage::{ReadStorage, Storage};
+    use esp_storage::FlashStorage;
+
+    /// Dedicated 4 KiB flash sector at the start of the standard ESP-IDF NVS partition (`0x9000`).
+    pub const USB_CONFIG_FLASH_OFFSET: u32 = 0x9000;
+
+    /// Reads `UsbConfig` from internal flash, falling back to `UsbConfig::default()` if erased/corrupt.
+    pub fn load_from_flash() -> UsbConfig {
+        let mut flash = FlashStorage::new();
+        let mut buf = [0xFFu8; USB_CONFIG_BYTES];
+        if flash.read(USB_CONFIG_FLASH_OFFSET, &mut buf).is_ok() {
+            UsbConfig::from_bytes(&buf).unwrap_or_default()
+        } else {
+            UsbConfig::default()
+        }
+    }
+
+    /// Writes `UsbConfig` to internal flash. Returns `true` on success.
+    pub fn save_to_flash(cfg: UsbConfig) -> bool {
+        let mut flash = FlashStorage::new();
+        let bytes = cfg.to_bytes();
+        flash.write(USB_CONFIG_FLASH_OFFSET, &bytes).is_ok()
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+pub use flash_store::{USB_CONFIG_FLASH_OFFSET, load_from_flash, save_to_flash};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usb_config_defaults() {
+        let cfg = UsbConfig::default();
+        assert!(!cfg.usb_msc_enabled);
+        assert!(cfg.serial_cli_enabled);
+    }
+
+    #[test]
+    fn usb_config_all_four_roundtrips() {
+        for msc in [false, true] {
+            for cli in [false, true] {
+                let cfg = UsbConfig::new(msc, cli);
+                let bytes = cfg.to_bytes();
+                assert_eq!(&bytes[0..4], &USB_CONFIG_MAGIC);
+                assert_eq!(bytes[4], USB_CONFIG_VERSION);
+                assert_eq!(UsbConfig::from_bytes(&bytes), Some(cfg));
+            }
+        }
+    }
+
+    #[test]
+    fn usb_config_rejects_corrupted_magic_version_flags_and_checksum() {
+        let valid = UsbConfig::new(true, false).to_bytes();
+
+        let mut bad_magic = valid;
+        bad_magic[0] = b'X';
+        assert_eq!(UsbConfig::from_bytes(&bad_magic), None);
+
+        let mut bad_version = valid;
+        bad_version[4] = 99;
+        assert_eq!(UsbConfig::from_bytes(&bad_version), None);
+
+        let mut bad_flags = valid;
+        bad_flags[5] = 0x80;
+        assert_eq!(UsbConfig::from_bytes(&bad_flags), None);
+
+        let mut bad_cksum = valid;
+        bad_cksum[6] ^= 0x01;
+        assert_eq!(UsbConfig::from_bytes(&bad_cksum), None);
+
+        let mut bad_inv_cksum = valid;
+        bad_inv_cksum[7] ^= 0x01;
+        assert_eq!(UsbConfig::from_bytes(&bad_inv_cksum), None);
+
+        // Erased flash (0xFF) must be rejected cleanly
+        assert_eq!(UsbConfig::from_bytes(&[0xFF; USB_CONFIG_BYTES]), None);
+    }
+
+    #[test]
+    fn usb_config_rejects_short_slices() {
+        let valid = UsbConfig::default().to_bytes();
+        for len in 0..USB_CONFIG_BYTES {
+            assert_eq!(UsbConfig::from_bytes(&valid[..len]), None);
+        }
+    }
+}
