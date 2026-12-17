@@ -26,8 +26,18 @@ pub const SCSI_READ_FORMAT_CAPACITIES: u8 = 0x23;
 pub const SCSI_READ_CAPACITY_10: u8 = 0x25;
 pub const SCSI_READ_10: u8 = 0x28;
 pub const SCSI_WRITE_10: u8 = 0x2A;
+pub const SCSI_VERIFY_10: u8 = 0x2F;
 pub const SCSI_SYNCHRONIZE_CACHE_10: u8 = 0x35;
 pub const SCSI_MODE_SENSE_10: u8 = 0x5A;
+
+/// Returns `true` when a BOT Data-In transfer needs a 0-byte ZLP before the 13-byte CSW so the
+/// host terminates its Bulk IN URB cleanly instead of consuming the CSW as Data-In payload.
+pub const fn needs_data_in_zlp(data_transfer_len: u32, flags: u8, sent_bytes: u32) -> bool {
+    (flags & 0x80) != 0
+        && data_transfer_len > 0
+        && sent_bytes < data_transfer_len
+        && (sent_bytes % 64) == 0
+}
 
 pub const SECTOR_SIZE: u32 = 512;
 
@@ -280,6 +290,15 @@ mod xtensa_impl {
             let _ = self.ep_in.write(&csw).await;
         }
 
+        /// Terminates a short/failed Data-In phase with a ZLP when required by BOT, then sends CSW.
+        async fn finish_data_in(&mut self, cbw: &Cbw, sent_bytes: u32, status: u8) {
+            if needs_data_in_zlp(cbw.data_transfer_len, cbw.flags, sent_bytes) {
+                let _ = self.ep_in.write(&[]).await;
+            }
+            let residue = cbw.data_transfer_len.saturating_sub(sent_bytes);
+            self.send_csw(cbw.tag, residue, status).await;
+        }
+
         async fn drain_out_bytes(&mut self, total: u32) -> bool {
             let mut rem = total;
             let mut discard = [0u8; 64];
@@ -369,27 +388,47 @@ mod xtensa_impl {
 
                 if cbw.lun != 0 {
                     self.sense = (0x05, 0x25, 0x00); // Illegal Request - Logical Unit Not Supported
-                    let Some(residue) = self
-                        .drain_out_or_wait_for_reset(&cbw, reset_generation)
-                        .await
-                    else {
-                        continue;
-                    };
-                    self.send_csw(cbw.tag, residue, CSW_STATUS_FAILED).await;
+                    if (cbw.flags & 0x80) != 0 {
+                        self.finish_data_in(&cbw, 0, CSW_STATUS_FAILED).await;
+                    } else {
+                        let Some(residue) = self
+                            .drain_out_or_wait_for_reset(&cbw, reset_generation)
+                            .await
+                        else {
+                            continue;
+                        };
+                        self.send_csw(cbw.tag, residue, CSW_STATUS_FAILED).await;
+                    }
                     continue;
                 }
 
                 match cbw.opcode() {
                     SCSI_INQUIRY => {
-                        let resp = build_inquiry_response();
-                        let len = (cbw.data_transfer_len as usize).min(resp.len());
-                        let _ = self.write_bulk_all(&resp[..len]).await;
-                        self.send_csw(
-                            cbw.tag,
-                            cbw.data_transfer_len.saturating_sub(len as u32),
-                            CSW_STATUS_PASSED,
-                        )
-                        .await;
+                        let evpd = (cbw.cb[1] & 0x01) != 0;
+                        let alloc_len = if cbw.cb[4] > 0 {
+                            (cbw.data_transfer_len as usize).min(cbw.cb[4] as usize)
+                        } else {
+                            cbw.data_transfer_len as usize
+                        };
+                        if evpd {
+                            if cbw.cb[2] == 0x00 {
+                                // Supported VPD Pages (only page 0x00)
+                                let vpd = [0x00u8, 0x00, 0x00, 0x01, 0x00];
+                                let len = alloc_len.min(vpd.len());
+                                let _ = self.write_bulk_all(&vpd[..len]).await;
+                                self.finish_data_in(&cbw, len as u32, CSW_STATUS_PASSED)
+                                    .await;
+                            } else {
+                                self.sense = (0x05, 0x24, 0x00); // Illegal Request - Invalid Field in CDB
+                                self.finish_data_in(&cbw, 0, CSW_STATUS_FAILED).await;
+                            }
+                        } else {
+                            let resp = build_inquiry_response();
+                            let len = alloc_len.min(resp.len());
+                            let _ = self.write_bulk_all(&resp[..len]).await;
+                            self.finish_data_in(&cbw, len as u32, CSW_STATUS_PASSED)
+                                .await;
+                        }
                     }
                     SCSI_REQUEST_SENSE => {
                         let (sk, asc, ascq) = self.sense;
@@ -397,12 +436,8 @@ mod xtensa_impl {
                         let resp = build_request_sense(sk, asc, ascq);
                         let len = (cbw.data_transfer_len as usize).min(resp.len());
                         let _ = self.write_bulk_all(&resp[..len]).await;
-                        self.send_csw(
-                            cbw.tag,
-                            cbw.data_transfer_len.saturating_sub(len as u32),
-                            CSW_STATUS_PASSED,
-                        )
-                        .await;
+                        self.finish_data_in(&cbw, len as u32, CSW_STATUS_PASSED)
+                            .await;
                     }
                     SCSI_TEST_UNIT_READY => {
                         if !mounted || self.cached_blocks == 0 {
@@ -416,7 +451,9 @@ mod xtensa_impl {
                             self.send_csw(cbw.tag, 0, CSW_STATUS_PASSED).await;
                         }
                     }
-                    SCSI_PREVENT_ALLOW_MEDIUM_REMOVAL | SCSI_SYNCHRONIZE_CACHE_10 => {
+                    SCSI_PREVENT_ALLOW_MEDIUM_REMOVAL
+                    | SCSI_SYNCHRONIZE_CACHE_10
+                    | SCSI_VERIFY_10 => {
                         self.send_csw(cbw.tag, 0, CSW_STATUS_PASSED).await;
                     }
                     SCSI_START_STOP_UNIT => {
@@ -433,64 +470,45 @@ mod xtensa_impl {
                         let resp = [0x03u8, 0x00, 0x00, 0x00];
                         let len = (cbw.data_transfer_len as usize).min(resp.len());
                         let _ = self.write_bulk_all(&resp[..len]).await;
-                        self.send_csw(
-                            cbw.tag,
-                            cbw.data_transfer_len.saturating_sub(len as u32),
-                            CSW_STATUS_PASSED,
-                        )
-                        .await;
+                        self.finish_data_in(&cbw, len as u32, CSW_STATUS_PASSED)
+                            .await;
                     }
                     SCSI_MODE_SENSE_10 => {
                         let resp = [0x00u8, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
                         let len = (cbw.data_transfer_len as usize).min(resp.len());
                         let _ = self.write_bulk_all(&resp[..len]).await;
-                        self.send_csw(
-                            cbw.tag,
-                            cbw.data_transfer_len.saturating_sub(len as u32),
-                            CSW_STATUS_PASSED,
-                        )
-                        .await;
+                        self.finish_data_in(&cbw, len as u32, CSW_STATUS_PASSED)
+                            .await;
                     }
                     SCSI_READ_FORMAT_CAPACITIES => {
                         if !mounted || self.cached_blocks == 0 {
                             self.sense = (0x02, 0x3A, 0x00);
-                            self.send_csw(cbw.tag, cbw.data_transfer_len, CSW_STATUS_FAILED)
-                                .await;
+                            self.finish_data_in(&cbw, 0, CSW_STATUS_FAILED).await;
                         } else {
                             let resp = build_read_format_capacities(self.cached_blocks);
                             let len = (cbw.data_transfer_len as usize).min(resp.len());
                             let _ = self.write_bulk_all(&resp[..len]).await;
-                            self.send_csw(
-                                cbw.tag,
-                                cbw.data_transfer_len.saturating_sub(len as u32),
-                                CSW_STATUS_PASSED,
-                            )
-                            .await;
+                            self.finish_data_in(&cbw, len as u32, CSW_STATUS_PASSED)
+                                .await;
                         }
                     }
                     SCSI_READ_CAPACITY_10 => {
                         if !mounted || self.cached_blocks == 0 {
                             self.sense = (0x02, 0x3A, 0x00);
-                            self.send_csw(cbw.tag, cbw.data_transfer_len, CSW_STATUS_FAILED)
-                                .await;
+                            self.finish_data_in(&cbw, 0, CSW_STATUS_FAILED).await;
                         } else {
                             let resp = build_read_capacity_10(self.cached_blocks);
                             let len = (cbw.data_transfer_len as usize).min(resp.len());
                             let _ = self.write_bulk_all(&resp[..len]).await;
-                            self.send_csw(
-                                cbw.tag,
-                                cbw.data_transfer_len.saturating_sub(len as u32),
-                                CSW_STATUS_PASSED,
-                            )
-                            .await;
+                            self.finish_data_in(&cbw, len as u32, CSW_STATUS_PASSED)
+                                .await;
                         }
                     }
                     SCSI_READ_10 => {
                         let (lba, blocks) = cbw.rw10_params();
                         if !mounted || self.cached_blocks == 0 {
                             self.sense = (0x02, 0x3A, 0x00);
-                            self.send_csw(cbw.tag, cbw.data_transfer_len, CSW_STATUS_FAILED)
-                                .await;
+                            self.finish_data_in(&cbw, 0, CSW_STATUS_FAILED).await;
                             continue;
                         }
                         let expected_bytes = (blocks as u32).saturating_mul(SECTOR_SIZE);
@@ -499,8 +517,7 @@ mod xtensa_impl {
                             || cbw.data_transfer_len < expected_bytes
                         {
                             self.sense = (0x05, 0x21, 0x00); // Illegal Request - LBA Out of Range
-                            self.send_csw(cbw.tag, cbw.data_transfer_len, CSW_STATUS_FAILED)
-                                .await;
+                            self.finish_data_in(&cbw, 0, CSW_STATUS_FAILED).await;
                             continue;
                         }
                         let mut ok = true;
@@ -519,10 +536,9 @@ mod xtensa_impl {
                             sent_bytes = sent_bytes.saturating_add(SECTOR_SIZE);
                             USB_MSC_READ_SECTORS.fetch_add(1, Ordering::Relaxed);
                         }
-                        let residue = cbw.data_transfer_len.saturating_sub(sent_bytes);
-                        self.send_csw(
-                            cbw.tag,
-                            residue,
+                        self.finish_data_in(
+                            &cbw,
+                            sent_bytes,
                             if ok { CSW_STATUS_PASSED } else { CSW_STATUS_FAILED },
                         )
                         .await;
@@ -603,13 +619,17 @@ mod xtensa_impl {
                     }
                     _ => {
                         self.sense = (0x05, 0x20, 0x00); // Illegal Request - Invalid Opcode
-                        let Some(residue) = self
-                            .drain_out_or_wait_for_reset(&cbw, reset_generation)
-                            .await
-                        else {
-                            continue;
-                        };
-                        self.send_csw(cbw.tag, residue, CSW_STATUS_FAILED).await;
+                        if (cbw.flags & 0x80) != 0 {
+                            self.finish_data_in(&cbw, 0, CSW_STATUS_FAILED).await;
+                        } else {
+                            let Some(residue) = self
+                                .drain_out_or_wait_for_reset(&cbw, reset_generation)
+                                .await
+                            else {
+                                continue;
+                            };
+                            self.send_csw(cbw.tag, residue, CSW_STATUS_FAILED).await;
+                        }
                     }
                 }
             }
@@ -651,5 +671,29 @@ mod tests {
         let cap = build_read_capacity_10(62_333_952);
         assert_eq!(u32::from_be_bytes([cap[0], cap[1], cap[2], cap[3]]), 62_333_951);
         assert_eq!(u32::from_be_bytes([cap[4], cap[5], cap[6], cap[7]]), 512);
+    }
+
+    #[test]
+    fn bot_data_in_zlp_and_scsi_responses() {
+        // Failed Data-In (sent 0 of 252) must send ZLP before CSW
+        assert!(needs_data_in_zlp(252, 0x80, 0));
+        // Exact 64B multiple shorter than expected must send ZLP
+        assert!(needs_data_in_zlp(512, 0x80, 64));
+        // Short packet (< 64B, not multiple of 64) already terminates URB
+        assert!(!needs_data_in_zlp(252, 0x80, 12));
+        // Exact full transfer needs no ZLP
+        assert!(!needs_data_in_zlp(512, 0x80, 512));
+        // Data-Out never sends Bulk IN ZLP
+        assert!(!needs_data_in_zlp(512, 0x00, 0));
+
+        let inq = build_inquiry_response();
+        assert_eq!(inq.len(), 36);
+        assert_eq!(inq[1], 0x80); // Removable media
+
+        let fmt = build_read_format_capacities(1024);
+        assert_eq!(fmt.len(), 12);
+        assert_eq!(u32::from_be_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]), 1024);
+        assert_eq!(fmt[8], 0x02);
+        assert_eq!(&fmt[9..12], &[0x00, 0x02, 0x00]); // 512B block size
     }
 }

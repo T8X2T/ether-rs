@@ -184,6 +184,7 @@ pub trait DisplayPort:
 
     fn begin_strip(&mut self, y: u16, bg: Rgb565);
     async fn flush_strip(&mut self) -> Result<(), ()>;
+    #[allow(dead_code)]
     async fn init(&mut self);
     async fn set_rotation(&mut self, rotation: ScreenRotation);
     fn set_brightness(&mut self, brightness: DisplayBrightness);
