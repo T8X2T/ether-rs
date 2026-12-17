@@ -9,7 +9,10 @@ use crate::{
         bus::{SPI_TRANSACTION_GATE, set_spi_freq_khz},
         display::DisplayBrightness,
     },
-    modules::usb::msc::{reset_usb_msc_configured, wait_usb_msc_configured},
+    modules::usb::msc::{
+        MSC_BATCH_BLOCKS, MscPerfSnapshot, msc_perf_snapshot, reset_msc_perf,
+        reset_usb_msc_configured, wait_usb_msc_configured,
+    },
     modules::usb_hid::{UsbMscOnlyDevice, init_usb_msc_only},
     storage::flipper_fs::StorageManager,
 };
@@ -27,11 +30,15 @@ use crate::{
         set_active_keymap,
     },
 };
+#[cfg(feature = "has-sd")]
+use core::fmt::Write as _;
 use core::sync::atomic::Ordering;
 use embassy_futures::{
     join::join3,
     select::{Either, select},
 };
+#[cfg(feature = "has-sd")]
+use embassy_time::Instant;
 use embassy_time::{Duration, Timer};
 use embassy_usb::class::hid::HidWriter;
 use embassy_usb::driver::EndpointError;
@@ -46,15 +53,29 @@ use embedded_graphics::{
     primitives::{PrimitiveStyle, PrimitiveStyleBuilder, Rectangle, RoundedRectangle},
     text::Text,
 };
+#[cfg(feature = "has-sd")]
+use embedded_sdmmc::Block;
 use esp_hal::otg_fs::asynch::Driver as OtgDriver;
+#[cfg(feature = "has-sd")]
+use heapless::String;
 use heapless::Vec;
-
-/// Dedicated SD SPI clock for maximum-speed Boot-Time USB Storage Mode (20 MHz).
 #[cfg(feature = "has-sd")]
-pub const DEDICATED_MSC_SD_KHZ: u32 = 20_000;
+use static_cell::StaticCell;
+
+/// Stable SD SPI clock for Boot-Time USB Storage Mode (16 MHz on T-Embed shared SPI2 bus).
+#[cfg(feature = "has-sd")]
+pub const DEDICATED_MSC_SD_KHZ: u32 = 16_000;
 
 #[cfg(feature = "has-sd")]
-async fn draw_usb_storage_screen(display: &mut DisplayDriver, connected: bool) {
+static MSC_BATCH_BUF: StaticCell<[Block; MSC_BATCH_BLOCKS]> = StaticCell::new();
+
+#[cfg(feature = "has-sd")]
+async fn draw_usb_storage_screen(
+    display: &mut DisplayDriver,
+    connected: bool,
+    sd_khz: u32,
+    perf: Option<MscPerfSnapshot>,
+) {
     let bg = Rgb565::new(2, 4, 6);
     let body_fill = Rgb565::new(6, 12, 16);
     let border = Rgb565::new(0, 48, 28);
@@ -65,13 +86,26 @@ async fn draw_usb_storage_screen(display: &mut DisplayDriver, connected: bool) {
     };
     let text_pri = MonoTextStyle::new(&FONT_9X15_BOLD, Rgb565::WHITE);
     let text_sub = MonoTextStyle::new(&FONT_6X10, tip_color);
+    let text_dim = MonoTextStyle::new(&FONT_6X10, Rgb565::new(18, 40, 22));
     let text_exit = MonoTextStyle::new(&FONT_6X10, Rgb565::BLACK);
+
+    let mut clk_label: String<16> = String::new();
+    let _ = write!(clk_label, "SD {}MHz", sd_khz / 1000);
+
+    let mut perf_line: String<52> = String::new();
+    if let Some(p) = perf {
+        let _ = write!(
+            perf_line,
+            "cmd={} sd={} usb={} e={} r={}",
+            p.avg_cmd_us, p.avg_sd_us, p.avg_usb_us, p.errs, p.retries
+        );
+    }
 
     let mut y = 0u16;
     while y < SCREEN_HEIGHT {
         display.begin_strip(y, bg);
 
-        // Top bar: EXIT button + title
+        // Top bar: EXIT button + title + SD clock
         let _ = RoundedRectangle::with_equal_corners(
             Rectangle::new(Point::new(8, 6), Size::new(54, 20)),
             Size::new(4, 4),
@@ -79,11 +113,12 @@ async fn draw_usb_storage_screen(display: &mut DisplayDriver, connected: bool) {
         .into_styled(PrimitiveStyle::with_fill(Rgb565::new(28, 36, 4)))
         .draw(display);
         let _ = Text::new("EXIT", Point::new(22, 19), text_exit).draw(display);
-        let _ = Text::new("USB STORAGE", Point::new(112, 20), text_pri).draw(display);
+        let _ = Text::new("USB STORAGE", Point::new(98, 20), text_pri).draw(display);
+        let _ = Text::new(&clk_label, Point::new(252, 19), text_dim).draw(display);
 
         // Center: USB Flash Drive body
         let _ = RoundedRectangle::with_equal_corners(
-            Rectangle::new(Point::new(92, 54), Size::new(104, 56)),
+            Rectangle::new(Point::new(92, 48), Size::new(104, 54)),
             Size::new(8, 8),
         )
         .into_styled(
@@ -94,28 +129,33 @@ async fn draw_usb_storage_screen(display: &mut DisplayDriver, connected: bool) {
                 .build(),
         )
         .draw(display);
-        let _ = Rectangle::new(Point::new(108, 76), Size::new(52, 12))
+        let _ = Rectangle::new(Point::new(108, 69), Size::new(52, 12))
             .into_styled(PrimitiveStyle::with_fill(border))
             .draw(display);
 
         // USB Flash Drive connector tip (RED = disconnected, GREEN = connected)
-        let _ = Rectangle::new(Point::new(196, 64), Size::new(34, 36))
+        let _ = Rectangle::new(Point::new(196, 58), Size::new(34, 34))
             .into_styled(PrimitiveStyle::with_fill(tip_color))
             .draw(display);
-        let _ = Rectangle::new(Point::new(208, 72), Size::new(12, 6))
+        let _ = Rectangle::new(Point::new(208, 65), Size::new(12, 6))
             .into_styled(PrimitiveStyle::with_fill(bg))
             .draw(display);
-        let _ = Rectangle::new(Point::new(208, 86), Size::new(12, 6))
+        let _ = Rectangle::new(Point::new(208, 79), Size::new(12, 6))
             .into_styled(PrimitiveStyle::with_fill(bg))
             .draw(display);
 
         // Status line
         let (status, status_x) = if connected {
-            ("CONNECTED  (PRESS BACK/OK TO EXIT)", 58)
+            ("CONNECTED  (BACK/OK TO EXIT)", 74)
         } else {
-            ("DISCONNECTED  (PRESS BACK/OK TO EXIT)", 49)
+            ("DISCONNECTED  (BACK/OK TO EXIT)", 65)
         };
-        let _ = Text::new(status, Point::new(status_x, 144), text_sub).draw(display);
+        let _ = Text::new(status, Point::new(status_x, 128), text_sub).draw(display);
+
+        // Idle-only timing diagnostic line (populated only after >500ms idle with >=1 read)
+        if !perf_line.is_empty() {
+            let _ = Text::new(&perf_line, Point::new(8, 154), text_dim).draw(display);
+        }
 
         let _ = display.flush_strip().await;
         y += STRIP_HEIGHT;
@@ -124,9 +164,9 @@ async fn draw_usb_storage_screen(display: &mut DisplayDriver, connected: bool) {
 
 /// Dedicated, maximum-speed Boot-Time USB Storage Mode.
 ///
-/// Runs ONLY Display, Exit button watcher, direct 20 MHz SPI SD access, and pure USB-OTG MSC.
-/// Pressing Back or Encoder click tears down USB-OTG, sets `SKIP_MSC_ONCE` in RTC memory, and
-/// soft-reboots into the normal Main Menu with hardware USB-Serial/JTAG active.
+/// Runs ONLY Display, Exit button watcher, direct multi-block (`CMD18`/`CMD25`) SPI SD access,
+/// and pure USB-OTG MSC. Pressing Back or Encoder click tears down USB-OTG, sets `SKIP_MSC_ONCE`
+/// in RTC memory, and soft-reboots into the normal Main Menu with hardware USB-Serial/JTAG active.
 #[cfg(feature = "has-sd")]
 pub async fn run_dedicated_usb_storage_mode(
     display_dev: DisplayDevice,
@@ -137,10 +177,8 @@ pub async fn run_dedicated_usb_storage_mode(
 ) -> ! {
     let mut display = DisplayDriver::new(display_dev, strip_buf);
     display.init().await;
-    draw_usb_storage_screen(&mut display, false).await;
-    display.set_brightness(DisplayBrightness::Pct80);
 
-    // Initialize SD card directly at 400 kHz, then switch to 20 MHz (fallback to board data_khz).
+    // Initialize SD card directly at 400 kHz, then switch to 16 MHz (fallback to board data_khz).
     let spi_bus = sd_dev.spi_bus;
     let init_khz = sd_dev.spi_profile.init_khz;
     let fallback_khz = sd_dev.spi_profile.data_khz;
@@ -168,10 +206,14 @@ pub async fn run_dedicated_usb_storage_mode(
         }
     }
 
+    draw_usb_storage_screen(&mut display, false, active_data_khz, None).await;
+    display.set_brightness(DisplayBrightness::Pct80);
+
     USB_MSC_READ_SECTORS.store(0, Ordering::Relaxed);
     USB_MSC_WRITE_SECTORS.store(0, Ordering::Relaxed);
     USB_MSC_ACTIVE.store(true, Ordering::Release);
     reset_usb_msc_configured();
+    reset_msc_perf();
 
     // Ensure any held button on power-on is released before arming EXIT.
     Timer::after(Duration::from_millis(50)).await;
@@ -187,6 +229,7 @@ pub async fn run_dedicated_usb_storage_mode(
         mut msc,
     } = init_usb_msc_only(usb_res);
     msc.set_initial_blocks(initial_blocks);
+    let batch_buf = MSC_BATCH_BUF.init_with(|| core::array::from_fn(|_| Block::new()));
 
     let exit_fut = async {
         loop {
@@ -201,18 +244,48 @@ pub async fn run_dedicated_usb_storage_mode(
     {
         let ui_watcher = async {
             let mut last_connected = false;
+            let mut last_drawn_cmds = 0u32;
             loop {
-                let connected = wait_usb_msc_configured().await;
-                if connected != last_connected {
-                    last_connected = connected;
-                    draw_usb_storage_screen(&mut display, connected).await;
+                match select(
+                    wait_usb_msc_configured(),
+                    Timer::after(Duration::from_millis(550)),
+                )
+                .await
+                {
+                    Either::First(connected) => {
+                        if connected != last_connected {
+                            last_connected = connected;
+                            let snap = msc_perf_snapshot();
+                            let perf = (snap.cmds > 0).then_some(snap);
+                            draw_usb_storage_screen(&mut display, connected, active_data_khz, perf)
+                                .await;
+                            last_drawn_cmds = snap.cmds;
+                        }
+                    }
+                    Either::Second(()) => {
+                        let snap = msc_perf_snapshot();
+                        let now_ms = Instant::now().as_millis() as u32;
+                        if snap.cmds > 0
+                            && snap.cmds != last_drawn_cmds
+                            && now_ms.wrapping_sub(snap.last_activity_ms) >= 500
+                        {
+                            draw_usb_storage_screen(
+                                &mut display,
+                                last_connected,
+                                active_data_khz,
+                                Some(snap),
+                            )
+                            .await;
+                            last_drawn_cmds = snap.cmds;
+                        }
+                    }
                 }
             }
         };
 
         let usb_work = join3(
             device.run(),
-            msc.run_direct(&mut storage, spi_bus, init_khz, active_data_khz),
+            msc.run_direct(&mut storage, spi_bus, init_khz, active_data_khz, batch_buf),
             ui_watcher,
         );
         let _ = select(usb_work, exit_fut).await;

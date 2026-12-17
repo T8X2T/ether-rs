@@ -1459,6 +1459,17 @@ impl StorageManager {
             .map_err(SdmmcError::DeviceError)
     }
 
+    /// Reads multiple contiguous 512-byte sectors starting at `start_lba` using `CMD18` when `blocks.len() > 1`.
+    pub fn read_raw_sectors(
+        &mut self,
+        start_lba: u32,
+        blocks: &mut [Block],
+    ) -> Result<(), StorageError> {
+        self.vol_mgr
+            .device(|d| d.read(blocks, BlockIdx(start_lba)))
+            .map_err(SdmmcError::DeviceError)
+    }
+
     /// Writes one raw 512-byte sector at `lba` directly to the SD card (used by USB MSC).
     pub fn write_raw_sector(&mut self, lba: u32, data: &[u8; 512]) -> Result<(), StorageError> {
         self.vol_mgr
@@ -1468,6 +1479,17 @@ impl StorageManager {
                 d.write(core::slice::from_ref(&blk), BlockIdx(lba))?;
                 Ok(())
             })
+            .map_err(SdmmcError::DeviceError)
+    }
+
+    /// Writes multiple contiguous 512-byte sectors starting at `start_lba` using `CMD25` when `blocks.len() > 1`.
+    pub fn write_raw_sectors(
+        &mut self,
+        start_lba: u32,
+        blocks: &[Block],
+    ) -> Result<(), StorageError> {
+        self.vol_mgr
+            .device(|d| d.write(blocks, BlockIdx(start_lba)))
             .map_err(SdmmcError::DeviceError)
     }
 

@@ -154,7 +154,9 @@ mod xtensa_impl {
     use core::mem::MaybeUninit;
     use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
-    use embassy_time::Duration;
+    use embassy_time::{Duration, Instant};
+    #[cfg(feature = "has-sd")]
+    use embedded_sdmmc::Block;
     use embassy_usb::{
         Builder, Handler,
         control::{InResponse, OutResponse, Recipient, Request, RequestType},
@@ -165,11 +167,56 @@ mod xtensa_impl {
     const MSC_REQ_GET_MAX_LUN: u8 = 0xFE;
     const MSC_REQ_BOMSR: u8 = 0xFF;
     const OUT_TRANSFER_TIMEOUT: Duration = Duration::from_secs(5);
+    #[cfg(feature = "has-sd")]
+    pub const MSC_BATCH_BLOCKS: usize = 8;
 
     static BOT_RESET_GENERATION: AtomicU32 = AtomicU32::new(0);
     static BOT_RESET_SIGNAL: Signal<CriticalSectionRawMutex, u32> = Signal::new();
     static USB_MSC_CONFIGURED: AtomicBool = AtomicBool::new(false);
     static USB_MSC_CONFIGURED_SIG: Signal<CriticalSectionRawMutex, bool> = Signal::new();
+
+    static MSC_READ_CMDS: AtomicU32 = AtomicU32::new(0);
+    static MSC_READ_CMD_US: AtomicU32 = AtomicU32::new(0);
+    static MSC_READ_SD_US: AtomicU32 = AtomicU32::new(0);
+    static MSC_READ_USB_US: AtomicU32 = AtomicU32::new(0);
+    static MSC_ERR_COUNT: AtomicU32 = AtomicU32::new(0);
+    static MSC_RETRY_COUNT: AtomicU32 = AtomicU32::new(0);
+    static MSC_LAST_ACTIVITY_MS: AtomicU32 = AtomicU32::new(0);
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct MscPerfSnapshot {
+        pub cmds: u32,
+        pub avg_cmd_us: u32,
+        pub avg_sd_us: u32,
+        pub avg_usb_us: u32,
+        pub errs: u32,
+        pub retries: u32,
+        pub last_activity_ms: u32,
+    }
+
+    pub fn reset_msc_perf() {
+        MSC_READ_CMDS.store(0, Ordering::Relaxed);
+        MSC_READ_CMD_US.store(0, Ordering::Relaxed);
+        MSC_READ_SD_US.store(0, Ordering::Relaxed);
+        MSC_READ_USB_US.store(0, Ordering::Relaxed);
+        MSC_ERR_COUNT.store(0, Ordering::Relaxed);
+        MSC_RETRY_COUNT.store(0, Ordering::Relaxed);
+        MSC_LAST_ACTIVITY_MS.store(0, Ordering::Relaxed);
+    }
+
+    pub fn msc_perf_snapshot() -> MscPerfSnapshot {
+        let cmds = MSC_READ_CMDS.load(Ordering::Relaxed);
+        let denom = cmds.max(1);
+        MscPerfSnapshot {
+            cmds,
+            avg_cmd_us: MSC_READ_CMD_US.load(Ordering::Relaxed) / denom,
+            avg_sd_us: MSC_READ_SD_US.load(Ordering::Relaxed) / denom,
+            avg_usb_us: MSC_READ_USB_US.load(Ordering::Relaxed) / denom,
+            errs: MSC_ERR_COUNT.load(Ordering::Relaxed),
+            retries: MSC_RETRY_COUNT.load(Ordering::Relaxed),
+            last_activity_ms: MSC_LAST_ACTIVITY_MS.load(Ordering::Relaxed),
+        }
+    }
 
     pub fn reset_usb_msc_configured() {
         USB_MSC_CONFIGURED.store(false, Ordering::Release);
@@ -188,6 +235,7 @@ mod xtensa_impl {
             spi_bus: &'static SharedSpiBus,
             init_khz: u32,
             data_khz: u32,
+            batch: &'a mut [Block; MSC_BATCH_BLOCKS],
         },
         #[cfg(not(feature = "has-sd"))]
         _Phantom(core::marker::PhantomData<&'a ()>),
@@ -203,6 +251,7 @@ mod xtensa_impl {
                     spi_bus,
                     init_khz,
                     data_khz,
+                    ..
                 } => {
                     let _gate = SPI_TRANSACTION_GATE.lock().await;
                     let mut blocks = if set_spi_freq_khz(spi_bus, *data_khz).await.is_ok() {
@@ -211,6 +260,7 @@ mod xtensa_impl {
                         0
                     };
                     if blocks == 0 {
+                        MSC_RETRY_COUNT.fetch_add(1, Ordering::Relaxed);
                         storage.mark_uninit();
                         if set_spi_freq_khz(spi_bus, *init_khz).await.is_ok() {
                             blocks = storage.block_count().unwrap_or(0);
@@ -232,6 +282,7 @@ mod xtensa_impl {
                     spi_bus,
                     init_khz,
                     data_khz,
+                    ..
                 } => {
                     let _gate = SPI_TRANSACTION_GATE.lock().await;
                     if set_spi_freq_khz(spi_bus, *data_khz).await.is_ok()
@@ -239,12 +290,17 @@ mod xtensa_impl {
                     {
                         return true;
                     }
+                    MSC_RETRY_COUNT.fetch_add(1, Ordering::Relaxed);
                     storage.mark_uninit();
                     if set_spi_freq_khz(spi_bus, *init_khz).await.is_ok() {
                         let _ = storage.block_count();
                     }
-                    set_spi_freq_khz(spi_bus, *data_khz).await.is_ok()
-                        && storage.read_raw_sector(lba, out).is_ok()
+                    let ok = set_spi_freq_khz(spi_bus, *data_khz).await.is_ok()
+                        && storage.read_raw_sector(lba, out).is_ok();
+                    if !ok {
+                        MSC_ERR_COUNT.fetch_add(1, Ordering::Relaxed);
+                    }
+                    ok
                 }
                 #[cfg(not(feature = "has-sd"))]
                 Self::_Phantom(_) => false,
@@ -260,6 +316,7 @@ mod xtensa_impl {
                     spi_bus,
                     init_khz,
                     data_khz,
+                    ..
                 } => {
                     let _gate = SPI_TRANSACTION_GATE.lock().await;
                     if set_spi_freq_khz(spi_bus, *data_khz).await.is_ok()
@@ -267,12 +324,17 @@ mod xtensa_impl {
                     {
                         return true;
                     }
+                    MSC_RETRY_COUNT.fetch_add(1, Ordering::Relaxed);
                     storage.mark_uninit();
                     if set_spi_freq_khz(spi_bus, *init_khz).await.is_ok() {
                         let _ = storage.block_count();
                     }
-                    set_spi_freq_khz(spi_bus, *data_khz).await.is_ok()
-                        && storage.write_raw_sector(lba, data).is_ok()
+                    let ok = set_spi_freq_khz(spi_bus, *data_khz).await.is_ok()
+                        && storage.write_raw_sector(lba, data).is_ok();
+                    if !ok {
+                        MSC_ERR_COUNT.fetch_add(1, Ordering::Relaxed);
+                    }
+                    ok
                 }
                 #[cfg(not(feature = "has-sd"))]
                 Self::_Phantom(_) => false,
@@ -484,7 +546,8 @@ mod xtensa_impl {
             self.run_with_backend(MscBackend::Rpc).await
         }
 
-        /// Runs the Bulk-Only Transport SCSI command loop with direct SPI SD card access (zero RPC).
+        /// Runs the Bulk-Only Transport SCSI command loop with direct SPI SD card access (zero RPC,
+        /// multi-block `CMD18`/`CMD25` batching using caller-supplied static buffer).
         #[cfg(feature = "has-sd")]
         pub async fn run_direct(
             &mut self,
@@ -492,12 +555,14 @@ mod xtensa_impl {
             spi_bus: &'static SharedSpiBus,
             init_khz: u32,
             data_khz: u32,
+            batch: &mut [Block; MSC_BATCH_BLOCKS],
         ) -> ! {
             self.run_with_backend(MscBackend::Direct {
                 storage,
                 spi_bus,
                 init_khz,
                 data_khz,
+                batch,
             })
             .await
         }
@@ -653,9 +718,11 @@ mod xtensa_impl {
                         }
                     }
                     SCSI_READ_10 => {
+                        let cmd_t0 = Instant::now();
                         let (lba, blocks) = cbw.rw10_params();
                         if !mounted || self.cached_blocks == 0 {
                             self.sense = (0x02, 0x3A, 0x00);
+                            MSC_ERR_COUNT.fetch_add(1, Ordering::Relaxed);
                             self.finish_data_in(&cbw, 0, CSW_STATUS_FAILED).await;
                             continue;
                         }
@@ -665,36 +732,126 @@ mod xtensa_impl {
                             || cbw.data_transfer_len < expected_bytes
                         {
                             self.sense = (0x05, 0x21, 0x00); // Illegal Request - LBA Out of Range
+                            MSC_ERR_COUNT.fetch_add(1, Ordering::Relaxed);
                             self.finish_data_in(&cbw, 0, CSW_STATUS_FAILED).await;
                             continue;
                         }
                         let mut ok = true;
                         let mut sent_bytes: u32 = 0;
                         let mut ep_err = false;
-                        for b in 0..blocks {
-                            let cur_lba = lba + b as u32;
-                            if !backend.read_sector(cur_lba, &mut sector).await {
-                                ok = false;
-                                self.sense = (0x03, 0x11, 0x00); // Medium Error - Unrecovered Read
-                                break;
+                        let mut sd_us_total: u32 = 0;
+                        let mut usb_us_total: u32 = 0;
+
+                        match &mut backend {
+                            #[cfg(feature = "has-sd")]
+                            MscBackend::Direct {
+                                storage,
+                                spi_bus,
+                                init_khz,
+                                data_khz,
+                                batch,
+                            } => {
+                                let mut done = 0usize;
+                                let total = blocks as usize;
+                                while done < total {
+                                    let chunk = (total - done).min(batch.len());
+                                    let cur_lba = lba + done as u32;
+                                    let sd_t0 = Instant::now();
+                                    let read_ok = {
+                                        let _gate = SPI_TRANSACTION_GATE.lock().await;
+                                        if set_spi_freq_khz(spi_bus, *data_khz).await.is_ok()
+                                            && storage
+                                                .read_raw_sectors(cur_lba, &mut batch[..chunk])
+                                                .is_ok()
+                                        {
+                                            true
+                                        } else {
+                                            MSC_RETRY_COUNT.fetch_add(1, Ordering::Relaxed);
+                                            storage.mark_uninit();
+                                            if set_spi_freq_khz(spi_bus, *init_khz).await.is_ok() {
+                                                let _ = storage.block_count();
+                                            }
+                                            set_spi_freq_khz(spi_bus, *data_khz).await.is_ok()
+                                                && storage
+                                                    .read_raw_sectors(cur_lba, &mut batch[..chunk])
+                                                    .is_ok()
+                                        }
+                                    };
+                                    sd_us_total = sd_us_total
+                                        .saturating_add(sd_t0.elapsed().as_micros() as u32);
+                                    if !read_ok {
+                                        ok = false;
+                                        MSC_ERR_COUNT.fetch_add(1, Ordering::Relaxed);
+                                        self.sense = (0x03, 0x11, 0x00); // Medium Error
+                                        break;
+                                    }
+                                    let usb_t0 = Instant::now();
+                                    for blk in &batch[..chunk] {
+                                        if !self.write_bulk_all(&blk.contents).await {
+                                            ok = false;
+                                            ep_err = true;
+                                            break;
+                                        }
+                                        sent_bytes = sent_bytes.saturating_add(SECTOR_SIZE);
+                                    }
+                                    usb_us_total = usb_us_total
+                                        .saturating_add(usb_t0.elapsed().as_micros() as u32);
+                                    if ep_err {
+                                        break;
+                                    }
+                                    done += chunk;
+                                    USB_MSC_READ_SECTORS
+                                        .fetch_add(chunk as u32, Ordering::Relaxed);
+                                    embassy_futures::yield_now().await;
+                                }
                             }
-                            if !self.write_bulk_all(&sector).await {
-                                ok = false;
-                                ep_err = true;
-                                break;
+                            _ => {
+                                for b in 0..blocks {
+                                    let cur_lba = lba + b as u32;
+                                    let sd_t0 = Instant::now();
+                                    let read_ok = backend.read_sector(cur_lba, &mut sector).await;
+                                    sd_us_total = sd_us_total
+                                        .saturating_add(sd_t0.elapsed().as_micros() as u32);
+                                    if !read_ok {
+                                        ok = false;
+                                        self.sense = (0x03, 0x11, 0x00);
+                                        break;
+                                    }
+                                    let usb_t0 = Instant::now();
+                                    if !self.write_bulk_all(&sector).await {
+                                        ok = false;
+                                        ep_err = true;
+                                        break;
+                                    }
+                                    usb_us_total = usb_us_total
+                                        .saturating_add(usb_t0.elapsed().as_micros() as u32);
+                                    sent_bytes = sent_bytes.saturating_add(SECTOR_SIZE);
+                                    USB_MSC_READ_SECTORS.fetch_add(1, Ordering::Relaxed);
+                                    if (b & 7) == 7 {
+                                        embassy_futures::yield_now().await;
+                                    }
+                                }
                             }
-                            sent_bytes = sent_bytes.saturating_add(SECTOR_SIZE);
-                            USB_MSC_READ_SECTORS.fetch_add(1, Ordering::Relaxed);
-                            embassy_futures::yield_now().await;
                         }
+
                         if !ep_err {
+                            let csw_t0 = Instant::now();
                             self.finish_data_in(
                                 &cbw,
                                 sent_bytes,
                                 if ok { CSW_STATUS_PASSED } else { CSW_STATUS_FAILED },
                             )
                             .await;
+                            usb_us_total =
+                                usb_us_total.saturating_add(csw_t0.elapsed().as_micros() as u32);
                         }
+                        let cmd_us = cmd_t0.elapsed().as_micros() as u32;
+                        MSC_READ_CMDS.fetch_add(1, Ordering::Relaxed);
+                        MSC_READ_CMD_US.fetch_add(cmd_us, Ordering::Relaxed);
+                        MSC_READ_SD_US.fetch_add(sd_us_total, Ordering::Relaxed);
+                        MSC_READ_USB_US.fetch_add(usb_us_total, Ordering::Relaxed);
+                        MSC_LAST_ACTIVITY_MS
+                            .store(Instant::now().as_millis() as u32, Ordering::Relaxed);
                     }
                     SCSI_WRITE_10 => {
                         let (lba, blocks) = cbw.rw10_params();
@@ -735,22 +892,86 @@ mod xtensa_impl {
                         }
                         let mut ok = true;
                         let mut recv_bytes: u32 = 0;
-                        for b in 0..blocks {
-                            let received = self.read_bulk_exact(&mut sector).await;
-                            recv_bytes = recv_bytes.saturating_add(received as u32);
-                            if received != sector.len() {
-                                ok = false;
-                                break;
+                        match &mut backend {
+                            #[cfg(feature = "has-sd")]
+                            MscBackend::Direct {
+                                storage,
+                                spi_bus,
+                                init_khz,
+                                data_khz,
+                                batch,
+                            } => {
+                                let mut done = 0usize;
+                                let total = blocks as usize;
+                                while done < total {
+                                    let chunk = (total - done).min(batch.len());
+                                    for blk in &mut batch[..chunk] {
+                                        let received = self.read_bulk_exact(&mut blk.contents).await;
+                                        recv_bytes = recv_bytes.saturating_add(received as u32);
+                                        if received != blk.contents.len() {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                    if !ok {
+                                        break;
+                                    }
+                                    let cur_lba = lba + done as u32;
+                                    let write_ok = {
+                                        let _gate = SPI_TRANSACTION_GATE.lock().await;
+                                        if set_spi_freq_khz(spi_bus, *data_khz).await.is_ok()
+                                            && storage
+                                                .write_raw_sectors(cur_lba, &batch[..chunk])
+                                                .is_ok()
+                                        {
+                                            true
+                                        } else {
+                                            MSC_RETRY_COUNT.fetch_add(1, Ordering::Relaxed);
+                                            storage.mark_uninit();
+                                            if set_spi_freq_khz(spi_bus, *init_khz).await.is_ok() {
+                                                let _ = storage.block_count();
+                                            }
+                                            set_spi_freq_khz(spi_bus, *data_khz).await.is_ok()
+                                                && storage
+                                                    .write_raw_sectors(cur_lba, &batch[..chunk])
+                                                    .is_ok()
+                                        }
+                                    };
+                                    if !write_ok {
+                                        ok = false;
+                                        MSC_ERR_COUNT.fetch_add(1, Ordering::Relaxed);
+                                        self.sense = (0x03, 0x0C, 0x00); // Medium Error - Write Error
+                                        break;
+                                    }
+                                    done += chunk;
+                                    USB_MSC_WRITE_SECTORS
+                                        .fetch_add(chunk as u32, Ordering::Relaxed);
+                                    embassy_futures::yield_now().await;
+                                }
                             }
-                            let cur_lba = lba + b as u32;
-                            if !backend.write_sector(cur_lba, &sector).await {
-                                ok = false;
-                                self.sense = (0x03, 0x0C, 0x00); // Medium Error - Write Error
-                                break;
+                            _ => {
+                                for b in 0..blocks {
+                                    let received = self.read_bulk_exact(&mut sector).await;
+                                    recv_bytes = recv_bytes.saturating_add(received as u32);
+                                    if received != sector.len() {
+                                        ok = false;
+                                        break;
+                                    }
+                                    let cur_lba = lba + b as u32;
+                                    if !backend.write_sector(cur_lba, &sector).await {
+                                        ok = false;
+                                        self.sense = (0x03, 0x0C, 0x00); // Medium Error - Write Error
+                                        break;
+                                    }
+                                    USB_MSC_WRITE_SECTORS.fetch_add(1, Ordering::Relaxed);
+                                    if (b & 7) == 7 {
+                                        embassy_futures::yield_now().await;
+                                    }
+                                }
                             }
-                            USB_MSC_WRITE_SECTORS.fetch_add(1, Ordering::Relaxed);
-                            embassy_futures::yield_now().await;
                         }
+                        MSC_LAST_ACTIVITY_MS
+                            .store(Instant::now().as_millis() as u32, Ordering::Relaxed);
                         let rem_out = cbw.data_transfer_len.saturating_sub(recv_bytes);
                         let residue = if !ok && rem_out > 0 && (cbw.flags & 0x80) == 0 {
                             if !self.drain_out_bytes(rem_out).await {
