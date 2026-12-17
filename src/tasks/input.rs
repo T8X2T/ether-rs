@@ -19,6 +19,25 @@ use esp_println::println;
 
 #[embassy_executor::task]
 pub async fn input_task(mut enc: EncoderInputs) {
+    // Allow GPIO pull-ups and any held BOOT/encoder key on power-on to settle.
+    if matches!(
+        select(Timer::after(Duration::from_millis(50)), INPUT_STOP.wait()).await,
+        Either::Second(())
+    ) {
+        INPUT_STOPPED.signal(());
+        return;
+    }
+    if enc.key.is_low() {
+        if matches!(
+            select(enc.key.wait_for_high(), INPUT_STOP.wait()).await,
+            Either::Second(())
+        ) {
+            INPUT_STOPPED.signal(());
+            return;
+        }
+        let _ = select(Timer::after(Duration::from_millis(20)), INPUT_STOP.wait()).await;
+    }
+
     let mut board_input = RotaryBoardInput::new(enc.ina.is_high(), enc.inb.is_high());
     let mut reset_tracker = RapidPressTracker::new(5, 1200);
     let mut sel_down_ms: Option<u64> = None;

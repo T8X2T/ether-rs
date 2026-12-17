@@ -22,7 +22,7 @@ use crate::{
         wifi::{attacks::BeaconSpamMode, webui},
     },
     storage::{
-        flipper_fs::{ApConfig, BootApp, DeviceConfig, VIEWER_WINDOW_BYTES},
+        flipper_fs::{ApConfig, DeviceConfig, VIEWER_WINDOW_BYTES},
         sd_browser::{EtherFolder, matches_ext},
     },
     sys::{
@@ -221,41 +221,6 @@ async fn handle_qwerty_submit(purpose: KeyboardPurpose, dash: &mut DashboardStat
             dash.close_qwerty();
         }
     }
-}
-
-fn launch_boot_app(dash: &mut DashboardState, app: BootApp) {
-    match app {
-        BootApp::Menu => {}
-        BootApp::WifiScan => {
-            dash.active_view = ActiveView::WifiScan;
-            dash.active_title = "Wi-Fi Scan";
-            let _ = WIFI_COMMANDS.try_send(WifiCommand::StartScan {
-                hop_all: dash.wifi_hop_all,
-            });
-        }
-        BootApp::SubGhz => {
-            dash.active_view = ActiveView::SubGhzLive;
-            dash.active_title = "Sub-GHz RX";
-            let _ = RF_COMMANDS.try_send(RfCommand::StartRx);
-        }
-        BootApp::Nfc => {
-            dash.active_view = ActiveView::NfcLive;
-            dash.active_title = "NFC Reader";
-            let _ = NFC_COMMANDS.try_send(NfcCommand::StartPoll { dump: false });
-        }
-        BootApp::Ble => {
-            dash.active_view = ActiveView::BleLive { advert_mode: false };
-            dash.active_title = "BLE Scan";
-            let _ = BLE_COMMANDS.try_send(BleCommand::StartScan);
-        }
-        BootApp::Ir => {
-            dash.active_view = ActiveView::IrLive;
-            dash.active_title = "IR Receiver";
-            let _ = IR_COMMANDS.try_send(IrCommand::StartRx);
-        }
-    }
-    dash.dirty_status = true;
-    dash.dirty_body = true;
 }
 
 async fn handle_navigation(direction: NavigationDirection, count: u8, dash: &mut DashboardState) {
@@ -1847,9 +1812,14 @@ pub async fn ui_task(
             let _ = WIFI_COMMANDS.try_send(WifiCommand::SetHopMode(dash.wifi_hop_all));
             let _ = AUDIO_COMMANDS.try_send(AudioCommand::SetVolume(dash.volume));
             let _ = IR_COMMANDS.try_send(IrCommand::SetPinMode(dash.ir_pin_mode));
-            launch_boot_app(dash, dash.boot_app);
         }
     }
+
+    // Always boot cleanly to the main Home/Dashboard menu.
+    dash.active_view = ActiveView::Menu;
+    dash.active_title = crate::ui::menu::MenuId::Root.title();
+    dash.dirty_status = true;
+    dash.dirty_body = true;
 
     let usb_cfg = crate::sys::usb_config::load_from_flash();
     dash.usb_msc_enabled = usb_cfg.usb_msc_enabled;
@@ -1859,6 +1829,9 @@ pub async fn ui_task(
     display.set_brightness(dash.display_brightness);
     UI_FIRST_FRAME_USB.signal(());
     UI_FIRST_FRAME_EXT.signal(());
+
+    // Discard any stale button/encoder edges captured while hardware was initializing.
+    while INPUT_EVENTS.try_receive().is_ok() {}
 
     let mut last_activity = Instant::now();
     // 0 = active, 1 = dimmed (>=30s), 2 = off (>=60s)
