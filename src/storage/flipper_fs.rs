@@ -1372,6 +1372,287 @@ pub fn is_safe_sd_path(path: &str) -> bool {
         .all(super::sd_browser::is_valid_fat_name)
 }
 
+/// Pure-async, zero-`block_on`, continuous-CS SD card SPI block driver for Dedicated USB Storage Mode.
+///
+/// Uses `embedded_hal_async::spi::SpiDevice::transaction().await` so every SPI DMA transfer yields
+/// cleanly to the Embassy executor (preventing `usb_device.run()` starvation and deadlocks) while
+/// keeping `SD_CS` continuously LOW across each `CMD17`/`CMD24` frame.
+#[cfg(target_arch = "xtensa")]
+pub struct AsyncSdCard {
+    spi: SharedSpiDevice,
+    is_sdhc: bool,
+}
+
+#[cfg(target_arch = "xtensa")]
+impl AsyncSdCard {
+    pub fn new(spi: SharedSpiDevice) -> Self {
+        Self {
+            spi,
+            is_sdhc: true,
+        }
+    }
+
+    async fn send_cmd_r1(&mut self, cmd: u8, arg: u32, crc: u8) -> Result<(u8, [u8; 4]), ()> {
+        let packet = [
+            0x40 | (cmd & 0x3F),
+            (arg >> 24) as u8,
+            (arg >> 16) as u8,
+            (arg >> 8) as u8,
+            arg as u8,
+            crc,
+        ];
+        let mut resp = [0xFFu8; 16];
+        let mut ops = [
+            Operation::Write(&[0xFF]),
+            Operation::Write(&packet),
+            Operation::TransferInPlace(&mut resp),
+            Operation::Write(&[0xFF]),
+        ];
+        self.spi.transaction(&mut ops).await.map_err(|_| ())?;
+        for i in 0..12 {
+            if (resp[i] & 0x80) == 0 {
+                let extra = [resp[i + 1], resp[i + 2], resp[i + 3], resp[i + 4]];
+                return Ok((resp[i], extra));
+            }
+        }
+        Err(())
+    }
+
+    /// Initializes the SD card at `init_khz` (400 kHz), switches SPI2 to `data_khz` (16 MHz),
+    /// and reads total 512-byte sector count from `CMD9` CSD — 100% async, zero `block_on`.
+    pub async fn init_and_query_blocks(
+        &mut self,
+        spi_bus: &'static crate::hal::bus::SharedSpiBus,
+        init_khz: u32,
+        data_khz: u32,
+    ) -> Result<u32, ()> {
+        use crate::hal::bus::{SPI_TRANSACTION_GATE, set_spi_freq_khz};
+        use embassy_time::{Duration, Timer};
+        use embedded_hal_async::spi::SpiBus;
+
+        // 80+ dummy clocks at 400 kHz with all CS lines HIGH to put SD card into SPI mode.
+        {
+            let _gate = SPI_TRANSACTION_GATE.lock().await;
+            set_spi_freq_khz(spi_bus, init_khz).await.map_err(|_| ())?;
+            let mut bus = spi_bus.lock().await;
+            let _ = SpiBus::write(&mut *bus, &[0xFFu8; 12]).await;
+        }
+
+        // CMD0: GO_IDLE_STATE
+        let mut idle_ok = false;
+        for _ in 0..10 {
+            let _gate = SPI_TRANSACTION_GATE.lock().await;
+            let _ = set_spi_freq_khz(spi_bus, init_khz).await;
+            if let Ok((0x01, _)) = self.send_cmd_r1(0, 0, 0x95).await {
+                idle_ok = true;
+                break;
+            }
+            drop(_gate);
+            Timer::after(Duration::from_millis(5)).await;
+        }
+        if !idle_ok {
+            return Err(());
+        }
+
+        // CMD8: SEND_IF_COND
+        let is_v2 = {
+            let _gate = SPI_TRANSACTION_GATE.lock().await;
+            match self.send_cmd_r1(8, 0x0000_01AA, 0x87).await {
+                Ok((0x01, r7)) if r7[2] == 0x01 && r7[3] == 0xAA => true,
+                Ok((0x05, _)) => false,
+                _ => false,
+            }
+        };
+
+        // CMD59: CRC OFF (SPI default; avoids software CRC16 per sector)
+        {
+            let _gate = SPI_TRANSACTION_GATE.lock().await;
+            let _ = self.send_cmd_r1(59, 0, 0x91).await;
+        }
+
+        // ACMD41: SD_SEND_OP_COND
+        let acmd_arg = if is_v2 { 0x4000_0000 } else { 0 };
+        let acmd_crc = if is_v2 { 0x77 } else { 0xE5 };
+        let mut ready = false;
+        for _ in 0..200 {
+            {
+                let _gate = SPI_TRANSACTION_GATE.lock().await;
+                let _ = set_spi_freq_khz(spi_bus, init_khz).await;
+                let _ = self.send_cmd_r1(55, 0, 0x65).await;
+                if let Ok((0x00, _)) = self.send_cmd_r1(41, acmd_arg, acmd_crc).await {
+                    ready = true;
+                    break;
+                }
+            }
+            Timer::after(Duration::from_millis(5)).await;
+        }
+        if !ready {
+            return Err(());
+        }
+
+        // CMD58: READ_OCR -> detect SDHC/SDXC block addressing
+        self.is_sdhc = false;
+        if is_v2 {
+            let _gate = SPI_TRANSACTION_GATE.lock().await;
+            if let Ok((0x00, ocr)) = self.send_cmd_r1(58, 0, 0xFD).await {
+                self.is_sdhc = (ocr[0] & 0x40) != 0;
+            }
+        }
+        if !self.is_sdhc {
+            let _gate = SPI_TRANSACTION_GATE.lock().await;
+            let _ = self.send_cmd_r1(16, 512, 0xFF).await;
+        }
+
+        // Switch SPI2 to data_khz and read CMD9 CSD
+        let _gate = SPI_TRANSACTION_GATE.lock().await;
+        set_spi_freq_khz(spi_bus, data_khz).await.map_err(|_| ())?;
+        self.read_csd_blocks().await
+    }
+
+    async fn read_csd_blocks(&mut self) -> Result<u32, ()> {
+        let cmd9 = [0x49u8, 0, 0, 0, 0, 0xAF];
+        let mut buf = [0xFFu8; 64];
+        let mut ops = [
+            Operation::Write(&[0xFF]),
+            Operation::Write(&cmd9),
+            Operation::TransferInPlace(&mut buf),
+            Operation::Write(&[0xFF]),
+        ];
+        self.spi.transaction(&mut ops).await.map_err(|_| ())?;
+        let r1_idx = (0..16).find(|&i| (buf[i] & 0x80) == 0).ok_or(())?;
+        if buf[r1_idx] != 0x00 {
+            return Err(());
+        }
+        let tok_idx = ((r1_idx + 1)..46).find(|&i| buf[i] != 0xFF).ok_or(())?;
+        if buf[tok_idx] != 0xFE {
+            return Err(());
+        }
+        let csd = &buf[tok_idx + 1..tok_idx + 17];
+        let csd_ver = csd[0] >> 6;
+        if csd_ver == 1 {
+            let c_size =
+                (((csd[7] & 0x3F) as u32) << 16) | ((csd[8] as u32) << 8) | (csd[9] as u32);
+            Ok(c_size.saturating_add(1).saturating_mul(1024))
+        } else if csd_ver == 0 {
+            let read_bl_len = (csd[5] & 0x0F) as u32;
+            let c_size = (((csd[6] & 0x03) as u32) << 10)
+                | ((csd[7] as u32) << 2)
+                | ((csd[8] >> 6) as u32);
+            let c_size_mult = (((csd[9] & 0x03) as u32) << 1) | (((csd[10] >> 7) & 0x01) as u32);
+            let shift = (c_size_mult + 2 + read_bl_len).saturating_sub(9);
+            Ok(c_size.saturating_add(1).checked_shl(shift).unwrap_or(u32::MAX))
+        } else {
+            Err(())
+        }
+    }
+
+    /// Reads one 512-byte sector using continuous-CS `CMD17` over true async SPI DMA.
+    pub async fn read_sector_async(
+        &mut self,
+        lba: u32,
+        out: &mut [u8; 512],
+        scratch: &mut [u8; 2048],
+    ) -> Result<(), ()> {
+        let addr = if self.is_sdhc {
+            lba
+        } else {
+            lba.wrapping_mul(512)
+        };
+        let cmd17 = [
+            0x51u8,
+            (addr >> 24) as u8,
+            (addr >> 16) as u8,
+            (addr >> 8) as u8,
+            addr as u8,
+            0xFF,
+        ];
+
+        for &probe_len in &[1024usize, 2048usize] {
+            let slice = &mut scratch[..probe_len];
+            slice.fill(0xFF);
+            let mut ops = [
+                Operation::Write(&[0xFF]),
+                Operation::Write(&cmd17),
+                Operation::TransferInPlace(slice),
+                Operation::Write(&[0xFF]),
+            ];
+            if self.spi.transaction(&mut ops).await.is_err() {
+                continue;
+            }
+            let Some(r1_idx) = (0..16).find(|&i| (slice[i] & 0x80) == 0) else {
+                continue;
+            };
+            if slice[r1_idx] != 0x00 {
+                continue;
+            }
+            let max_tok = probe_len.saturating_sub(514);
+            let Some(tok_idx) = ((r1_idx + 1)..max_tok).find(|&i| slice[i] != 0xFF) else {
+                continue;
+            };
+            if slice[tok_idx] != 0xFE {
+                continue;
+            }
+            out.copy_from_slice(&slice[tok_idx + 1..tok_idx + 513]);
+            return Ok(());
+        }
+        Err(())
+    }
+
+    /// Writes one 512-byte sector using continuous-CS `CMD24` over true async SPI DMA.
+    pub async fn write_sector_async(&mut self, lba: u32, data: &[u8; 512]) -> Result<(), ()> {
+        use embassy_time::{Duration, Instant};
+
+        let addr = if self.is_sdhc {
+            lba
+        } else {
+            lba.wrapping_mul(512)
+        };
+        let cmd24 = [
+            0x58u8,
+            (addr >> 24) as u8,
+            (addr >> 16) as u8,
+            (addr >> 8) as u8,
+            addr as u8,
+            0xFF,
+        ];
+        let mut r1_probe = [0xFFu8; 8];
+        let mut resp = [0xFFu8; 4];
+        let mut ops = [
+            Operation::Write(&[0xFF]),
+            Operation::Write(&cmd24),
+            Operation::TransferInPlace(&mut r1_probe),
+            Operation::Write(&[0xFE]),
+            Operation::Write(data),
+            Operation::Write(&[0xFF, 0xFF]),
+            Operation::TransferInPlace(&mut resp),
+            Operation::Write(&[0xFF]),
+        ];
+        self.spi.transaction(&mut ops).await.map_err(|_| ())?;
+        if !r1_probe.contains(&0x00) {
+            return Err(());
+        }
+        if !resp.iter().any(|&b| b != 0xFF && (b & 0x1F) == 0x05) {
+            return Err(());
+        }
+
+        // Wait for SD internal flash programming to finish (non-blocking async poll)
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut busy = [0xFFu8; 16];
+        loop {
+            busy.fill(0xFF);
+            let mut wait_ops = [Operation::TransferInPlace(&mut busy)];
+            self.spi.transaction(&mut wait_ops).await.map_err(|_| ())?;
+            if busy.iter().any(|&b| b != 0x00) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(());
+            }
+            embassy_futures::yield_now().await;
+        }
+    }
+}
+
 #[cfg(target_arch = "xtensa")]
 pub struct StorageManager {
     vol_mgr: VolumeManager<SdCard<AsyncSpiBridge, Delay>, DummyTimeSource, 8, 4, 1>,

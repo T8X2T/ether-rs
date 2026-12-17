@@ -10,11 +10,11 @@ use crate::{
         display::DisplayBrightness,
     },
     modules::usb::msc::{
-        MSC_BATCH_BLOCKS, MscPerfSnapshot, msc_perf_snapshot, reset_msc_perf,
+        MSC_SCRATCH_LEN, MscPerfSnapshot, msc_perf_snapshot, reset_msc_perf,
         reset_usb_msc_configured, wait_usb_msc_configured,
     },
     modules::usb_hid::{UsbMscOnlyDevice, init_usb_msc_only},
-    storage::flipper_fs::StorageManager,
+    storage::flipper_fs::AsyncSdCard,
 };
 use crate::{
     hal::{board::UsbOtgResources, led::Rgb},
@@ -53,8 +53,6 @@ use embedded_graphics::{
     primitives::{PrimitiveStyle, PrimitiveStyleBuilder, Rectangle, RoundedRectangle},
     text::Text,
 };
-#[cfg(feature = "has-sd")]
-use embedded_sdmmc::Block;
 use esp_hal::otg_fs::asynch::Driver as OtgDriver;
 #[cfg(feature = "has-sd")]
 use heapless::String;
@@ -67,7 +65,7 @@ use static_cell::StaticCell;
 pub const DEDICATED_MSC_SD_KHZ: u32 = 16_000;
 
 #[cfg(feature = "has-sd")]
-static MSC_BATCH_BUF: StaticCell<[Block; MSC_BATCH_BLOCKS]> = StaticCell::new();
+static MSC_SCRATCH_BUF: StaticCell<[u8; MSC_SCRATCH_LEN]> = StaticCell::new();
 
 #[cfg(feature = "has-sd")]
 async fn draw_usb_storage_screen(
@@ -178,32 +176,22 @@ pub async fn run_dedicated_usb_storage_mode(
     let mut display = DisplayDriver::new(display_dev, strip_buf);
     display.init().await;
 
-    // Initialize SD card directly at 400 kHz, then switch to 16 MHz (fallback to board data_khz).
+    // Initialize SD card via pure-async driver (zero block_on) at 400 kHz, then 16 MHz.
     let spi_bus = sd_dev.spi_bus;
     let init_khz = sd_dev.spi_profile.init_khz;
     let fallback_khz = sd_dev.spi_profile.data_khz;
-    let mut storage = StorageManager::new(sd_dev);
+    let mut sd = AsyncSdCard::new(sd_dev.spi);
     let mut active_data_khz = DEDICATED_MSC_SD_KHZ;
-    let mut initial_blocks = 0u32;
-
-    {
-        let _gate = SPI_TRANSACTION_GATE.lock().await;
-        if set_spi_freq_khz(spi_bus, init_khz).await.is_ok() {
-            let _ = storage.block_count();
-        }
-        if set_spi_freq_khz(spi_bus, DEDICATED_MSC_SD_KHZ).await.is_ok() {
-            initial_blocks = storage.block_count().unwrap_or(0);
-        }
-        if initial_blocks == 0 {
-            active_data_khz = fallback_khz;
-            storage.mark_uninit();
-            if set_spi_freq_khz(spi_bus, init_khz).await.is_ok() {
-                let _ = storage.block_count();
-            }
-            if set_spi_freq_khz(spi_bus, fallback_khz).await.is_ok() {
-                initial_blocks = storage.block_count().unwrap_or(0);
-            }
-        }
+    let mut initial_blocks = sd
+        .init_and_query_blocks(spi_bus, init_khz, active_data_khz)
+        .await
+        .unwrap_or(0);
+    if initial_blocks == 0 && fallback_khz != active_data_khz {
+        active_data_khz = fallback_khz;
+        initial_blocks = sd
+            .init_and_query_blocks(spi_bus, init_khz, active_data_khz)
+            .await
+            .unwrap_or(0);
     }
 
     draw_usb_storage_screen(&mut display, false, active_data_khz, None).await;
@@ -229,7 +217,7 @@ pub async fn run_dedicated_usb_storage_mode(
         mut msc,
     } = init_usb_msc_only(usb_res);
     msc.set_initial_blocks(initial_blocks);
-    let batch_buf = MSC_BATCH_BUF.init_with(|| core::array::from_fn(|_| Block::new()));
+    let scratch_buf = MSC_SCRATCH_BUF.init([0xFFu8; MSC_SCRATCH_LEN]);
 
     let exit_fut = async {
         loop {
@@ -293,7 +281,7 @@ pub async fn run_dedicated_usb_storage_mode(
 
         let usb_work = join3(
             device.run(),
-            msc.run_direct(&mut storage, spi_bus, init_khz, active_data_khz, batch_buf),
+            msc.run_direct(&mut sd, spi_bus, init_khz, active_data_khz, scratch_buf),
             ui_watcher,
         );
         let _ = select(usb_work, exit_fut).await;
