@@ -2,28 +2,94 @@
 
 use crate::{
     hal::{board::UsbOtgResources, led::Rgb},
+    modules::cli::{LineBuffer, parse_cli_line},
     modules::usb::ducky::{
         DuckyEvent, DuckyParser, HidConsumerReport, HidMouseReport, RELEASE_REPORT,
         keyboard_report_to_wire,
     },
-    modules::usb_hid::{UsbCompositeDevice, init_usb_composite},
+    modules::usb_hid::{
+        UsbCompositeDevice, UsbMscDevice, init_usb_composite, init_usb_msc_mode,
+    },
     sys::bus::{
         APP_EVENTS, AppEvent, DUCKY_ABORT, DUCKY_STREAM, DuckyStreamMsg, LED_COMMANDS, LedCommand,
         STORAGE_COMMANDS, StorageCommand, UI_FIRST_FRAME_USB, USB_COMMANDS, USB_JIGGLER_ACTIVE,
         USB_MSC_ACTIVE, USB_MSC_READ_SECTORS, USB_MSC_WRITE_SECTORS, UsbCommand, active_keymap,
         set_active_keymap,
     },
+    sys::usb_config::UsbConfig,
+    tasks::cli::dispatch_cli_command,
 };
 use core::sync::atomic::Ordering;
 use embassy_futures::{
-    join::join3,
+    join::{join, join3},
     select::{Either, select},
 };
 use embassy_time::{Duration, Timer};
-use embassy_usb::class::hid::HidWriter;
+use embassy_usb::class::{cdc_acm::CdcAcmClass, hid::HidWriter};
 use embassy_usb::driver::EndpointError;
+use embedded_io_async::{ErrorType, Write};
 use esp_hal::otg_fs::asynch::Driver as OtgDriver;
 use heapless::Vec;
+
+struct CdcWriter<'a, 'd>(&'a mut CdcAcmClass<'d, OtgDriver<'d>>);
+
+#[derive(Debug)]
+struct CdcIoError;
+
+impl embedded_io_async::Error for CdcIoError {
+    fn kind(&self) -> embedded_io_async::ErrorKind {
+        embedded_io_async::ErrorKind::Other
+    }
+}
+
+impl ErrorType for CdcWriter<'_, '_> {
+    type Error = CdcIoError;
+}
+
+impl Write for CdcWriter<'_, '_> {
+    async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let n = buf.len().min(64);
+        self.0
+            .write_packet(&buf[..n])
+            .await
+            .map_err(|_| CdcIoError)?;
+        Ok(n)
+    }
+
+    async fn flush(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+async fn run_cdc_cli<'d>(mut cdc: CdcAcmClass<'d, OtgDriver<'d>>) -> ! {
+    let mut line_buf = LineBuffer::new();
+    let mut rx_buf = [0u8; 64];
+
+    loop {
+        cdc.wait_connection().await;
+        let _ = cdc.write_packet(b"\r\nether> ").await;
+
+        loop {
+            let n = match cdc.read_packet(&mut rx_buf).await {
+                Ok(n) => n,
+                Err(_) => break,
+            };
+            for &b in &rx_buf[..n] {
+                let Some(line) = line_buf.push_byte(b) else {
+                    continue;
+                };
+                let Some(cmd) = parse_cli_line(line) else {
+                    continue;
+                };
+                let mut writer = CdcWriter(&mut cdc);
+                dispatch_cli_command(cmd, &mut writer).await;
+            }
+        }
+    }
+}
 
 enum HidWriteError {
     Endpoint(EndpointError),
@@ -129,8 +195,32 @@ async fn send_ducky_event<'d>(
 }
 
 #[embassy_executor::task]
-pub async fn usb_hid_task(usb_res: UsbOtgResources) {
+pub async fn usb_hid_task(usb_res: UsbOtgResources, boot_cfg: UsbConfig) {
     UI_FIRST_FRAME_USB.wait().await;
+
+    if boot_cfg.usb_msc_enabled {
+        USB_MSC_READ_SECTORS.store(0, Ordering::Relaxed);
+        USB_MSC_WRITE_SECTORS.store(0, Ordering::Relaxed);
+        USB_MSC_ACTIVE.store(true, Ordering::Release);
+        let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
+            r: 220,
+            g: 140,
+            b: 0,
+        }));
+
+        let UsbMscDevice {
+            mut device,
+            mut msc,
+            cdc,
+        } = init_usb_msc_mode(usb_res, boot_cfg.serial_cli_enabled);
+
+        if let Some(cdc_class) = cdc {
+            let _ = join3(device.run(), msc.run(), run_cdc_cli(cdc_class)).await;
+        } else {
+            let _ = join(device.run(), msc.run()).await;
+        }
+        return;
+    }
 
     let first_cmd = loop {
         match USB_COMMANDS.receive().await {

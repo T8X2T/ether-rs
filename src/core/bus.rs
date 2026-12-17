@@ -617,7 +617,7 @@ pub static WEBUI_SD_REQ: Channel<CriticalSectionRawMutex, TaggedWebUiSdRequest, 
 pub static WEBUI_SD_RESP: Signal<CriticalSectionRawMutex, TaggedWebUiSdResponse> = Signal::new();
 
 async fn webui_sd_rpc_locked(req: WebUiSdRequest) -> Option<WebUiSdResponse> {
-    if SD_QUIESCING.load(Ordering::Acquire) {
+    if SD_QUIESCING.load(Ordering::Acquire) || USB_MSC_ACTIVE.load(Ordering::Acquire) {
         return None;
     }
     let req_id = WEBUI_SD_REQ_SEQ.fetch_add(1, Ordering::Relaxed);

@@ -1074,10 +1074,7 @@ pub async fn storage_task(dev: SdCardDevice) {
             }
         };
         if USB_MSC_ACTIVE.load(Ordering::Acquire)
-            && !matches!(
-                cmd,
-                StorageCommand::MountRefresh | StorageCommand::Quiesce { .. }
-            )
+            && !matches!(cmd, StorageCommand::Quiesce { .. })
         {
             let _ = APP_EVENTS.try_send(AppEvent::SavedFile("SD LOCKED BY USB MSC"));
             continue;

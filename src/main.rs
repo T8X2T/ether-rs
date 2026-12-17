@@ -275,8 +275,13 @@ async fn main(spawner: Spawner) {
     if let Err(e) = spawner.spawn(ble_task(wifi_ctrl, bt, rng)) {
         println!("[boot] spawn ble_task failed: {:?}", e);
     }
+    let usb_cfg = crate::sys::usb_config::load_from_flash();
+    println!(
+        "[boot] UsbConfig: msc={} cli={}",
+        usb_cfg.usb_msc_enabled, usb_cfg.serial_cli_enabled
+    );
     #[cfg(feature = "has-usb")]
-    if let Err(e) = spawner.spawn(usb_hid_task(board.usb)) {
+    if let Err(e) = spawner.spawn(usb_hid_task(board.usb, usb_cfg)) {
         println!("[boot] spawn usb_hid_task failed: {:?}", e);
     }
     #[cfg(feature = "has-audio")]
@@ -294,11 +299,6 @@ async fn main(spawner: Spawner) {
     if let Err(e) = spawner.spawn(script_task(SCRIPT_VM_STAGING.init(ScriptVm::new()))) {
         println!("[boot] spawn script_task failed: {:?}", e);
     }
-    let usb_cfg = crate::sys::usb_config::load_from_flash();
-    println!(
-        "[boot] UsbConfig: msc={} cli={}",
-        usb_cfg.usb_msc_enabled, usb_cfg.serial_cli_enabled
-    );
     if usb_cfg.serial_cli_enabled && !usb_cfg.usb_msc_enabled {
         let usb_device = unsafe { esp_hal::peripherals::USB_DEVICE::steal() };
         if let Err(e) = spawner.spawn(cli_task(usb_device)) {
