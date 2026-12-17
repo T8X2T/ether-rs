@@ -13,6 +13,9 @@ pub enum SubGhzProtocol {
     Holtek,
     KeeLoq,
     SomfyTelis,
+    FaacSlh,
+    NiceFlorS,
+    Chamberlain,
 }
 
 impl SubGhzProtocol {
@@ -27,6 +30,9 @@ impl SubGhzProtocol {
             Self::Holtek => "Holtek",
             Self::KeeLoq => "KeeLoq",
             Self::SomfyTelis => "Somfy Telis",
+            Self::FaacSlh => "FaacSLH",
+            Self::NiceFlorS => "NiceFlorS",
+            Self::Chamberlain => "Chamberlain",
         }
     }
 
@@ -41,6 +47,9 @@ impl SubGhzProtocol {
             "Holtek" | "Holtek 12bit" | "Holtek_HT12X" => Some(Self::Holtek),
             "KeeLoq" | "KeeLoq 64bit" => Some(Self::KeeLoq),
             "Somfy Telis" | "Somfy RTS" => Some(Self::SomfyTelis),
+            "FAAC SLH" | "FaacSLH" => Some(Self::FaacSlh),
+            "Nice Flor S" | "NiceFlorS" => Some(Self::NiceFlorS),
+            "Chamberlain" | "SecPlus_v1" => Some(Self::Chamberlain),
             _ => None,
         }
     }
@@ -327,6 +336,23 @@ pub fn encode_ook(decoded: &DecodedSubGhz) -> Vec<i32, 256> {
                 }
             }
         }
+        SubGhzProtocol::Chamberlain => {
+            let te_c = decoded.te_us.clamp(750, 1400) as i32;
+            let bit_count = if decoded.bits == 9 { 9 } else { 10 };
+            for i in (0..bit_count).rev() {
+                let is_one = ((decoded.key >> i) & 1) == 1;
+                if is_one {
+                    let _ = out.push(3 * te_c);
+                    let _ = out.push(-te_c);
+                } else {
+                    let _ = out.push(te_c);
+                    let _ = out.push(-(3 * te_c));
+                }
+            }
+            let _ = out.push(te_c);
+            let _ = out.push(-(39 * te_c));
+        }
+        SubGhzProtocol::FaacSlh | SubGhzProtocol::NiceFlorS => {}
     }
     out
 }
@@ -335,6 +361,7 @@ pub fn decode_ook(timings: &[i32]) -> Option<DecodedSubGhz> {
     decode_keeloq(timings)
         .or_else(|| decode_somfy_telis(timings))
         .or_else(|| decode_linear(timings))
+        .or_else(|| decode_chamberlain(timings))
         .or_else(|| decode_princeton_or_ev1527(timings))
         .or_else(|| decode_gatetx(timings))
         .or_else(|| decode_holtek(timings))
@@ -630,6 +657,83 @@ fn decode_linear(timings: &[i32]) -> Option<DecodedSubGhz> {
         }
 
         return Some(DecodedSubGhz::fixed(SubGhzProtocol::Linear, key, 10, te));
+    }
+    None
+}
+
+/// Decodes Chamberlain 9-bit / 10-bit fixed-code OOK frames (TE ~1000 us, 1:3 ratio).
+fn decode_chamberlain(timings: &[i32]) -> Option<DecodedSubGhz> {
+    for bit_count in [10usize, 9usize] {
+        let needed = bit_count * 2 + 2;
+        if timings.len() < needed {
+            continue;
+        }
+        for start in 0..=timings.len().saturating_sub(needed) {
+            if timings.get(start).copied().unwrap_or(0) <= 0 {
+                continue;
+            }
+            let mut te_sum: i32 = 0;
+            let mut key: u64 = 0;
+            let mut valid = true;
+
+            for bit in 0..bit_count {
+                let Some(&hi) = timings.get(start + bit * 2) else {
+                    valid = false;
+                    break;
+                };
+                let Some(&lo) = timings.get(start + bit * 2 + 1) else {
+                    valid = false;
+                    break;
+                };
+                if hi <= 0 || lo >= 0 {
+                    valid = false;
+                    break;
+                }
+                let lo_abs = lo.saturating_abs();
+                let unit = hi.saturating_add(lo_abs) / 4;
+                if !(750..=1400).contains(&unit) {
+                    valid = false;
+                    break;
+                }
+                te_sum = te_sum.saturating_add(unit);
+                if hi > lo_abs.saturating_mul(2) {
+                    key = (key << 1) | 1;
+                } else if lo_abs > hi.saturating_mul(2) {
+                    key <<= 1;
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+
+            if !valid {
+                continue;
+            }
+
+            let te = (te_sum / bit_count as i32) as u16;
+            let (Some(&sync_h), Some(&sync_l_raw)) = (
+                timings.get(start + bit_count * 2),
+                timings.get(start + bit_count * 2 + 1),
+            ) else {
+                continue;
+            };
+            let sync_l = sync_l_raw.saturating_abs();
+            let te_i = te as i32;
+            if sync_h < te_i / 2
+                || sync_h > (te_i.saturating_mul(3)) / 2
+                || sync_l_raw >= 0
+                || sync_l < te_i.saturating_mul(25)
+            {
+                continue;
+            }
+
+            return Some(DecodedSubGhz::fixed(
+                SubGhzProtocol::Chamberlain,
+                key,
+                bit_count as u8,
+                te,
+            ));
+        }
     }
     None
 }
@@ -1012,5 +1116,23 @@ mod tests {
             *slot = if *slot > 0 { 1280 } else { -1280 };
         }
         assert_eq!(decode_somfy_telis(&bad), None);
+    }
+
+    #[test]
+    fn chamberlain_roundtrip() {
+        assert_eq!(
+            SubGhzProtocol::from_flipper_name("Chamberlain"),
+            Some(SubGhzProtocol::Chamberlain)
+        );
+        assert_eq!(
+            SubGhzProtocol::from_flipper_name("SecPlus_v1"),
+            Some(SubGhzProtocol::Chamberlain)
+        );
+
+        let c9 = DecodedSubGhz::fixed(SubGhzProtocol::Chamberlain, 0x015A, 9, 1000);
+        assert_eq!(decode_ook(&encode_ook(&c9)), Some(c9));
+
+        let c10 = DecodedSubGhz::fixed(SubGhzProtocol::Chamberlain, 0x02B5, 10, 1000);
+        assert_eq!(decode_ook(&encode_ook(&c10)), Some(c10));
     }
 }
