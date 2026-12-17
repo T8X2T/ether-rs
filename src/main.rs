@@ -42,7 +42,7 @@ use {
                 SCRIPT_VM_STAGING,
             },
         },
-        tasks::{input::input_task, script::script_task, ui::ui_task},
+        tasks::{cli::cli_task, input::input_task, script::script_task, ui::ui_task},
         ui::dashboard::DashboardState,
     },
     embassy_executor::Spawner,
@@ -293,6 +293,10 @@ async fn main(spawner: Spawner) {
     }
     if let Err(e) = spawner.spawn(script_task(SCRIPT_VM_STAGING.init(ScriptVm::new()))) {
         println!("[boot] spawn script_task failed: {:?}", e);
+    }
+    let usb_device = unsafe { esp_hal::peripherals::USB_DEVICE::steal() };
+    if let Err(e) = spawner.spawn(cli_task(usb_device)) {
+        println!("[boot] spawn cli_task failed: {:?}", e);
     }
 
     let strip_buf = DISPLAY_STRIP_BUF.init([0u8; DISPLAY_STRIP_BUF_BYTES]);

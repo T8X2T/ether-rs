@@ -2,6 +2,7 @@
 pub mod audio;
 #[cfg(feature = "has-ble")]
 pub mod ble;
+pub mod cli;
 #[cfg(any(
     feature = "has-nrf24",
     feature = "has-gps",
