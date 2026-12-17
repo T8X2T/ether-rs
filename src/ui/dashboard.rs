@@ -375,6 +375,8 @@ pub struct DashboardState {
     pub keymap: KeymapLayout,
     pub volume: u8,
     pub otg_boost: bool,
+    pub usb_msc_enabled: bool,
+    pub serial_cli_enabled: bool,
     pub led_color: LedColor,
     pub led_brightness: LedBrightness,
     pub encoder_ticks: i32,
@@ -535,6 +537,8 @@ impl DashboardState {
             keymap: KeymapLayout::Us,
             volume: 70,
             otg_boost: false,
+            usb_msc_enabled: false,
+            serial_cli_enabled: true,
             led_color: LedColor::Teal,
             led_brightness: LedBrightness::Pct25,
             encoder_ticks: 0,
@@ -1245,6 +1249,16 @@ impl DashboardState {
                 self.dirty_body = true;
                 Some(entry.action)
             }
+            MenuAction::ConfigUsbStorage => {
+                self.usb_msc_enabled = !self.usb_msc_enabled;
+                self.dirty_body = true;
+                Some(entry.action)
+            }
+            MenuAction::ConfigSerialCli => {
+                self.serial_cli_enabled = !self.serial_cli_enabled;
+                self.dirty_body = true;
+                Some(entry.action)
+            }
             MenuAction::ConfigDeepSleep => Some(entry.action),
         }
     }
@@ -1861,6 +1875,8 @@ impl DashboardState {
                         entry.action,
                         MenuAction::ConfigDisplayBrightness
                             | MenuAction::ConfigOtgBoost
+                            | MenuAction::ConfigUsbStorage
+                            | MenuAction::ConfigSerialCli
                             | MenuAction::ConfigLedColor
                             | MenuAction::ConfigLedBrightness
                             | MenuAction::ConfigKeymap
@@ -1880,6 +1896,20 @@ impl DashboardState {
                             }
                             MenuAction::ConfigOtgBoost => {
                                 let _ = badge.push_str(if self.otg_boost { "ON" } else { "OFF" });
+                            }
+                            MenuAction::ConfigUsbStorage => {
+                                let _ = badge.push_str(if self.usb_msc_enabled {
+                                    "ON"
+                                } else {
+                                    "OFF"
+                                });
+                            }
+                            MenuAction::ConfigSerialCli => {
+                                let _ = badge.push_str(if self.serial_cli_enabled {
+                                    "ON"
+                                } else {
+                                    "OFF"
+                                });
                             }
                             MenuAction::ConfigLedColor => {
                                 let _ = badge.push_str(self.led_color.label());

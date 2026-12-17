@@ -101,6 +101,8 @@ pub enum MenuAction {
     ConfigOtgBoost,
     ConfigLedColor,
     ConfigLedBrightness,
+    ConfigUsbStorage,
+    ConfigSerialCli,
     ConfigDeviceInfo,
     ConfigDeepSleep,
 }
@@ -280,6 +282,8 @@ pub fn build_menu(id: MenuId) -> OptionList<16> {
             #[cfg(feature = "has-led")]
             list.push("LED Color", MenuAction::ConfigLedColor)
                 .push("LED Brightness", MenuAction::ConfigLedBrightness);
+            list.push("USB Storage", MenuAction::ConfigUsbStorage)
+                .push("Serial CLI", MenuAction::ConfigSerialCli);
             list.push("Device Info & I/O", MenuAction::ConfigDeviceInfo);
             #[cfg(feature = "has-power-hold")]
             list.push("Deep Sleep", MenuAction::ConfigDeepSleep);
@@ -390,6 +394,12 @@ mod tests {
         assert_eq!(nav.selected_item().label, "LED Color");
         nav.move_by(1);
         assert_eq!(nav.selected_item().label, "LED Brightness");
+        nav.move_by(1);
+        assert_eq!(nav.selected_item().label, "USB Storage");
+        assert_eq!(nav.selected_item().action, MenuAction::ConfigUsbStorage);
+        nav.move_by(1);
+        assert_eq!(nav.selected_item().label, "Serial CLI");
+        assert_eq!(nav.selected_item().action, MenuAction::ConfigSerialCli);
 
         assert!(nav.pop());
         assert_eq!(nav.current, MenuId::Root);

@@ -1159,6 +1159,18 @@ async fn handle_input_event(
                                 });
                                 sync_and_save_config(dash).await;
                             }
+                            MenuAction::ConfigUsbStorage | MenuAction::ConfigSerialCli => {
+                                let cfg = crate::sys::usb_config::UsbConfig::new(
+                                    dash.usb_msc_enabled,
+                                    dash.serial_cli_enabled,
+                                );
+                                let msg = if crate::sys::usb_config::save_to_flash(cfg) {
+                                    "Saved. Reboot to apply"
+                                } else {
+                                    "Flash save failed"
+                                };
+                                let _ = APP_EVENTS.try_send(AppEvent::SavedFile(msg));
+                            }
                             MenuAction::FilesRoot
                             | MenuAction::FilesSubghz
                             | MenuAction::FilesInfrared
@@ -1839,6 +1851,10 @@ pub async fn ui_task(
         }
     }
 
+    let usb_cfg = crate::sys::usb_config::load_from_flash();
+    dash.usb_msc_enabled = usb_cfg.usb_msc_enabled;
+    dash.serial_cli_enabled = usb_cfg.serial_cli_enabled;
+
     dash.render_dirty(&mut display).await;
     display.set_brightness(dash.display_brightness);
     UI_FIRST_FRAME_USB.signal(());
@@ -2127,7 +2143,11 @@ pub async fn ui_task(
         }
 
         if idle_stage < 2 {
-            dash.render_dirty(&mut display).await;
+            let usb_cfg = crate::sys::usb_config::load_from_flash();
+    dash.usb_msc_enabled = usb_cfg.usb_msc_enabled;
+    dash.serial_cli_enabled = usb_cfg.serial_cli_enabled;
+
+    dash.render_dirty(&mut display).await;
         }
     }
 }
