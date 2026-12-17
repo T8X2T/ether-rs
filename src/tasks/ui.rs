@@ -498,6 +498,15 @@ async fn handle_input_event(
                         "Wi-Fi WebUI",
                     );
                 }
+                ActiveView::WifiEvilPortal => {
+                    let ap = webui::get_ap_config();
+                    dash.open_qwerty(
+                        KeyboardPurpose::SoftApSsid,
+                        ap.ssid.as_str(),
+                        ActiveView::WifiEvilPortal,
+                        "Evil Portal",
+                    );
+                }
                 ActiveView::WifiAttack => {
                     let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
                     dash.clear_wifi_op();
@@ -995,6 +1004,15 @@ async fn handle_input_event(
                                 let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
                                 let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
                                 let _ = WIFI_COMMANDS.try_send(WifiCommand::StartWebUi);
+                            }
+                            MenuAction::WifiEvilPortal => {
+                                let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
+                                let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
+                                let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
+                                let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::StartEvilPortal);
+                                dash.show_toast("EVIL PORTAL");
+                                *toast_deadline = Some(Instant::now() + Duration::from_secs(3));
                             }
                             MenuAction::WifiEditApConfig => {
                                 let ap = webui::load_ap_config_from_sd().await;

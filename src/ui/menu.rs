@@ -58,6 +58,7 @@ pub enum MenuAction {
     WifiScanAps,
     WifiToggleHopMode,
     WifiWebUi,
+    WifiEvilPortal,
     WifiEditApConfig,
     WifiStaConnect,
     WifiBeaconSpam,
@@ -204,6 +205,7 @@ pub fn build_menu(id: MenuId) -> OptionList<16> {
             list.push("Scan APs", MenuAction::WifiScanAps)
                 .push("Hop Mode: All / 1-6-11", MenuAction::WifiToggleHopMode)
                 .push("WebUI (SoftAP)", MenuAction::WifiWebUi)
+                .push("Evil Portal", MenuAction::WifiEvilPortal)
                 .push("Beacon Spam", MenuAction::WifiBeaconSpam)
                 .push("PCAP Capture", MenuAction::WifiPcapCapture)
                 .push("Edit SoftAP Config", MenuAction::WifiEditApConfig)
@@ -431,13 +433,15 @@ mod tests {
         assert_eq!(nfc.as_slice()[4].action, MenuAction::NfcSaved);
 
         let wifi = build_menu(MenuId::Wifi);
-        assert_eq!(wifi.as_slice().len(), 7);
+        assert_eq!(wifi.as_slice().len(), 8);
         assert_eq!(wifi.as_slice()[0].action, MenuAction::WifiScanAps);
         assert_eq!(wifi.as_slice()[1].action, MenuAction::WifiToggleHopMode);
-        assert_eq!(wifi.as_slice()[3].action, MenuAction::WifiBeaconSpam);
-        assert_eq!(wifi.as_slice()[4].action, MenuAction::WifiPcapCapture);
-        assert_eq!(wifi.as_slice()[5].action, MenuAction::WifiEditApConfig);
-        assert_eq!(wifi.as_slice()[6].action, MenuAction::WifiStaConnect);
+        assert_eq!(wifi.as_slice()[2].action, MenuAction::WifiWebUi);
+        assert_eq!(wifi.as_slice()[3].action, MenuAction::WifiEvilPortal);
+        assert_eq!(wifi.as_slice()[4].action, MenuAction::WifiBeaconSpam);
+        assert_eq!(wifi.as_slice()[5].action, MenuAction::WifiPcapCapture);
+        assert_eq!(wifi.as_slice()[6].action, MenuAction::WifiEditApConfig);
+        assert_eq!(wifi.as_slice()[7].action, MenuAction::WifiStaConnect);
 
         let ble = build_menu(MenuId::Ble);
         assert_eq!(ble.as_slice().len(), 6);
