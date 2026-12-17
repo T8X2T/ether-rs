@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod ble;
+pub mod cli;
 pub mod ext;
 pub mod ir;
 pub mod nfc;
