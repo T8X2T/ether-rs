@@ -996,6 +996,13 @@ async fn handle_input_event(
                                 let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
                                 let _ = WIFI_COMMANDS.try_send(WifiCommand::StartWebUi);
                             }
+                            MenuAction::WifiEvilPortal => {
+                                let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
+                                let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
+                                let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
+                                let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::StartEvilPortal);
+                            }
                             MenuAction::WifiEditApConfig => {
                                 let ap = webui::load_ap_config_from_sd().await;
                                 dash.open_qwerty(

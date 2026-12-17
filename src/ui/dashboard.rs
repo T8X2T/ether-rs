@@ -942,6 +942,16 @@ impl DashboardState {
                 self.dirty_body = true;
                 Some(entry.action)
             }
+            MenuAction::WifiEvilPortal => {
+                self.active_view = ActiveView::WifiWebUi;
+                self.active_title = "Evil Portal";
+                self.webui_running = false;
+                self.webui_clients = 0;
+                self.webui_requests = 0;
+                self.dirty_status = true;
+                self.dirty_body = true;
+                Some(entry.action)
+            }
             MenuAction::WifiEditApConfig => Some(entry.action),
             MenuAction::WifiStaConnect => {
                 let init = self.wifi_sta_ssid.clone();
