@@ -99,6 +99,13 @@ use crate::tasks::storage::storage_task;
 use crate::tasks::system;
 #[cfg(all(target_arch = "xtensa", has_board_feature, feature = "has-usb"))]
 use crate::tasks::usb::usb_hid_task;
+#[cfg(all(
+    target_arch = "xtensa",
+    has_board_feature,
+    feature = "has-usb",
+    feature = "has-sd"
+))]
+use crate::tasks::usb::run_dedicated_usb_storage_mode;
 #[cfg(all(target_arch = "xtensa", has_board_feature, feature = "has-wifi"))]
 use crate::tasks::wifi::wifi_task;
 #[cfg(all(
@@ -154,6 +161,35 @@ async fn main(spawner: Spawner) {
 
     let timg0 = TimerGroup::new(timg0);
     esp_hal_embassy::init(timg0.timer0);
+
+    let board = initialize_board(board_resources).await;
+
+    #[cfg(feature = "has-power-hold")]
+    let _aux_pins = board.aux_pins;
+    #[cfg(feature = "has-power-hold")]
+    let mut keep_power = board.power;
+    #[cfg(feature = "has-power-hold")]
+    keep_power.latch_on();
+
+    let usb_cfg = crate::sys::usb_config::load_from_flash();
+    let skip_msc = crate::sys::usb_config::take_skip_msc_once();
+    println!(
+        "[boot] UsbConfig: msc={} cli={} skip_once={}",
+        usb_cfg.usb_msc_enabled, usb_cfg.serial_cli_enabled, skip_msc
+    );
+    #[cfg(all(feature = "has-usb", feature = "has-sd"))]
+    if usb_cfg.usb_msc_enabled && !skip_msc {
+        let strip_buf = DISPLAY_STRIP_BUF.init([0u8; DISPLAY_STRIP_BUF_BYTES]);
+        run_dedicated_usb_storage_mode(
+            board.display,
+            strip_buf,
+            board.encoder,
+            board.sdcard,
+            board.usb,
+        )
+        .await;
+    }
+
     #[cfg(feature = "has-battery-gauge")]
     let mut wdt0 = timg0.wdt;
     #[cfg(feature = "has-battery-gauge")]
@@ -196,8 +232,6 @@ async fn main(spawner: Spawner) {
     let hp_exec = HP_EXECUTOR.init(InterruptExecutor::new(sw_int.software_interrupt0));
     let hp_spawner = hp_exec.start(Priority::Priority2);
 
-    let board = initialize_board(board_resources).await;
-
     #[cfg(any(feature = "has-led", feature = "has-ir", feature = "has-cc1101"))]
     let crate::boards::board::RmtChannels {
         #[cfg(any(feature = "has-led", feature = "has-cc1101"))]
@@ -227,13 +261,6 @@ async fn main(spawner: Spawner) {
     let rmt_subghz = RmtSubGhz::new(gdo0_pin, cc1101_rx, shared_tx);
     #[cfg(feature = "has-ir")]
     let ir_txrx = IrTransceiver::new(ir_tx_pin, ir_rx_pin, ir_grove43_pin, ir_grove44_pin, ir_rx);
-
-    #[cfg(feature = "has-power-hold")]
-    let _aux_pins = board.aux_pins;
-    #[cfg(feature = "has-power-hold")]
-    let mut keep_power = board.power;
-    #[cfg(feature = "has-power-hold")]
-    keep_power.latch_on();
 
     // High-priority preemptive tasks (Priority2 InterruptExecutor)
     if let Err(e) = hp_spawner.spawn(input_task(board.encoder)) {
@@ -275,13 +302,8 @@ async fn main(spawner: Spawner) {
     if let Err(e) = spawner.spawn(ble_task(wifi_ctrl, bt, rng)) {
         println!("[boot] spawn ble_task failed: {:?}", e);
     }
-    let usb_cfg = crate::sys::usb_config::load_from_flash();
-    println!(
-        "[boot] UsbConfig: msc={} cli={}",
-        usb_cfg.usb_msc_enabled, usb_cfg.serial_cli_enabled
-    );
     #[cfg(feature = "has-usb")]
-    if let Err(e) = spawner.spawn(usb_hid_task(board.usb, usb_cfg)) {
+    if let Err(e) = spawner.spawn(usb_hid_task(board.usb)) {
         println!("[boot] spawn usb_hid_task failed: {:?}", e);
     }
     #[cfg(feature = "has-audio")]
@@ -299,7 +321,7 @@ async fn main(spawner: Spawner) {
     if let Err(e) = spawner.spawn(script_task(SCRIPT_VM_STAGING.init(ScriptVm::new()))) {
         println!("[boot] spawn script_task failed: {:?}", e);
     }
-    if usb_cfg.serial_cli_enabled && !usb_cfg.usb_msc_enabled {
+    if usb_cfg.serial_cli_enabled {
         let usb_device = unsafe { esp_hal::peripherals::USB_DEVICE::steal() };
         if let Err(e) = spawner.spawn(cli_task(usb_device)) {
             println!("[boot] spawn cli_task failed: {:?}", e);

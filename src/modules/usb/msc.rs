@@ -144,12 +144,15 @@ pub fn build_request_sense(sense_key: u8, asc: u8, ascq: u8) -> [u8; 18] {
 #[cfg(target_arch = "xtensa")]
 mod xtensa_impl {
     use super::*;
+    use crate::hal::bus::{SPI_TRANSACTION_GATE, SharedSpiBus, set_spi_freq_khz};
+    #[cfg(feature = "has-sd")]
+    use crate::storage::flipper_fs::StorageManager;
     use crate::sys::bus::{
         USB_MSC_ACTIVE, USB_MSC_READ_SECTORS, USB_MSC_WRITE_SECTORS, msc_sd_block_count,
         msc_sd_read_sector, msc_sd_write_sector,
     };
     use core::mem::MaybeUninit;
-    use core::sync::atomic::{AtomicU32, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
     use embassy_time::Duration;
     use embassy_usb::{
@@ -165,6 +168,117 @@ mod xtensa_impl {
 
     static BOT_RESET_GENERATION: AtomicU32 = AtomicU32::new(0);
     static BOT_RESET_SIGNAL: Signal<CriticalSectionRawMutex, u32> = Signal::new();
+    static USB_MSC_CONFIGURED: AtomicBool = AtomicBool::new(false);
+    static USB_MSC_CONFIGURED_SIG: Signal<CriticalSectionRawMutex, bool> = Signal::new();
+
+    pub fn reset_usb_msc_configured() {
+        USB_MSC_CONFIGURED.store(false, Ordering::Release);
+        USB_MSC_CONFIGURED_SIG.reset();
+    }
+
+    pub async fn wait_usb_msc_configured() -> bool {
+        USB_MSC_CONFIGURED_SIG.wait().await
+    }
+
+    enum MscBackend<'a> {
+        Rpc,
+        #[cfg(feature = "has-sd")]
+        Direct {
+            storage: &'a mut StorageManager,
+            spi_bus: &'static SharedSpiBus,
+            init_khz: u32,
+            data_khz: u32,
+        },
+        #[cfg(not(feature = "has-sd"))]
+        _Phantom(core::marker::PhantomData<&'a ()>),
+    }
+
+    impl MscBackend<'_> {
+        async fn query_blocks(&mut self) -> u32 {
+            match self {
+                Self::Rpc => msc_sd_block_count().await,
+                #[cfg(feature = "has-sd")]
+                Self::Direct {
+                    storage,
+                    spi_bus,
+                    init_khz,
+                    data_khz,
+                } => {
+                    let _gate = SPI_TRANSACTION_GATE.lock().await;
+                    let mut blocks = if set_spi_freq_khz(spi_bus, *data_khz).await.is_ok() {
+                        storage.block_count().unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    if blocks == 0 {
+                        storage.mark_uninit();
+                        if set_spi_freq_khz(spi_bus, *init_khz).await.is_ok() {
+                            blocks = storage.block_count().unwrap_or(0);
+                        }
+                    }
+                    blocks
+                }
+                #[cfg(not(feature = "has-sd"))]
+                Self::_Phantom(_) => 0,
+            }
+        }
+
+        async fn read_sector(&mut self, lba: u32, out: &mut [u8; 512]) -> bool {
+            match self {
+                Self::Rpc => msc_sd_read_sector(lba, out).await,
+                #[cfg(feature = "has-sd")]
+                Self::Direct {
+                    storage,
+                    spi_bus,
+                    init_khz,
+                    data_khz,
+                } => {
+                    let _gate = SPI_TRANSACTION_GATE.lock().await;
+                    if set_spi_freq_khz(spi_bus, *data_khz).await.is_ok()
+                        && storage.read_raw_sector(lba, out).is_ok()
+                    {
+                        return true;
+                    }
+                    storage.mark_uninit();
+                    if set_spi_freq_khz(spi_bus, *init_khz).await.is_ok() {
+                        let _ = storage.block_count();
+                    }
+                    set_spi_freq_khz(spi_bus, *data_khz).await.is_ok()
+                        && storage.read_raw_sector(lba, out).is_ok()
+                }
+                #[cfg(not(feature = "has-sd"))]
+                Self::_Phantom(_) => false,
+            }
+        }
+
+        async fn write_sector(&mut self, lba: u32, data: &[u8; 512]) -> bool {
+            match self {
+                Self::Rpc => msc_sd_write_sector(lba, data).await,
+                #[cfg(feature = "has-sd")]
+                Self::Direct {
+                    storage,
+                    spi_bus,
+                    init_khz,
+                    data_khz,
+                } => {
+                    let _gate = SPI_TRANSACTION_GATE.lock().await;
+                    if set_spi_freq_khz(spi_bus, *data_khz).await.is_ok()
+                        && storage.write_raw_sector(lba, data).is_ok()
+                    {
+                        return true;
+                    }
+                    storage.mark_uninit();
+                    if set_spi_freq_khz(spi_bus, *init_khz).await.is_ok() {
+                        let _ = storage.block_count();
+                    }
+                    set_spi_freq_khz(spi_bus, *data_khz).await.is_ok()
+                        && storage.write_raw_sector(lba, data).is_ok()
+                }
+                #[cfg(not(feature = "has-sd"))]
+                Self::_Phantom(_) => false,
+            }
+        }
+    }
 
     pub struct MscState {
         control: MaybeUninit<MscControl>,
@@ -183,6 +297,16 @@ mod xtensa_impl {
     }
 
     impl Handler for MscControl {
+        fn configured(&mut self, configured: bool) {
+            USB_MSC_CONFIGURED.store(configured, Ordering::Release);
+            USB_MSC_CONFIGURED_SIG.signal(configured);
+        }
+
+        fn reset(&mut self) {
+            USB_MSC_CONFIGURED.store(false, Ordering::Release);
+            USB_MSC_CONFIGURED_SIG.signal(false);
+        }
+
         fn control_in<'a>(&'a mut self, req: Request, buf: &'a mut [u8]) -> Option<InResponse<'a>> {
             if (req.request_type, req.recipient, req.index)
                 != (RequestType::Class, Recipient::Interface, self.if_num.0 as u16)
@@ -355,8 +479,30 @@ mod xtensa_impl {
             }
         }
 
-        /// Runs the Bulk-Only Transport SCSI command loop forever.
+        /// Runs the Bulk-Only Transport SCSI command loop via inter-task `storage_task` RPC.
         pub async fn run(&mut self) -> ! {
+            self.run_with_backend(MscBackend::Rpc).await
+        }
+
+        /// Runs the Bulk-Only Transport SCSI command loop with direct SPI SD card access (zero RPC).
+        #[cfg(feature = "has-sd")]
+        pub async fn run_direct(
+            &mut self,
+            storage: &mut StorageManager,
+            spi_bus: &'static SharedSpiBus,
+            init_khz: u32,
+            data_khz: u32,
+        ) -> ! {
+            self.run_with_backend(MscBackend::Direct {
+                storage,
+                spi_bus,
+                init_khz,
+                data_khz,
+            })
+            .await
+        }
+
+        async fn run_with_backend(&mut self, mut backend: MscBackend<'_>) -> ! {
             let mut cbw_buf = [0u8; 64];
             let mut sector = [0u8; 512];
 
@@ -377,9 +523,9 @@ mod xtensa_impl {
                 if mounted && !self.was_mounted {
                     self.was_mounted = true;
                     self.unit_attention = true;
-                    self.cached_blocks = msc_sd_block_count().await;
+                    self.cached_blocks = backend.query_blocks().await;
                 } else if mounted && self.cached_blocks == 0 {
-                    self.cached_blocks = msc_sd_block_count().await;
+                    self.cached_blocks = backend.query_blocks().await;
                 } else if !mounted && self.was_mounted {
                     self.was_mounted = false;
                     self.unit_attention = false;
@@ -463,6 +609,8 @@ mod xtensa_impl {
                             // Host safely ejected the drive
                             USB_MSC_ACTIVE.store(false, Ordering::Release);
                             self.was_mounted = false;
+                            USB_MSC_CONFIGURED.store(false, Ordering::Release);
+                            USB_MSC_CONFIGURED_SIG.signal(false);
                         }
                         self.send_csw(cbw.tag, 0, CSW_STATUS_PASSED).await;
                     }
@@ -525,7 +673,7 @@ mod xtensa_impl {
                         let mut ep_err = false;
                         for b in 0..blocks {
                             let cur_lba = lba + b as u32;
-                            if !msc_sd_read_sector(cur_lba, &mut sector).await {
+                            if !backend.read_sector(cur_lba, &mut sector).await {
                                 ok = false;
                                 self.sense = (0x03, 0x11, 0x00); // Medium Error - Unrecovered Read
                                 break;
@@ -595,7 +743,7 @@ mod xtensa_impl {
                                 break;
                             }
                             let cur_lba = lba + b as u32;
-                            if !msc_sd_write_sector(cur_lba, &sector).await {
+                            if !backend.write_sector(cur_lba, &sector).await {
                                 ok = false;
                                 self.sense = (0x03, 0x0C, 0x00); // Medium Error - Write Error
                                 break;

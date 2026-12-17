@@ -101,6 +101,26 @@ mod flash_store {
     /// clear of the bootloader, partition table, NVS header, `phy_init` (`0xF000`), and `app0` (`0x10000`).
     const USB_CONFIG_FLASH_OFFSET: u32 = 0xE000;
     const FLASH_SECTOR_SIZE: u32 = 4096;
+    const SKIP_MSC_ONCE_MAGIC: u32 = 0x534B_4950; // "SKIP"
+
+    /// Sets the one-shot RTC scratch flag so the next soft-reboot skips Dedicated USB Storage Mode.
+    pub fn set_skip_msc_once() {
+        esp_hal::peripherals::LPWR::regs()
+            .store0()
+            .write(|w| unsafe { w.bits(SKIP_MSC_ONCE_MAGIC) });
+    }
+
+    /// Reads and clears the one-shot RTC scratch flag. Returns `true` if set.
+    pub fn take_skip_msc_once() -> bool {
+        let store0 = esp_hal::peripherals::LPWR::regs().store0();
+        let val = store0.read().bits();
+        if val == SKIP_MSC_ONCE_MAGIC {
+            store0.write(|w| unsafe { w.bits(0) });
+            true
+        } else {
+            false
+        }
+    }
 
     #[repr(C, align(4))]
     struct AlignedConfig([u8; USB_CONFIG_BYTES]);
@@ -131,7 +151,7 @@ mod flash_store {
 }
 
 #[cfg(target_arch = "xtensa")]
-pub use flash_store::{load_from_flash, save_to_flash};
+pub use flash_store::{load_from_flash, save_to_flash, set_skip_msc_once, take_skip_msc_once};
 
 #[cfg(test)]
 mod tests {

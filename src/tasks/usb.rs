@@ -1,94 +1,230 @@
 //! Composite USB OTG FS task: HID (Keyboard + Mouse + Consumer Control) & USB Mass Storage (MSC).
 
+#[cfg(feature = "has-sd")]
+use crate::{
+    boards::board::{
+        DisplayDevice, DisplayDriver, EncoderInputs, SCREEN_HEIGHT, STRIP_HEIGHT, SdCardDevice,
+    },
+    hal::{
+        bus::{SPI_TRANSACTION_GATE, set_spi_freq_khz},
+        display::DisplayBrightness,
+    },
+    modules::usb::msc::{reset_usb_msc_configured, wait_usb_msc_configured},
+    modules::usb_hid::{UsbMscOnlyDevice, init_usb_msc_only},
+    storage::flipper_fs::StorageManager,
+};
 use crate::{
     hal::{board::UsbOtgResources, led::Rgb},
-    modules::cli::{LineBuffer, parse_cli_line},
     modules::usb::ducky::{
         DuckyEvent, DuckyParser, HidConsumerReport, HidMouseReport, RELEASE_REPORT,
         keyboard_report_to_wire,
     },
-    modules::usb_hid::{
-        UsbCompositeDevice, UsbMscDevice, init_usb_composite, init_usb_msc_mode,
-    },
+    modules::usb_hid::{UsbCompositeDevice, init_usb_composite},
     sys::bus::{
         APP_EVENTS, AppEvent, DUCKY_ABORT, DUCKY_STREAM, DuckyStreamMsg, LED_COMMANDS, LedCommand,
         STORAGE_COMMANDS, StorageCommand, UI_FIRST_FRAME_USB, USB_COMMANDS, USB_JIGGLER_ACTIVE,
         USB_MSC_ACTIVE, USB_MSC_READ_SECTORS, USB_MSC_WRITE_SECTORS, UsbCommand, active_keymap,
-        msc_sd_block_count, set_active_keymap,
+        set_active_keymap,
     },
-    sys::usb_config::UsbConfig,
-    tasks::cli::dispatch_cli_command,
 };
 use core::sync::atomic::Ordering;
 use embassy_futures::{
-    join::{join, join3},
+    join::join3,
     select::{Either, select},
 };
 use embassy_time::{Duration, Timer};
-use embassy_usb::class::{cdc_acm::CdcAcmClass, hid::HidWriter};
+use embassy_usb::class::hid::HidWriter;
 use embassy_usb::driver::EndpointError;
-use embedded_io_async::{ErrorType, Write};
+#[cfg(feature = "has-sd")]
+use embedded_graphics::{
+    mono_font::{
+        MonoTextStyle,
+        ascii::{FONT_6X10, FONT_9X15_BOLD},
+    },
+    pixelcolor::Rgb565,
+    prelude::*,
+    primitives::{PrimitiveStyle, PrimitiveStyleBuilder, Rectangle, RoundedRectangle},
+    text::Text,
+};
 use esp_hal::otg_fs::asynch::Driver as OtgDriver;
 use heapless::Vec;
 
-struct CdcWriter<'a, 'd>(&'a mut CdcAcmClass<'d, OtgDriver<'d>>);
+/// Dedicated SD SPI clock for maximum-speed Boot-Time USB Storage Mode (20 MHz).
+#[cfg(feature = "has-sd")]
+pub const DEDICATED_MSC_SD_KHZ: u32 = 20_000;
 
-#[derive(Debug)]
-struct CdcIoError;
+#[cfg(feature = "has-sd")]
+async fn draw_usb_storage_screen(display: &mut DisplayDriver, connected: bool) {
+    let bg = Rgb565::new(2, 4, 6);
+    let body_fill = Rgb565::new(6, 12, 16);
+    let border = Rgb565::new(0, 48, 28);
+    let tip_color = if connected {
+        Rgb565::new(0, 56, 8) // GREEN when configured by host PC
+    } else {
+        Rgb565::new(28, 6, 4) // RED when disconnected
+    };
+    let text_pri = MonoTextStyle::new(&FONT_9X15_BOLD, Rgb565::WHITE);
+    let text_sub = MonoTextStyle::new(&FONT_6X10, tip_color);
+    let text_exit = MonoTextStyle::new(&FONT_6X10, Rgb565::BLACK);
 
-impl embedded_io_async::Error for CdcIoError {
-    fn kind(&self) -> embedded_io_async::ErrorKind {
-        embedded_io_async::ErrorKind::Other
+    let mut y = 0u16;
+    while y < SCREEN_HEIGHT {
+        display.begin_strip(y, bg);
+
+        // Top bar: EXIT button + title
+        let _ = RoundedRectangle::with_equal_corners(
+            Rectangle::new(Point::new(8, 6), Size::new(54, 20)),
+            Size::new(4, 4),
+        )
+        .into_styled(PrimitiveStyle::with_fill(Rgb565::new(28, 36, 4)))
+        .draw(display);
+        let _ = Text::new("EXIT", Point::new(22, 19), text_exit).draw(display);
+        let _ = Text::new("USB STORAGE", Point::new(112, 20), text_pri).draw(display);
+
+        // Center: USB Flash Drive body
+        let _ = RoundedRectangle::with_equal_corners(
+            Rectangle::new(Point::new(92, 54), Size::new(104, 56)),
+            Size::new(8, 8),
+        )
+        .into_styled(
+            PrimitiveStyleBuilder::new()
+                .fill_color(body_fill)
+                .stroke_color(border)
+                .stroke_width(2)
+                .build(),
+        )
+        .draw(display);
+        let _ = Rectangle::new(Point::new(108, 76), Size::new(52, 12))
+            .into_styled(PrimitiveStyle::with_fill(border))
+            .draw(display);
+
+        // USB Flash Drive connector tip (RED = disconnected, GREEN = connected)
+        let _ = Rectangle::new(Point::new(196, 64), Size::new(34, 36))
+            .into_styled(PrimitiveStyle::with_fill(tip_color))
+            .draw(display);
+        let _ = Rectangle::new(Point::new(208, 72), Size::new(12, 6))
+            .into_styled(PrimitiveStyle::with_fill(bg))
+            .draw(display);
+        let _ = Rectangle::new(Point::new(208, 86), Size::new(12, 6))
+            .into_styled(PrimitiveStyle::with_fill(bg))
+            .draw(display);
+
+        // Status line
+        let (status, status_x) = if connected {
+            ("CONNECTED  (PRESS BACK/OK TO EXIT)", 58)
+        } else {
+            ("DISCONNECTED  (PRESS BACK/OK TO EXIT)", 49)
+        };
+        let _ = Text::new(status, Point::new(status_x, 144), text_sub).draw(display);
+
+        let _ = display.flush_strip().await;
+        y += STRIP_HEIGHT;
     }
 }
 
-impl ErrorType for CdcWriter<'_, '_> {
-    type Error = CdcIoError;
-}
+/// Dedicated, maximum-speed Boot-Time USB Storage Mode.
+///
+/// Runs ONLY Display, Exit button watcher, direct 20 MHz SPI SD access, and pure USB-OTG MSC.
+/// Pressing Back or Encoder click tears down USB-OTG, sets `SKIP_MSC_ONCE` in RTC memory, and
+/// soft-reboots into the normal Main Menu with hardware USB-Serial/JTAG active.
+#[cfg(feature = "has-sd")]
+pub async fn run_dedicated_usb_storage_mode(
+    display_dev: DisplayDevice,
+    strip_buf: &'static mut [u8],
+    mut enc: EncoderInputs,
+    sd_dev: SdCardDevice,
+    usb_res: UsbOtgResources,
+) -> ! {
+    let mut display = DisplayDriver::new(display_dev, strip_buf);
+    display.init().await;
+    draw_usb_storage_screen(&mut display, false).await;
+    display.set_brightness(DisplayBrightness::Pct80);
 
-impl Write for CdcWriter<'_, '_> {
-    async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
-        if buf.is_empty() {
-            return Ok(0);
+    // Initialize SD card directly at 400 kHz, then switch to 20 MHz (fallback to board data_khz).
+    let spi_bus = sd_dev.spi_bus;
+    let init_khz = sd_dev.spi_profile.init_khz;
+    let fallback_khz = sd_dev.spi_profile.data_khz;
+    let mut storage = StorageManager::new(sd_dev);
+    let mut active_data_khz = DEDICATED_MSC_SD_KHZ;
+    let mut initial_blocks = 0u32;
+
+    {
+        let _gate = SPI_TRANSACTION_GATE.lock().await;
+        if set_spi_freq_khz(spi_bus, init_khz).await.is_ok() {
+            let _ = storage.block_count();
         }
-        let n = buf.len().min(64);
-        self.0
-            .write_packet(&buf[..n])
-            .await
-            .map_err(|_| CdcIoError)?;
-        Ok(n)
-    }
-
-    async fn flush(&mut self) -> Result<(), Self::Error> {
-        Ok(())
-    }
-}
-
-async fn run_cdc_cli<'d>(mut cdc: CdcAcmClass<'d, OtgDriver<'d>>) -> ! {
-    let mut line_buf = LineBuffer::new();
-    let mut rx_buf = [0u8; 64];
-
-    loop {
-        cdc.wait_connection().await;
-        let _ = cdc.write_packet(b"\r\nether> ").await;
-
-        loop {
-            let n = match cdc.read_packet(&mut rx_buf).await {
-                Ok(n) => n,
-                Err(_) => break,
-            };
-            for &b in &rx_buf[..n] {
-                let Some(line) = line_buf.push_byte(b) else {
-                    continue;
-                };
-                let Some(cmd) = parse_cli_line(line) else {
-                    continue;
-                };
-                let mut writer = CdcWriter(&mut cdc);
-                dispatch_cli_command(cmd, &mut writer).await;
+        if set_spi_freq_khz(spi_bus, DEDICATED_MSC_SD_KHZ).await.is_ok() {
+            initial_blocks = storage.block_count().unwrap_or(0);
+        }
+        if initial_blocks == 0 {
+            active_data_khz = fallback_khz;
+            storage.mark_uninit();
+            if set_spi_freq_khz(spi_bus, init_khz).await.is_ok() {
+                let _ = storage.block_count();
+            }
+            if set_spi_freq_khz(spi_bus, fallback_khz).await.is_ok() {
+                initial_blocks = storage.block_count().unwrap_or(0);
             }
         }
     }
+
+    USB_MSC_READ_SECTORS.store(0, Ordering::Relaxed);
+    USB_MSC_WRITE_SECTORS.store(0, Ordering::Relaxed);
+    USB_MSC_ACTIVE.store(true, Ordering::Release);
+    reset_usb_msc_configured();
+
+    // Ensure any held button on power-on is released before arming EXIT.
+    Timer::after(Duration::from_millis(50)).await;
+    if enc.key.is_low() {
+        enc.key.wait_for_high().await;
+    }
+    if enc.back.is_low() {
+        enc.back.wait_for_high().await;
+    }
+
+    let UsbMscOnlyDevice {
+        mut device,
+        mut msc,
+    } = init_usb_msc_only(usb_res);
+    msc.set_initial_blocks(initial_blocks);
+
+    let exit_fut = async {
+        loop {
+            let _ = select(enc.back.wait_for_low(), enc.key.wait_for_low()).await;
+            Timer::after(Duration::from_millis(30)).await;
+            if enc.back.is_low() || enc.key.is_low() {
+                break;
+            }
+        }
+    };
+
+    {
+        let ui_watcher = async {
+            let mut last_connected = false;
+            loop {
+                let connected = wait_usb_msc_configured().await;
+                if connected != last_connected {
+                    last_connected = connected;
+                    draw_usb_storage_screen(&mut display, connected).await;
+                }
+            }
+        };
+
+        let usb_work = join3(
+            device.run(),
+            msc.run_direct(&mut storage, spi_bus, init_khz, active_data_khz),
+            ui_watcher,
+        );
+        let _ = select(usb_work, exit_fut).await;
+    }
+
+    // Cleanly tear down USB-OTG so the host PC detects disconnect, then reboot to Main Menu.
+    USB_MSC_ACTIVE.store(false, Ordering::Release);
+    drop(msc);
+    drop(device);
+    Timer::after(Duration::from_millis(60)).await;
+    crate::sys::usb_config::set_skip_msc_once();
+    esp_hal::system::software_reset();
 }
 
 enum HidWriteError {
@@ -195,43 +331,8 @@ async fn send_ducky_event<'d>(
 }
 
 #[embassy_executor::task]
-pub async fn usb_hid_task(usb_res: UsbOtgResources, boot_cfg: UsbConfig) {
+pub async fn usb_hid_task(usb_res: UsbOtgResources) {
     UI_FIRST_FRAME_USB.wait().await;
-
-    if boot_cfg.usb_msc_enabled {
-        USB_MSC_READ_SECTORS.store(0, Ordering::Relaxed);
-        USB_MSC_WRITE_SECTORS.store(0, Ordering::Relaxed);
-        USB_MSC_ACTIVE.store(true, Ordering::Release);
-        let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
-            r: 220,
-            g: 140,
-            b: 0,
-        }));
-
-        // Ensure SD card is initialized and block capacity is ready before USB enumeration begins.
-        let mut initial_blocks = 0u32;
-        for _ in 0..5 {
-            initial_blocks = msc_sd_block_count().await;
-            if initial_blocks > 0 {
-                break;
-            }
-            Timer::after(Duration::from_millis(150)).await;
-        }
-
-        let UsbMscDevice {
-            mut device,
-            mut msc,
-            cdc,
-        } = init_usb_msc_mode(usb_res, boot_cfg.serial_cli_enabled);
-        msc.set_initial_blocks(initial_blocks);
-
-        if let Some(cdc_class) = cdc {
-            let _ = join3(device.run(), msc.run(), run_cdc_cli(cdc_class)).await;
-        } else {
-            let _ = join(device.run(), msc.run()).await;
-        }
-        return;
-    }
 
     let first_cmd = loop {
         match USB_COMMANDS.receive().await {
