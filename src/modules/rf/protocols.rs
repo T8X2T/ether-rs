@@ -352,7 +352,24 @@ pub fn encode_ook(decoded: &DecodedSubGhz) -> Vec<i32, 256> {
             let _ = out.push(te_c);
             let _ = out.push(-(39 * te_c));
         }
-        SubGhzProtocol::FaacSlh | SubGhzProtocol::NiceFlorS => {}
+        SubGhzProtocol::NiceFlorS => {
+            let te_n = decoded.te_us.clamp(350, 700) as i32;
+            let _ = out.push(3 * te_n);
+            let _ = out.push(-(3 * te_n));
+            for i in (0..52u8).rev() {
+                let is_one = ((decoded.key >> i) & 1) == 1;
+                if is_one {
+                    let _ = out.push(2 * te_n);
+                    let _ = out.push(-te_n);
+                } else {
+                    let _ = out.push(te_n);
+                    let _ = out.push(-(2 * te_n));
+                }
+            }
+            let _ = out.push(3 * te_n);
+            let _ = out.push(-(38 * te_n));
+        }
+        SubGhzProtocol::FaacSlh => {}
     }
     out
 }
@@ -360,6 +377,7 @@ pub fn encode_ook(decoded: &DecodedSubGhz) -> Vec<i32, 256> {
 pub fn decode_ook(timings: &[i32]) -> Option<DecodedSubGhz> {
     decode_keeloq(timings)
         .or_else(|| decode_somfy_telis(timings))
+        .or_else(|| decode_nice_flor_s(timings))
         .or_else(|| decode_linear(timings))
         .or_else(|| decode_chamberlain(timings))
         .or_else(|| decode_princeton_or_ev1527(timings))
@@ -734,6 +752,71 @@ fn decode_chamberlain(timings: &[i32]) -> Option<DecodedSubGhz> {
                 te,
             ));
         }
+    }
+    None
+}
+
+/// Decodes Nice Flor-S 52-bit OOK frames (TE ~500 us, 1:2 ratio, ~1500 us header pulse/gap).
+fn decode_nice_flor_s(timings: &[i32]) -> Option<DecodedSubGhz> {
+    if timings.len() < 106 {
+        return None;
+    }
+
+    for start in 0..=timings.len().saturating_sub(106) {
+        let (Some(&hdr_h), Some(&hdr_l_raw)) = (timings.get(start), timings.get(start + 1)) else {
+            break;
+        };
+        if hdr_h <= 0 || hdr_l_raw >= 0 {
+            continue;
+        }
+        let hdr_l = hdr_l_raw.saturating_abs();
+        if !(1000..=2200).contains(&hdr_h) || !(1000..=2200).contains(&hdr_l) {
+            continue;
+        }
+        let hdr_te = hdr_h.saturating_add(hdr_l) / 6;
+        if !(350..=700).contains(&hdr_te) {
+            continue;
+        }
+
+        let mut te_sum: i32 = 0;
+        let mut key: u64 = 0;
+        let mut valid = true;
+
+        for bit in 0..52usize {
+            let (Some(&hi), Some(&lo)) = (
+                timings.get(start + 2 + bit * 2),
+                timings.get(start + 2 + bit * 2 + 1),
+            ) else {
+                valid = false;
+                break;
+            };
+            if hi <= 0 || lo >= 0 {
+                valid = false;
+                break;
+            }
+            let lo_abs = lo.saturating_abs();
+            let unit = hi.saturating_add(lo_abs) / 3;
+            if !(350..=700).contains(&unit) {
+                valid = false;
+                break;
+            }
+            te_sum = te_sum.saturating_add(unit);
+            if hi > lo_abs.saturating_mul(3) / 2 {
+                key = (key << 1) | 1;
+            } else if lo_abs > hi.saturating_mul(3) / 2 {
+                key <<= 1;
+            } else {
+                valid = false;
+                break;
+            }
+        }
+
+        if !valid {
+            continue;
+        }
+
+        let te = (te_sum / 52) as u16;
+        return Some(DecodedSubGhz::fixed(SubGhzProtocol::NiceFlorS, key, 52, te));
     }
     None
 }
@@ -1134,5 +1217,21 @@ mod tests {
 
         let c10 = DecodedSubGhz::fixed(SubGhzProtocol::Chamberlain, 0x02B5, 10, 1000);
         assert_eq!(decode_ook(&encode_ook(&c10)), Some(c10));
+    }
+
+    #[test]
+    fn nice_flor_s_roundtrip() {
+        assert_eq!(
+            SubGhzProtocol::from_flipper_name("Nice Flor S"),
+            Some(SubGhzProtocol::NiceFlorS)
+        );
+        assert_eq!(
+            SubGhzProtocol::from_flipper_name("NiceFlorS"),
+            Some(SubGhzProtocol::NiceFlorS)
+        );
+
+        let key = 0x000A_BCDE_F123_4567 & ((1u64 << 52) - 1);
+        let flor_s = DecodedSubGhz::fixed(SubGhzProtocol::NiceFlorS, key, 52, 500);
+        assert_eq!(decode_ook(&encode_ook(&flor_s)), Some(flor_s));
     }
 }
