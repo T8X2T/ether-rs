@@ -15,9 +15,6 @@ const READ_TOKEN_TIMEOUT_MS: u64 = 200;
 const WRITE_BUSY_TIMEOUT_MS: u64 = 500;
 const POLL_CHUNK_LEN: usize = 16;
 
-static FF_16: [u8; POLL_CHUNK_LEN] = [0xFF; POLL_CHUNK_LEN];
-static FF_512: [u8; SD_BLOCK_SIZE] = [0xFF; SD_BLOCK_SIZE];
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SdSpiError {
     Bus,
@@ -121,10 +118,11 @@ impl SdSpiCore {
         timeout_ms: u64,
     ) -> Result<(), SdSpiError> {
         let start = tx.now_ms();
+        let ff16 = [0xFFu8; POLL_CHUNK_LEN];
         let mut buf = [0u8; POLL_CHUNK_LEN];
         let mut iters: u32 = 0;
         loop {
-            tx.transfer(&mut buf, &FF_16)
+            tx.transfer(&mut buf, &ff16)
                 .await
                 .map_err(|_| SdSpiError::Bus)?;
             if buf.contains(&0xFF) {
@@ -169,10 +167,11 @@ impl SdSpiCore {
         // (CMD0/8/16/41/55/58/59) or CMD12, a single 16-byte burst is safe; for CMD9/17/18/24/25,
         // we MUST NOT accidentally consume the 0xFE data token or extra bytes!
         // Therefore, poll R1 byte-by-byte (typically 1-2 iterations) so the stream stays aligned!
+        let ff4 = [0xFFu8; 4];
         let mut rx1 = [0xFFu8; 1];
         let mut r1 = 0xFFu8;
         for _ in 0..16 {
-            tx.transfer(&mut rx1, &FF_16[..1])
+            tx.transfer(&mut rx1, &ff4[..1])
                 .await
                 .map_err(|_| SdSpiError::Bus)?;
             if (rx1[0] & 0x80) == 0 {
@@ -187,7 +186,7 @@ impl SdSpiCore {
         let mut extra = [0u8; 4];
         if extra_bytes > 0 {
             let n = extra_bytes.min(4);
-            tx.transfer(&mut extra[..n], &FF_16[..n])
+            tx.transfer(&mut extra[..n], &ff4[..n])
                 .await
                 .map_err(|_| SdSpiError::Bus)?;
         }
@@ -226,11 +225,13 @@ impl SdSpiCore {
         timeout_ms: u64,
     ) -> Result<(), SdSpiError> {
         let start = tx.now_ms();
+        // Keep TX dummy buffers in RAM/stack (never .rodata Flash) for ESP32-S3 GDMA safety.
+        let ff16 = [0xFFu8; POLL_CHUNK_LEN];
         let mut poll = [0xFFu8; POLL_CHUNK_LEN];
         let mut iters: u32 = 0;
 
         let (tok, tok_idx) = loop {
-            tx.transfer(&mut poll, &FF_16)
+            tx.transfer(&mut poll, &ff16)
                 .await
                 .map_err(|_| SdSpiError::Bus)?;
             if let Some(k) = poll.iter().position(|&b| b != 0xFF) {
@@ -256,19 +257,22 @@ impl SdSpiCore {
 
         let crc_from_poll = trailing.len().saturating_sub(out.len()).min(2);
 
-        let mut offset = payload_from_poll;
-        while offset < out.len() {
-            let chunk_len = (out.len() - offset).min(FF_512.len());
-            tx.transfer(&mut out[offset..offset + chunk_len], &FF_512[..chunk_len])
-                .await
-                .map_err(|_| SdSpiError::Bus)?;
-            offset += chunk_len;
+        if payload_from_poll < out.len() {
+            let ff_blk = [0xFFu8; SD_BLOCK_SIZE];
+            let mut offset = payload_from_poll;
+            while offset < out.len() {
+                let chunk_len = (out.len() - offset).min(ff_blk.len());
+                tx.transfer(&mut out[offset..offset + chunk_len], &ff_blk[..chunk_len])
+                    .await
+                    .map_err(|_| SdSpiError::Bus)?;
+                offset += chunk_len;
+            }
         }
 
         let rem_crc = 2 - crc_from_poll;
         if rem_crc > 0 {
             let mut crc_buf = [0u8; 2];
-            tx.transfer(&mut crc_buf[..rem_crc], &FF_16[..rem_crc])
+            tx.transfer(&mut crc_buf[..rem_crc], &ff16[..rem_crc])
                 .await
                 .map_err(|_| SdSpiError::Bus)?;
         }
@@ -284,12 +288,13 @@ impl SdSpiCore {
         init_khz: u32,
         data_khz: u32,
     ) -> Result<u32, SdSpiError> {
-        // >= 74 dummy clocks (80 clocks = 10 x 0xFF) with CS HIGH at 400 kHz.
+        // >= 74 dummy clocks (96 clocks = 12 x 0xFF in stack RAM) with CS HIGH at 400 kHz.
         tx.set_cs(false).await;
         tx.set_freq_khz(init_khz)
             .await
             .map_err(|_| SdSpiError::Bus)?;
-        tx.write(&[0xFFu8; 10])
+        let dummy = [0xFFu8; 12];
+        tx.write(&dummy)
             .await
             .map_err(|_| SdSpiError::Bus)?;
 
@@ -356,11 +361,12 @@ impl SdSpiCore {
             }
         }
 
-        // Switch SPI to fast data clock and read CMD9 CSD
+        // Read CMD9 CSD at 400 kHz before switching to fast clock.
+        let blocks = self.read_csd_blocks(tx).await?;
         tx.set_freq_khz(data_khz)
             .await
             .map_err(|_| SdSpiError::Bus)?;
-        self.read_csd_blocks(tx).await
+        Ok(blocks)
     }
 
     async fn read_csd_blocks<T: AsyncSdTransport>(&self, tx: &mut T) -> Result<u32, SdSpiError> {
@@ -458,8 +464,9 @@ impl SdSpiCore {
                 tx.write(&[0xFF, 0xFF])
                     .await
                     .map_err(|_| SdSpiError::Bus)?;
+                let ff1 = [0xFFu8; 1];
                 let mut resp = [0xFFu8; 1];
-                tx.transfer(&mut resp, &FF_16[..1])
+                tx.transfer(&mut resp, &ff1)
                     .await
                     .map_err(|_| SdSpiError::Bus)?;
                 if (resp[0] & 0x1F) != 0x05 {
@@ -485,8 +492,9 @@ impl SdSpiCore {
                     tx.write(&[0xFF, 0xFF])
                         .await
                         .map_err(|_| SdSpiError::Bus)?;
+                    let ff1 = [0xFFu8; 1];
                     let mut resp = [0xFFu8; 1];
-                    tx.transfer(&mut resp, &FF_16[..1])
+                    tx.transfer(&mut resp, &ff1)
                         .await
                         .map_err(|_| SdSpiError::Bus)?;
                     if (resp[0] & 0x1F) != 0x05 {
@@ -633,14 +641,9 @@ mod xtensa_impl {
             self.core.write_blocks(&mut tx, start_lba, blocks).await
         }
 
-        /// Ensures `SD_CS` is HIGH and emits 8 trailing `0xFF` clocks (for clean EXIT teardown).
-        pub async fn deselect_idle(&mut self) {
-            let _gate = SPI_TRANSACTION_GATE.lock().await;
-            let mut tx = EspSdTransport {
-                spi_bus: self.spi_bus,
-                cs: &mut self.cs,
-            };
-            self.core.deselect(&mut tx).await;
+        /// Immediately drives `SD_CS` HIGH without touching async SPI DMA (100% hang-proof on EXIT).
+        pub fn force_cs_high(&mut self) {
+            self.cs.set_high();
         }
     }
 }

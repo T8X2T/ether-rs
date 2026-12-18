@@ -174,10 +174,11 @@ async fn main(spawner: Spawner) {
     keep_power.latch_on();
 
     let usb_cfg = crate::sys::usb_config::load_from_flash();
-    let skip_msc = crate::sys::usb_config::take_skip_msc_once();
+    let reset_reason = esp_hal::system::reset_reason();
+    let (skip_reg, skip_msc) = crate::sys::usb_config::take_skip_msc_once_with_raw();
     println!(
-        "[boot] UsbConfig: msc={} cli={} skip_once={}",
-        usb_cfg.usb_msc_enabled, usb_cfg.serial_cli_enabled, skip_msc
+        "[boot] UsbConfig: msc={} cli={} skip_once={} (reg=0x{:08X} rst={:?})",
+        usb_cfg.usb_msc_enabled, usb_cfg.serial_cli_enabled, skip_msc, skip_reg, reset_reason
     );
     #[cfg(all(feature = "has-usb", feature = "has-sd"))]
     if crate::sys::usb_config::should_enter_dedicated_msc(usb_cfg, skip_msc) {
@@ -188,6 +189,9 @@ async fn main(spawner: Spawner) {
             board.encoder,
             board.sdcard,
             board.usb,
+            reset_reason,
+            skip_reg,
+            skip_msc,
         )
         .await;
     }

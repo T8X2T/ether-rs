@@ -330,7 +330,7 @@ impl MscEngine {
                 let alloc_len = if cdb_alloc > 0 {
                     (cbw.data_transfer_len as usize).min(cdb_alloc)
                 } else {
-                    0
+                    cbw.data_transfer_len as usize
                 };
                 if evpd {
                     if cbw.cb[2] == 0x00 {
@@ -359,7 +359,7 @@ impl MscEngine {
                 let alloc = if cdb_alloc > 0 {
                     (cbw.data_transfer_len as usize).min(cdb_alloc)
                 } else {
-                    0
+                    cbw.data_transfer_len as usize
                 };
                 let len = alloc.min(resp.len());
                 let _ = io.write_data_in(&resp[..len]).await;

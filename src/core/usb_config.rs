@@ -119,31 +119,39 @@ mod flash_store {
     const USB_CONFIG_FLASH_OFFSET: u32 = 0xE000;
     const FLASH_SECTOR_SIZE: u32 = 4096;
 
-    /// Sets the one-shot RTC scratch flag so the next soft-reboot skips Dedicated USB Storage Mode.
+    /// Sets the one-shot RTC scratch flag (`LPWR::store7`, unused by ESP-IDF bootloader and `esp-hal`)
+    /// so the next `software_reset()` skips Dedicated USB Storage Mode.
     pub fn set_skip_msc_once() {
         esp_hal::peripherals::LPWR::regs()
-            .store0()
+            .store7()
             .write(|w| unsafe { w.bits(SKIP_MSC_ONCE_MAGIC) });
     }
 
-    /// Reads and clears the one-shot RTC scratch flag. Returns `true` if set.
-    pub fn take_skip_msc_once() -> bool {
-        let store0 = esp_hal::peripherals::LPWR::regs().store0();
-        let mut val = store0.read().bits();
+    /// Reads the raw `LPWR::store7` register and clears it if it matches `SKIP_MSC_ONCE_MAGIC`.
+    /// Returns `(raw_before_clear, was_set)`.
+    pub fn take_skip_msc_once_with_raw() -> (u32, bool) {
+        let store7 = esp_hal::peripherals::LPWR::regs().store7();
+        let raw = store7.read().bits();
+        let mut val = raw;
         if take_skip_msc_once_from_reg(&mut val) {
-            store0.write(|w| unsafe { w.bits(val) });
-            true
+            store7.write(|w| unsafe { w.bits(val) });
+            (raw, true)
         } else {
-            false
+            (raw, false)
         }
+    }
+
+    /// Soft-disconnects USB-OTG by asserting `USB0.dctl.sftdiscon = 1` (drops D+ pull-up).
+    /// MUST be called BEFORE dropping `UsbDevice`/`OtgDriver`, while `USB0` peripheral clock is enabled!
+    pub fn soft_disconnect_usb_otg() {
+        esp_hal::peripherals::USB0::regs()
+            .dctl()
+            .modify(|_, w| w.sftdiscon().set_bit());
     }
 
     /// Restores the ESP32-S3 internal USB PHY routing back to hardware `USB_SERIAL_JTAG`.
     ///
-    /// `esp-hal`'s `otg_fs` driver sets `LPWR.usb_conf.{sw_hw_usb_phy_sel, sw_usb_phy_sel}` in the
-    /// RTC domain (which survives `software_reset()`), and `Bus::drop` leaves them set. Clearing
-    /// them here ensures `USB_SERIAL_JTAG` (`espflash` / `cargo run --release` / CLI) works cleanly
-    /// after exiting Dedicated USB Storage Mode.
+    /// Touches only RTC `LPWR.usb_conf` and `USB_WRAP.otg_conf` (safe even after `USB0` clock is gated).
     pub fn restore_usb_serial_jtag_phy() {
         esp_hal::peripherals::LPWR::regs().usb_conf().modify(|_, w| {
             w.sw_hw_usb_phy_sel().clear_bit();
@@ -155,15 +163,6 @@ mod flash_store {
                 w.usb_pad_enable().clear_bit();
                 w.phy_sel().clear_bit()
             });
-    }
-
-    /// Soft-disconnects USB-OTG (drops D+ pull-up so the host OS detects clean detach) and
-    /// restores internal USB PHY routing to hardware `USB_SERIAL_JTAG`.
-    pub fn disconnect_usb_otg_and_restore_jtag() {
-        esp_hal::peripherals::USB0::regs()
-            .dctl()
-            .modify(|_, w| w.sftdiscon().set_bit());
-        restore_usb_serial_jtag_phy();
     }
 
     #[repr(C, align(4))]
@@ -196,8 +195,8 @@ mod flash_store {
 
 #[cfg(target_arch = "xtensa")]
 pub use flash_store::{
-    disconnect_usb_otg_and_restore_jtag, load_from_flash, restore_usb_serial_jtag_phy,
-    save_to_flash, set_skip_msc_once, take_skip_msc_once,
+    load_from_flash, restore_usb_serial_jtag_phy, save_to_flash, set_skip_msc_once,
+    soft_disconnect_usb_otg, take_skip_msc_once_with_raw,
 };
 
 #[cfg(test)]

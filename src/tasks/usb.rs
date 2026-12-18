@@ -167,6 +167,9 @@ pub async fn run_dedicated_usb_storage_mode(
     mut enc: EncoderInputs,
     sd_dev: SdCardDevice,
     usb_res: UsbOtgResources,
+    reset_reason: Option<esp_hal::rtc_cntl::SocResetReason>,
+    skip_reg: u32,
+    skip_once: bool,
 ) -> ! {
     let mut display = DisplayDriver::new(display_dev, strip_buf);
     display.init().await;
@@ -174,46 +177,66 @@ pub async fn run_dedicated_usb_storage_mode(
     // Initialize SD card via pure-async continuous-CS driver (400 kHz -> 16 MHz).
     let fallback_khz = sd_dev.spi_profile.data_khz;
     let mut sd = EspSdCard::new(sd_dev, DEDICATED_MSC_SD_KHZ);
-    let mut initial_blocks = sd.init_and_query_blocks().await.unwrap_or(0);
-    if initial_blocks == 0 && fallback_khz != DEDICATED_MSC_SD_KHZ {
+    let mut init_res = sd.init_and_query_blocks().await;
+    if init_res.is_err() && fallback_khz != DEDICATED_MSC_SD_KHZ {
         sd.set_data_khz(fallback_khz);
-        initial_blocks = sd.init_and_query_blocks().await.unwrap_or(0);
+        init_res = sd.init_and_query_blocks().await;
     }
 
     let batch_buf = MSC_BATCH_BUF.init([[0u8; 512]; MSC_BATCH_BLOCKS]);
 
     // One-time Pre-USB SD self-test (64 sequential sectors = 32 KiB + MBR 0x55AA verification)
     let mut selftest_line: String<48> = String::new();
-    if initial_blocks == 0 {
-        let _ = write!(selftest_line, "SD ERR: NO CARD");
-    } else {
-        let t0 = Instant::now();
-        let mut read_ok = true;
-        let mut mbr_ok = false;
-        let test_sectors = initial_blocks.min(64);
-        let mut lba = 0u32;
-        while lba < test_sectors {
-            let chunk = ((test_sectors - lba) as usize).min(MSC_BATCH_BLOCKS);
-            if sd.read_blocks(lba, &mut batch_buf[..chunk]).await.is_err() {
-                read_ok = false;
-                break;
+    let mut err_detail: String<32> = String::new();
+    let mut initial_blocks: u32 = 0;
+    let mut sd_ok = false;
+    let mut elapsed_ms: u64 = 0;
+    let mut mbr_ok = false;
+
+    match init_res {
+        Ok(blocks) if blocks > 0 => {
+            initial_blocks = blocks;
+            let t0 = Instant::now();
+            let test_sectors = blocks.min(64);
+            let mut lba = 0u32;
+            let mut read_err = None;
+            while lba < test_sectors {
+                let chunk = ((test_sectors - lba) as usize).min(MSC_BATCH_BLOCKS);
+                if let Err(e) = sd.read_blocks(lba, &mut batch_buf[..chunk]).await {
+                    read_err = Some(e);
+                    break;
+                }
+                if lba == 0 {
+                    mbr_ok = batch_buf[0][510] == 0x55 && batch_buf[0][511] == 0xAA;
+                }
+                lba += chunk as u32;
             }
-            if lba == 0 {
-                mbr_ok = batch_buf[0][510] == 0x55 && batch_buf[0][511] == 0xAA;
+            elapsed_ms = t0.elapsed().as_millis();
+            match read_err {
+                None => {
+                    sd_ok = true;
+                    let _ = write!(err_detail, "none");
+                    let _ = write!(
+                        selftest_line,
+                        "SD {}MHz 32K={}ms MBR:{}",
+                        sd.data_khz() / 1000,
+                        elapsed_ms,
+                        if mbr_ok { "OK" } else { "NO" }
+                    );
+                }
+                Some(e) => {
+                    let _ = write!(err_detail, "Read({:?})", e);
+                    let _ = write!(selftest_line, "SD ERR: Read({:?})", e);
+                }
             }
-            lba += chunk as u32;
         }
-        let elapsed_ms = t0.elapsed().as_millis();
-        if read_ok {
-            let _ = write!(
-                selftest_line,
-                "SD {}MHz 32K={}ms MBR:{}",
-                sd.data_khz() / 1000,
-                elapsed_ms,
-                if mbr_ok { "OK" } else { "NO" }
-            );
-        } else {
-            let _ = write!(selftest_line, "SD ERR: READ FAIL");
+        Ok(_) => {
+            let _ = write!(err_detail, "ZeroBlocks");
+            let _ = write!(selftest_line, "SD ERR: ZeroBlocks");
+        }
+        Err(e) => {
+            let _ = write!(err_detail, "Init({:?})", e);
+            let _ = write!(selftest_line, "SD ERR: Init({:?})", e);
         }
     }
 
@@ -231,8 +254,24 @@ pub async fn run_dedicated_usb_storage_mode(
     USB_MSC_ACTIVE.store(true, Ordering::Release);
     reset_usb_msc_state();
 
+    // Mandatory pre-OTG serial boot diagnostics (printed while hardware USB-Serial/JTAG is still active).
+    esp_println::println!(
+        "[msc-boot] rst={:?} skip_reg=0x{:08X} skip_once={}",
+        reset_reason,
+        skip_reg,
+        skip_once
+    );
+    esp_println::println!(
+        "[msc-boot] sd_ok={} blocks={} 32k_ms={} mbr={} err={}",
+        sd_ok,
+        initial_blocks,
+        elapsed_ms,
+        if mbr_ok { "ok" } else { "err" },
+        err_detail.as_str()
+    );
+    Timer::after(Duration::from_millis(60)).await;
+
     // Ensure any held button on power-on is released before arming EXIT.
-    Timer::after(Duration::from_millis(50)).await;
     if enc.key.is_low() {
         enc.key.wait_for_high().await;
     }
@@ -248,8 +287,10 @@ pub async fn run_dedicated_usb_storage_mode(
 
     let exit_fut = async {
         loop {
-            let _ = select(enc.back.wait_for_low(), enc.key.wait_for_low()).await;
-            Timer::after(Duration::from_millis(30)).await;
+            if !enc.back.is_low() && !enc.key.is_low() {
+                let _ = select(enc.back.wait_for_low(), enc.key.wait_for_low()).await;
+            }
+            Timer::after(Duration::from_millis(25)).await;
             if enc.back.is_low() || enc.key.is_low() {
                 break;
             }
@@ -287,20 +328,24 @@ pub async fn run_dedicated_usb_storage_mode(
         let _ = select(usb_work, exit_fut).await;
     }
 
-    // Bulletproof EXIT teardown:
-    // 1. Stop USB-OTG, soft-disconnect D+ pull-up, and restore hardware USB-Serial/JTAG PHY.
+    // Bulletproof EXIT teardown (strict order prevents clock-gated USB0 AHB hang):
+    // 1. Persist one-shot SKIP_MSC_ONCE in RTC LPWR::store7 FIRST so even any fault still boots Main Menu.
+    crate::sys::usb_config::set_skip_msc_once();
     USB_MSC_ACTIVE.store(false, Ordering::Release);
+
+    // 2. Soft-disconnect D+ pull-up WHILE USB0 peripheral clock is still enabled (BEFORE drop(device)!).
+    crate::sys::usb_config::soft_disconnect_usb_otg();
+    Timer::after(Duration::from_millis(40)).await;
     drop(msc);
     drop(device);
-    crate::sys::usb_config::disconnect_usb_otg_and_restore_jtag();
 
-    // 2. Turn off backlight and deselect SD_CS with 8 trailing clocks so SPI2 bus is completely idle.
+    // 3. Restore internal USB PHY routing back to hardware USB-Serial/JTAG (safe after USB0 is dropped).
+    crate::sys::usb_config::restore_usb_serial_jtag_phy();
+
+    // 4. Turn off backlight and force SD_CS HIGH (pure GPIO write, zero async DMA hang risk), then reset.
     display.set_backlight_off();
-    sd.deselect_idle().await;
-
-    // 3. Persist one-shot SKIP_MSC_ONCE in RTC LPWR::store0, wait for host detach, then reset.
-    crate::sys::usb_config::set_skip_msc_once();
-    Timer::after(Duration::from_millis(80)).await;
+    sd.force_cs_high();
+    Timer::after(Duration::from_millis(40)).await;
     esp_hal::system::software_reset();
 }
 
