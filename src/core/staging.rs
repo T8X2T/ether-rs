@@ -173,6 +173,54 @@ impl NfcStagingSlot {
     }
 }
 
+/// Reusable, cancel-safe `.bss` byte scratch slot backed by `StaticCell<[u8; N]>`.
+/// Lazily zero-initialized in place on first lock (never panics on re-entry, zero stack temporary).
+pub struct ByteScratchSlot<const N: usize> {
+    ptr: Mutex<CriticalSectionRawMutex, Option<&'static mut [u8; N]>>,
+    cell: StaticCell<[u8; N]>,
+}
+
+pub struct ByteScratchGuard<'a, const N: usize> {
+    guard: MutexGuard<'a, CriticalSectionRawMutex, Option<&'static mut [u8; N]>>,
+}
+
+impl<const N: usize> Deref for ByteScratchGuard<'_, N> {
+    type Target = [u8; N];
+
+    fn deref(&self) -> &Self::Target {
+        match self.guard.as_deref() {
+            Some(r) => r,
+            None => unreachable!(),
+        }
+    }
+}
+
+impl<const N: usize> DerefMut for ByteScratchGuard<'_, N> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self.guard.as_deref_mut() {
+            Some(r) => r,
+            None => unreachable!(),
+        }
+    }
+}
+
+impl<const N: usize> ByteScratchSlot<N> {
+    pub const fn new() -> Self {
+        Self {
+            ptr: Mutex::new(None),
+            cell: StaticCell::new(),
+        }
+    }
+
+    pub async fn lock(&'static self) -> ByteScratchGuard<'static, N> {
+        let mut guard = self.ptr.lock().await;
+        if guard.is_none() {
+            *guard = Some(init_zeroed_array(&self.cell));
+        }
+        ByteScratchGuard { guard }
+    }
+}
+
 pub static HP_EXECUTOR: StaticCell<InterruptExecutor<0>> = StaticCell::new();
 #[cfg(any(feature = "has-wifi", feature = "has-ble"))]
 pub static ESP_WIFI_CTRL: StaticCell<EspWifiController<'static>> = StaticCell::new();
@@ -195,6 +243,12 @@ pub static NFC_CUSTOM_KEYS: Mutex<CriticalSectionRawMutex, Vec<[u8; 6], MAX_CUST
 pub static WEBUI_SD_BUF: Mutex<CriticalSectionRawMutex, [u8; 512]> = Mutex::new([0u8; 512]);
 pub static WEBUI_DIR_STAGING: StagingSlot<DirPage> = StagingSlot::new();
 pub static MSC_SECTOR_BUF: Mutex<CriticalSectionRawMutex, [u8; 512]> = Mutex::new([0u8; 512]);
+#[cfg(feature = "has-wifi")]
+pub static WIFI_DHCP_SCRATCH: ByteScratchSlot<2304> = ByteScratchSlot::new();
+#[cfg(feature = "has-wifi")]
+pub static WIFI_DNS_SCRATCH: ByteScratchSlot<2048> = ByteScratchSlot::new();
+#[cfg(feature = "has-wifi")]
+pub static WIFI_HTTP_SCRATCH: ByteScratchSlot<4096> = ByteScratchSlot::new();
 #[cfg(feature = "has-nrf24")]
 pub static NRF24_SPECTRUM_STAGING: Mutex<CriticalSectionRawMutex, Nrf24Spectrum> =
     Mutex::new(Nrf24Spectrum::new());

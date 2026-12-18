@@ -59,11 +59,45 @@ use embassy_futures::{
     select::{Either, Either3, select, select3},
     yield_now,
 };
+use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, mutex::Mutex};
 use embassy_time::{Duration, Timer};
 use esp_println::println;
 use heapless::{String, Vec};
+use static_cell::StaticCell;
 
 const SD_CHUNK_BYTES: usize = 512;
+
+/// `.bss`-backed scratch storage for `copy_or_move_entry_chunked` (~15.1 KiB) so these large
+/// queues and sector buffer are never embedded inside `storage_task`'s Embassy task-arena future.
+struct CopyMoveScratch {
+    work: Vec<(String<128>, String<128>), 32>,
+    dirs_to_delete: Vec<(String<128>, String<16>), 32>,
+    children: Vec<(String<16>, bool), 32>,
+    buf: [u8; SD_CHUNK_BYTES],
+}
+
+impl CopyMoveScratch {
+    fn init_in_place(slot: &mut core::mem::MaybeUninit<Self>) -> &mut Self {
+        let ptr = slot.as_mut_ptr();
+        unsafe {
+            core::ptr::addr_of_mut!((*ptr).work).write(Vec::new());
+            core::ptr::addr_of_mut!((*ptr).dirs_to_delete).write(Vec::new());
+            core::ptr::addr_of_mut!((*ptr).children).write(Vec::new());
+            core::ptr::write_bytes(core::ptr::addr_of_mut!((*ptr).buf), 0, 1);
+            slot.assume_init_mut()
+        }
+    }
+
+    fn clear(&mut self) {
+        self.work.clear();
+        self.dirs_to_delete.clear();
+        self.children.clear();
+    }
+}
+
+static COPY_MOVE_SCRATCH_PTR: Mutex<CriticalSectionRawMutex, Option<&'static mut CopyMoveScratch>> =
+    Mutex::new(None);
+static COPY_MOVE_SCRATCH_CELL: StaticCell<CopyMoveScratch> = StaticCell::new();
 
 /// Executes a single bounded SD operation under `SPI_TRANSACTION_GATE`, then releases
 /// the bus and yields cooperatively to other Thread-Mode tasks.
@@ -755,6 +789,7 @@ async fn copy_single_file_chunked(
     src_name: &str,
     dst_path: &str,
     dst_name: &str,
+    buf: &mut [u8; SD_CHUNK_BYTES],
 ) -> Result<(), StorageError> {
     if !is_valid_fat_name(dst_name) {
         return Err(StorageError::EndOfFile);
@@ -774,10 +809,9 @@ async fn copy_single_file_chunked(
 
     let mut offset: u32 = 0;
     let mut first = true;
-    let mut buf = [0u8; SD_CHUNK_BYTES];
     loop {
         let (n, eof) = sd_step(spi_bus, spi_bus.profile.data_khz, || {
-            storage.read_file_chunk_at_offset(src_path, src_name, offset, &mut buf)
+            storage.read_file_chunk_at_offset(src_path, src_name, offset, buf)
         })
         .await?;
         offset = offset.saturating_add(n as u32);
@@ -823,6 +857,11 @@ async fn copy_or_move_entry_chunked(
         return Err(StorageError::EndOfFile);
     }
 
+    let mut scratch_guard = COPY_MOVE_SCRATCH_PTR.lock().await;
+    let scratch = scratch_guard
+        .get_or_insert_with(|| CopyMoveScratch::init_in_place(COPY_MOVE_SCRATCH_CELL.uninit()));
+    scratch.clear();
+
     if !is_dir {
         // Auto-suffix `_C` when copying a file into the same folder under the same name
         if !is_move
@@ -851,6 +890,7 @@ async fn copy_or_move_entry_chunked(
             src_name,
             dst_path,
             dst_short.as_str(),
+            &mut scratch.buf,
         )
         .await?;
         if is_move {
@@ -885,37 +925,42 @@ async fn copy_or_move_entry_chunked(
         return Err(StorageError::EndOfFile);
     }
 
+    if is_move && (src_path.len() > 128 || src_name.len() > 16) {
+        return Err(StorageError::EndOfFile);
+    }
+
     sd_step(spi_bus, spi_bus.profile.data_khz, || {
         storage.make_dir(dst_path, dst_short.as_str())
     })
     .await?;
 
-    let mut work: Vec<(String<128>, String<128>), 32> = Vec::new();
-    let mut dirs_to_delete: Vec<(String<128>, String<16>), 32> = Vec::new();
-    work.push((src_root_dir, dst_root_dir))
+    scratch
+        .work
+        .push((src_root_dir, dst_root_dir))
         .map_err(|_| StorageError::EndOfFile)?;
     if is_move {
         let mut p: String<128> = String::new();
         p.push_str(src_path).map_err(|_| StorageError::EndOfFile)?;
         let mut n: String<16> = String::new();
         n.push_str(src_name).map_err(|_| StorageError::EndOfFile)?;
-        dirs_to_delete
+        scratch
+            .dirs_to_delete
             .push((p, n))
             .map_err(|_| StorageError::EndOfFile)?;
     }
 
-    while let Some((cur_src, cur_dst)) = work.pop() {
+    while let Some((cur_src, cur_dst)) = scratch.work.pop() {
         let mut skip = 0usize;
         loop {
-            let mut children: Vec<(String<16>, bool), 32> = Vec::new();
+            scratch.children.clear();
             let more = sd_step(spi_bus, spi_bus.profile.data_khz, || {
-                storage.list_raw_children_page(cur_src.as_str(), skip, &mut children)
+                storage.list_raw_children_page(cur_src.as_str(), skip, &mut scratch.children)
             })
             .await?;
-            let page_len = children.len();
+            let page_len = scratch.children.len();
 
             // Queue subdirectories first so any DFS stack/path overflow aborts before deleting files.
-            for (child_name, child_is_dir) in &children {
+            for (child_name, child_is_dir) in &scratch.children {
                 if *child_is_dir {
                     sd_step(spi_bus, spi_bus.profile.data_khz, || {
                         storage.make_dir(cur_dst.as_str(), child_name.as_str())
@@ -931,17 +976,21 @@ async fn copy_or_move_entry_chunked(
                     let mut next_d = cur_dst.clone();
                     push_path_segment(&mut next_d, child_name.as_str());
                     if is_move {
-                        dirs_to_delete
+                        scratch
+                            .dirs_to_delete
                             .push((cur_src.clone(), child_name.clone()))
                             .map_err(|_| StorageError::EndOfFile)?;
                     }
-                    work.push((next_s, next_d))
+                    scratch
+                        .work
+                        .push((next_s, next_d))
                         .map_err(|_| StorageError::EndOfFile)?;
                 }
             }
 
-            for (child_name, child_is_dir) in children {
-                if !child_is_dir {
+            for i in 0..scratch.children.len() {
+                if !scratch.children[i].1 {
+                    let child_name = scratch.children[i].0.clone();
                     copy_single_file_chunked(
                         storage,
                         spi_bus,
@@ -949,6 +998,7 @@ async fn copy_or_move_entry_chunked(
                         child_name.as_str(),
                         cur_dst.as_str(),
                         child_name.as_str(),
+                        &mut scratch.buf,
                     )
                     .await?;
                     if is_move {
@@ -969,7 +1019,7 @@ async fn copy_or_move_entry_chunked(
 
     if is_move {
         // Delete source directories bottom-up
-        while let Some((parent_path, dir_name)) = dirs_to_delete.pop() {
+        while let Some((parent_path, dir_name)) = scratch.dirs_to_delete.pop() {
             sd_step(spi_bus, spi_bus.profile.data_khz, || {
                 storage.delete_entry(parent_path.as_str(), dir_name.as_str())
             })

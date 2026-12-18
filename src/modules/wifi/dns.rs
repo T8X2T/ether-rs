@@ -121,12 +121,15 @@ pub async fn run_dns_server(stack: embassy_net::Stack<'_>, redirect_ip: [u8; 4])
     const DNS_PORT: u16 = 53;
     const DNS_BUF_SIZE: usize = 512;
 
-    let mut rx_meta: [PacketMetadata; 1] = [PacketMetadata::EMPTY];
-    let mut rx_buf = [0u8; DNS_BUF_SIZE];
-    let mut tx_meta: [PacketMetadata; 1] = [PacketMetadata::EMPTY];
-    let mut tx_buf = [0u8; DNS_BUF_SIZE];
+    let mut scratch = crate::sys::staging::WIFI_DNS_SCRATCH.lock().await;
+    let (rx_buf, rest) = scratch.split_at_mut(DNS_BUF_SIZE);
+    let (tx_buf, rest) = rest.split_at_mut(DNS_BUF_SIZE);
+    let (pkt_buf, reply_buf) = rest.split_at_mut(DNS_BUF_SIZE);
 
-    let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx_buf, &mut tx_meta, &mut tx_buf);
+    let mut rx_meta: [PacketMetadata; 1] = [PacketMetadata::EMPTY];
+    let mut tx_meta: [PacketMetadata; 1] = [PacketMetadata::EMPTY];
+
+    let mut socket = UdpSocket::new(stack, &mut rx_meta, rx_buf, &mut tx_meta, tx_buf);
 
     if let Err(e) = socket.bind(DNS_PORT) {
         esp_println::println!("[dns] bind :53 failed: {:?}", e);
@@ -134,14 +137,11 @@ pub async fn run_dns_server(stack: embassy_net::Stack<'_>, redirect_ip: [u8; 4])
     }
 
     loop {
-        let mut pkt_buf = [0u8; 512];
-        let Ok((n, src)) = socket.recv_from(&mut pkt_buf).await else {
+        let Ok((n, src)) = socket.recv_from(pkt_buf).await else {
             continue;
         };
 
-        let mut reply_buf = [0u8; 512];
-        if let Some(reply_len) = build_dns_response(&pkt_buf[..n], redirect_ip, &mut reply_buf) {
-            let _ = reply_len;
+        if let Some(reply_len) = build_dns_response(&pkt_buf[..n], redirect_ip, reply_buf) {
             let _ = socket.send_to(&reply_buf[..reply_len], src).await;
         }
     }

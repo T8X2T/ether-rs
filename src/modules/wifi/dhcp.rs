@@ -257,15 +257,15 @@ fn build_dhcp_reply(
 pub async fn run_dhcp_server(stack: Stack<'_>) {
     ACTIVE_DHCP_LEASES.store(0, Ordering::Relaxed);
 
+    let mut scratch = crate::sys::staging::WIFI_DHCP_SCRATCH.lock().await;
+    let (rx_buf, rest) = scratch.split_at_mut(DHCP_BUF_LEN);
+    let (tx_buf, rest) = rest.split_at_mut(DHCP_BUF_LEN);
+    let (pkt_buf, reply_buf) = rest.split_at_mut(DHCP_BUF_LEN);
     let mut rx_meta = [PacketMetadata::EMPTY; 1];
-    let mut rx_buf = [0u8; DHCP_BUF_LEN];
     let mut tx_meta = [PacketMetadata::EMPTY; 1];
-    let mut tx_buf = [0u8; DHCP_BUF_LEN];
-    let mut pkt_buf = [0u8; DHCP_BUF_LEN];
-    let mut reply_buf = [0u8; DHCP_BUF_LEN];
     let mut pool = LeasePool::new();
 
-    let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx_buf, &mut tx_meta, &mut tx_buf);
+    let mut socket = UdpSocket::new(stack, &mut rx_meta, rx_buf, &mut tx_meta, tx_buf);
     if let Err(e) = socket.bind(DHCP_SERVER_PORT) {
         println!("[dhcp] bind :67 failed: {:?}", e);
         return;
@@ -274,7 +274,7 @@ pub async fn run_dhcp_server(stack: Stack<'_>) {
     let bcast = IpEndpoint::new(Ipv4Addr::BROADCAST.into(), DHCP_CLIENT_PORT);
 
     loop {
-        let Ok((n, _src)) = socket.recv_from(&mut pkt_buf).await else {
+        let Ok((n, _src)) = socket.recv_from(pkt_buf).await else {
             continue;
         };
         let Some((msg_type, req_ip)) = parse_dhcp_request(&pkt_buf[..n]) else {
@@ -294,7 +294,10 @@ pub async fn run_dhcp_server(stack: Stack<'_>) {
             },
             _ => continue,
         };
-        let reply_len = build_dhcp_reply(&pkt_buf[..n], reply_type, ip, &mut reply_buf);
-        let _ = socket.send_to(&reply_buf[..reply_len], bcast).await;
+        let Some(reply_arr) = reply_buf.first_chunk_mut::<DHCP_BUF_LEN>() else {
+            continue;
+        };
+        let reply_len = build_dhcp_reply(&pkt_buf[..n], reply_type, ip, reply_arr);
+        let _ = socket.send_to(&reply_arr[..reply_len], bcast).await;
     }
 }

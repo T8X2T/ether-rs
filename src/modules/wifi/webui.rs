@@ -745,9 +745,10 @@ async fn handle_delete(socket: &mut TcpSocket<'_>, target: &str) {
 
 /// Runs the HTTP/1.1 WebUI server on TCP port 80 forever (cancelled via `select` on stop).
 pub async fn run_webui_server(stack: Stack<'_>) {
-    let mut rx_buf = [0u8; TCP_BUF_LEN];
-    let mut tx_buf = [0u8; TCP_BUF_LEN];
-    let mut req_buf = [0u8; REQ_BUF_LEN];
+    let mut scratch = crate::sys::staging::WIFI_HTTP_SCRATCH.lock().await;
+    let (rx_buf, rest) = scratch.split_at_mut(TCP_BUF_LEN);
+    let (tx_buf, req_buf) = rest.split_at_mut(TCP_BUF_LEN);
+    let req_buf = &mut req_buf[..REQ_BUF_LEN];
     let mut req_count: u32 = 0;
 
     let _ = APP_EVENTS.try_send(AppEvent::WebUiStatus {
@@ -757,7 +758,7 @@ pub async fn run_webui_server(stack: Stack<'_>) {
     });
 
     loop {
-        let mut socket = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
+        let mut socket = TcpSocket::new(stack, rx_buf, tx_buf);
 
         if socket.accept(WEBUI_PORT).await.is_err() {
             continue;

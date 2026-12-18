@@ -147,12 +147,12 @@ use crate::sys::bus::{webui_sd_rpc_write, WebUiSdRequest};
 
 #[cfg(all(target_arch = "xtensa", has_board_feature, feature = "has-wifi"))]
 pub async fn run_portal_server(stack: embassy_net::Stack<'_>, ssid: &str) {
-    let mut rx_buf = [0u8; 1024];
-    let mut tx_buf = [0u8; 1024];
-    let mut req_buf = [0u8; 2048];
+    let mut scratch = crate::sys::staging::WIFI_HTTP_SCRATCH.lock().await;
+    let (rx_buf, rest) = scratch.split_at_mut(1024);
+    let (tx_buf, req_buf) = rest.split_at_mut(1024);
 
     loop {
-        let mut socket = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
+        let mut socket = TcpSocket::new(stack, rx_buf, tx_buf);
         if socket.accept(80).await.is_err() {
             embassy_futures::yield_now().await;
             continue;
