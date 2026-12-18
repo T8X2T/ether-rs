@@ -14,7 +14,10 @@ use crate::{
         wait_usb_msc_configured,
     },
     modules::usb_hid::{UsbMscOnlyDevice, init_usb_msc_only},
-    storage::sd_spi::EspSdCard,
+    storage::{
+        fat32_clean::{Fat32CleanError, RawSectorIo, clear_fat32_dirty_bit},
+        sd_spi::EspSdCard,
+    },
 };
 use crate::{
     hal::{board::UsbOtgResources, led::Rgb},
@@ -160,6 +163,26 @@ async fn draw_usb_storage_screen(
     }
 }
 
+#[cfg(feature = "has-sd")]
+struct EspSdSectorIo<'a>(&'a mut EspSdCard);
+
+#[cfg(feature = "has-sd")]
+impl RawSectorIo for EspSdSectorIo<'_> {
+    async fn read_sector(&mut self, lba: u32, out: &mut [u8; 512]) -> bool {
+        self.0
+            .read_blocks(lba, core::slice::from_mut(out))
+            .await
+            .is_ok()
+    }
+
+    async fn write_sector(&mut self, lba: u32, data: &[u8; 512]) -> bool {
+        self.0
+            .write_blocks(lba, core::slice::from_ref(data))
+            .await
+            .is_ok()
+    }
+}
+
 /// Dedicated, maximum-speed Boot-Time USB Storage Mode task.
 ///
 /// Spawned as an independent Embassy task ONLY when Dedicated USB Storage Mode is active so its
@@ -254,6 +277,19 @@ pub async fn dedicated_usb_storage_task(
         }
     }
 
+    // Auto-clear FAT32 dirty bit (non-fatal) before USB-OTG takes over so macOS FSKit mounts
+    // immediately without running slow fsck_msdos.
+    let dirty_status = if sd_ok && mbr_ok {
+        match clear_fat32_dirty_bit(&mut EspSdSectorIo(&mut sd)).await {
+            Ok(rep) if rep.modified => "cleaned",
+            Ok(_) => "clean",
+            Err(Fat32CleanError::NotFat32) => "skip",
+            Err(_) => "err",
+        }
+    } else {
+        "skip"
+    };
+
     draw_usb_storage_screen(&mut display, false, &selftest_line, None).await;
     display.set_brightness(DisplayBrightness::Pct80);
 
@@ -276,12 +312,13 @@ pub async fn dedicated_usb_storage_task(
         skip_once
     );
     esp_println::println!(
-        "[msc-boot] sd_ok={} blocks={} 1s_us={} 32k_ms={} mbr={} err={}",
+        "[msc-boot] sd_ok={} blocks={} 1s_us={} 32k_ms={} mbr={} dirty={} err={}",
         sd_ok,
         initial_blocks,
         one_sec_us,
         elapsed_ms,
         if mbr_ok { "ok" } else { "err" },
+        dirty_status,
         err_detail.as_str()
     );
     Timer::after(Duration::from_millis(60)).await;
