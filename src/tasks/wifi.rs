@@ -22,7 +22,7 @@ use crate::{
 };
 use core::sync::atomic::Ordering;
 use embassy_futures::{
-    join::{join, join3},
+    join::{join, join3, join4},
     select::{Either, select},
 };
 use embassy_net::StackResources;
@@ -235,7 +235,7 @@ pub async fn wifi_task(
                 )
                 .await
                 {
-                    Ok(session) => {
+                    Ok(mut session) => {
                         _active_mode = WifiMode::Ap;
                         println!(
                             "[wifi] Evil Portal SoftAP '{}' ch={} up (http://192.168.4.1)",
@@ -252,7 +252,7 @@ pub async fn wifi_task(
                         let dhcp_fut = run_dhcp_server(stack);
                         let dns_fut = run_dns_server(stack, [192, 168, 4, 1]);
                         let portal_fut = portal::run_portal_server(stack, ap_cfg.ssid.as_str());
-                        let services = join3(dhcp_fut, dns_fut, portal_fut);
+                        let services = join4(session.runner.run(), dhcp_fut, dns_fut, portal_fut);
                         match select(services, WIFI_COMMANDS.receive()).await {
                             Either::First(_) => {}
                             Either::Second(next) => match next {

@@ -81,9 +81,10 @@ pub fn build_dns_response(req: &[u8], ip: [u8; 4], out: &mut [u8]) -> Option<usi
     // Copy QDCOUNT from request (offset 4..6)
     out[4..6].copy_from_slice(&req[4..6]);
 
-    // NSCOUNT = 0 at bytes 6..8, ANCOUNT = 1 at bytes 8..10
-    out[6..8].copy_from_slice(&[0u8; 2]); // NSCOUNT = 0
-    out[8..10].copy_from_slice(&[0x00, 0x01]); // ANCOUNT = 1
+    // RFC 1035 §4.1.1: ANCOUNT = 1 (bytes 6..8), NSCOUNT = 0 (bytes 8..10), ARCOUNT = 0 (bytes 10..12)
+    out[6..8].copy_from_slice(&[0x00, 0x01]);
+    out[8..10].copy_from_slice(&[0x00, 0x00]);
+    out[10..12].copy_from_slice(&[0x00, 0x00]);
 
     // Copy full Question section from request (QNAME + QTYPE + QCLASS, starting at offset 12)
     out[12..qname_end + 4].copy_from_slice(&req[12..qname_end + 4]);
@@ -190,8 +191,10 @@ mod tests {
         // QR=1, AA=1, RCODE=0 => 0x84 in first flags byte
         assert_eq!(out[2], 0x84, "Response flags should have QR=1, AA=1, RCODE=0");
         assert_eq!(out[3], 0x00, "Second flags byte should be 0");
-        // ANCOUNT = 1 at bytes 8..10
-        assert_eq!(u16::from_be_bytes([out[8], out[9]]), 1, "ANCOUNT should be 1");
+        // RFC 1035 §4.1.1: ANCOUNT = 1 (6..8), NSCOUNT = 0 (8..10), ARCOUNT = 0 (10..12)
+        assert_eq!(u16::from_be_bytes([out[6], out[7]]), 1, "ANCOUNT should be 1");
+        assert_eq!(u16::from_be_bytes([out[8], out[9]]), 0, "NSCOUNT should be 0");
+        assert_eq!(u16::from_be_bytes([out[10], out[11]]), 0, "ARCOUNT should be 0");
         // QDCOUNT preserved
         assert_eq!(u16::from_be_bytes([out[4], out[5]]), 1, "QDCOUNT should be preserved");
 
