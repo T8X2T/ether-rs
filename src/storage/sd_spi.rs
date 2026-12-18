@@ -35,6 +35,8 @@ pub trait AsyncSdTransport {
     async fn set_freq_khz(&mut self, khz: u32) -> Result<(), ()>;
     /// Full-duplex SPI transfer (`rx.len() == tx.len()`).
     async fn transfer(&mut self, rx: &mut [u8], tx: &[u8]) -> Result<(), ()>;
+    /// In-place full-duplex SPI transfer (avoids allocating a separate 512B TX buffer in async state).
+    async fn transfer_in_place(&mut self, words: &mut [u8]) -> Result<(), ()>;
     /// Transmit-only SPI write.
     async fn write(&mut self, tx: &[u8]) -> Result<(), ()>;
     /// Cooperatively yield to the async executor.
@@ -258,15 +260,12 @@ impl SdSpiCore {
         let crc_from_poll = trailing.len().saturating_sub(out.len()).min(2);
 
         if payload_from_poll < out.len() {
-            let ff_blk = [0xFFu8; SD_BLOCK_SIZE];
-            let mut offset = payload_from_poll;
-            while offset < out.len() {
-                let chunk_len = (out.len() - offset).min(ff_blk.len());
-                tx.transfer(&mut out[offset..offset + chunk_len], &ff_blk[..chunk_len])
-                    .await
-                    .map_err(|_| SdSpiError::Bus)?;
-                offset += chunk_len;
-            }
+            // Read remaining payload in-place with MOSI=0xFF (zero 512B stack allocation in async state!).
+            let rem_slice = &mut out[payload_from_poll..];
+            rem_slice.fill(0xFF);
+            tx.transfer_in_place(rem_slice)
+                .await
+                .map_err(|_| SdSpiError::Bus)?;
         }
 
         let rem_crc = 2 - crc_from_poll;
@@ -464,13 +463,14 @@ impl SdSpiCore {
                 tx.write(&[0xFF, 0xFF])
                     .await
                     .map_err(|_| SdSpiError::Bus)?;
-                let ff1 = [0xFFu8; 1];
-                let mut resp = [0xFFu8; 1];
-                tx.transfer(&mut resp, &ff1)
+                let ff8 = [0xFFu8; 8];
+                let mut resp = [0xFFu8; 8];
+                tx.transfer(&mut resp, &ff8)
                     .await
                     .map_err(|_| SdSpiError::Bus)?;
-                if (resp[0] & 0x1F) != 0x05 {
-                    return Err(SdSpiError::WriteRejected(resp[0]));
+                let tok = resp.iter().copied().find(|&b| b != 0xFF).unwrap_or(0xFF);
+                if (tok & 0x1F) != 0x05 {
+                    return Err(SdSpiError::WriteRejected(tok));
                 }
                 self.wait_not_busy(tx, WRITE_BUSY_TIMEOUT_MS).await
             }
@@ -492,15 +492,16 @@ impl SdSpiCore {
                     tx.write(&[0xFF, 0xFF])
                         .await
                         .map_err(|_| SdSpiError::Bus)?;
-                    let ff1 = [0xFFu8; 1];
-                    let mut resp = [0xFFu8; 1];
-                    tx.transfer(&mut resp, &ff1)
+                    let ff8 = [0xFFu8; 8];
+                    let mut resp = [0xFFu8; 8];
+                    tx.transfer(&mut resp, &ff8)
                         .await
                         .map_err(|_| SdSpiError::Bus)?;
-                    if (resp[0] & 0x1F) != 0x05 {
+                    let tok = resp.iter().copied().find(|&b| b != 0xFF).unwrap_or(0xFF);
+                    if (tok & 0x1F) != 0x05 {
                         let _ = tx.write(&[0xFD, 0xFF]).await;
                         let _ = self.wait_not_busy(tx, WRITE_BUSY_TIMEOUT_MS).await;
-                        return Err(SdSpiError::WriteRejected(resp[0]));
+                        return Err(SdSpiError::WriteRejected(tok));
                     }
                 }
                 self.wait_not_busy(tx, WRITE_BUSY_TIMEOUT_MS).await?;
@@ -523,11 +524,15 @@ mod xtensa_impl {
     use crate::hal::bus::{SPI_TRANSACTION_GATE, SharedSpiBus, set_spi_freq_khz};
     use embassy_time::{Duration, Instant, Timer};
     use embedded_hal_async::spi::SpiBus;
+    use esp_hal::Async;
     use esp_hal::gpio::Output;
+    use esp_hal::spi::master::SpiDmaBus;
 
     struct EspSdTransport<'a> {
+        bus: &'a mut SpiDmaBus<'static, Async>,
         spi_bus: &'static SharedSpiBus,
         cs: &'a mut Output<'static>,
+        freq_khz: u32,
     }
 
     impl AsyncSdTransport for EspSdTransport<'_> {
@@ -540,20 +545,36 @@ mod xtensa_impl {
         }
 
         async fn set_freq_khz(&mut self, khz: u32) -> Result<(), ()> {
-            set_spi_freq_khz(self.spi_bus, khz).await.map_err(|_| ())
+            if self.freq_khz == khz {
+                return Ok(());
+            }
+            use esp_hal::spi::{Mode as SpiMode, master::Config as SpiConfig};
+            use esp_hal::time::Rate;
+            let cfg = SpiConfig::default()
+                .with_frequency(Rate::from_khz(khz))
+                .with_mode(SpiMode::_0);
+            self.bus.apply_config(&cfg).map_err(|_| ())?;
+            crate::hal::bus::init_spi_freq_cache(khz);
+            self.freq_khz = khz;
+            Ok(())
         }
 
         async fn transfer(&mut self, rx: &mut [u8], tx: &[u8]) -> Result<(), ()> {
-            let mut bus = self.spi_bus.lock().await;
-            SpiBus::transfer(&mut *bus, rx, tx).await.map_err(|_| ())
+            SpiBus::transfer(self.bus, rx, tx).await.map_err(|_| ())
+        }
+
+        async fn transfer_in_place(&mut self, words: &mut [u8]) -> Result<(), ()> {
+            SpiBus::transfer_in_place(self.bus, words)
+                .await
+                .map_err(|_| ())
         }
 
         async fn write(&mut self, tx: &[u8]) -> Result<(), ()> {
-            let mut bus = self.spi_bus.lock().await;
-            SpiBus::write(&mut *bus, tx).await.map_err(|_| ())
+            SpiBus::write(self.bus, tx).await.map_err(|_| ())
         }
 
         async fn yield_now(&mut self) {
+            let _ = self.spi_bus;
             embassy_futures::yield_now().await;
         }
 
@@ -600,9 +621,12 @@ mod xtensa_impl {
 
         pub async fn init_and_query_blocks(&mut self) -> Result<u32, SdSpiError> {
             let _gate = SPI_TRANSACTION_GATE.lock().await;
+            let mut bus_guard = self.spi_bus.lock().await;
             let mut tx = EspSdTransport {
+                bus: &mut *bus_guard,
                 spi_bus: self.spi_bus,
                 cs: &mut self.cs,
+                freq_khz: 0,
             };
             self.core
                 .init_and_query_blocks(&mut tx, self.init_khz, self.data_khz)
@@ -615,13 +639,16 @@ mod xtensa_impl {
             blocks: &mut [[u8; SD_BLOCK_SIZE]],
         ) -> Result<(), SdSpiError> {
             let _gate = SPI_TRANSACTION_GATE.lock().await;
-            let mut tx = EspSdTransport {
-                spi_bus: self.spi_bus,
-                cs: &mut self.cs,
-            };
-            tx.set_freq_khz(self.data_khz)
+            set_spi_freq_khz(self.spi_bus, self.data_khz)
                 .await
                 .map_err(|_| SdSpiError::Bus)?;
+            let mut bus_guard = self.spi_bus.lock().await;
+            let mut tx = EspSdTransport {
+                bus: &mut *bus_guard,
+                spi_bus: self.spi_bus,
+                cs: &mut self.cs,
+                freq_khz: self.data_khz,
+            };
             self.core.read_blocks(&mut tx, start_lba, blocks).await
         }
 
@@ -631,13 +658,16 @@ mod xtensa_impl {
             blocks: &[[u8; SD_BLOCK_SIZE]],
         ) -> Result<(), SdSpiError> {
             let _gate = SPI_TRANSACTION_GATE.lock().await;
-            let mut tx = EspSdTransport {
-                spi_bus: self.spi_bus,
-                cs: &mut self.cs,
-            };
-            tx.set_freq_khz(self.data_khz)
+            set_spi_freq_khz(self.spi_bus, self.data_khz)
                 .await
                 .map_err(|_| SdSpiError::Bus)?;
+            let mut bus_guard = self.spi_bus.lock().await;
+            let mut tx = EspSdTransport {
+                bus: &mut *bus_guard,
+                spi_bus: self.spi_bus,
+                cs: &mut self.cs,
+                freq_khz: self.data_khz,
+            };
             self.core.write_blocks(&mut tx, start_lba, blocks).await
         }
 
@@ -957,6 +987,13 @@ mod tests {
             assert_eq!(rx.len(), tx.len());
             for (r, &t) in rx.iter_mut().zip(tx.iter()) {
                 *r = self.process_tx_byte(t);
+            }
+            Ok(())
+        }
+
+        async fn transfer_in_place(&mut self, words: &mut [u8]) -> Result<(), ()> {
+            for w in words.iter_mut() {
+                *w = self.process_tx_byte(*w);
             }
             Ok(())
         }

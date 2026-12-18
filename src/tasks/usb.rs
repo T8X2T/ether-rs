@@ -10,7 +10,8 @@ use crate::{
         display::DisplayBrightness,
     },
     modules::usb::msc::{
-        MSC_BATCH_BLOCKS, msc_io_error_count, reset_usb_msc_state, wait_usb_msc_configured,
+        MSC_BATCH_BLOCKS, MscDiagSnapshot, msc_diag_snapshot, reset_usb_msc_state,
+        wait_usb_msc_configured,
     },
     modules::usb_hid::{UsbMscOnlyDevice, init_usb_msc_only},
     storage::sd_spi::EspSdCard,
@@ -71,7 +72,7 @@ async fn draw_usb_storage_screen(
     display: &mut DisplayDriver,
     connected: bool,
     selftest_line: &str,
-    io_errs: u32,
+    diag: Option<MscDiagSnapshot>,
 ) {
     let bg = Rgb565::new(2, 4, 6);
     let body_fill = Rgb565::new(6, 12, 16);
@@ -87,9 +88,14 @@ async fn draw_usb_storage_screen(
     let text_err = MonoTextStyle::new(&FONT_6X10, Rgb565::new(28, 12, 6));
     let text_exit = MonoTextStyle::new(&FONT_6X10, Rgb565::BLACK);
 
-    let mut err_label: String<24> = String::new();
-    if io_errs > 0 {
-        let _ = write!(err_label, "IO ERR: {}", io_errs);
+    let mut diag_line: String<48> = String::new();
+    let has_err = diag.is_some_and(|d| d.errs > 0);
+    if let Some(d) = diag {
+        let _ = write!(
+            diag_line,
+            "R={} W={} E={} L=0x{:02X}",
+            d.reads, d.writes, d.errs, d.last_opcode
+        );
     }
 
     let mut y = 0u16;
@@ -108,7 +114,7 @@ async fn draw_usb_storage_screen(
 
         // Center: USB Flash Drive body
         let _ = RoundedRectangle::with_equal_corners(
-            Rectangle::new(Point::new(92, 48), Size::new(104, 54)),
+            Rectangle::new(Point::new(92, 46), Size::new(104, 52)),
             Size::new(8, 8),
         )
         .into_styled(
@@ -119,18 +125,18 @@ async fn draw_usb_storage_screen(
                 .build(),
         )
         .draw(display);
-        let _ = Rectangle::new(Point::new(108, 69), Size::new(52, 12))
+        let _ = Rectangle::new(Point::new(108, 66), Size::new(52, 12))
             .into_styled(PrimitiveStyle::with_fill(border))
             .draw(display);
 
         // USB Flash Drive connector tip (RED = disconnected, GREEN = connected)
-        let _ = Rectangle::new(Point::new(196, 58), Size::new(34, 34))
+        let _ = Rectangle::new(Point::new(196, 56), Size::new(34, 32))
             .into_styled(PrimitiveStyle::with_fill(tip_color))
             .draw(display);
-        let _ = Rectangle::new(Point::new(208, 65), Size::new(12, 6))
+        let _ = Rectangle::new(Point::new(208, 63), Size::new(12, 5))
             .into_styled(PrimitiveStyle::with_fill(bg))
             .draw(display);
-        let _ = Rectangle::new(Point::new(208, 79), Size::new(12, 6))
+        let _ = Rectangle::new(Point::new(208, 76), Size::new(12, 5))
             .into_styled(PrimitiveStyle::with_fill(bg))
             .draw(display);
 
@@ -140,12 +146,13 @@ async fn draw_usb_storage_screen(
         } else {
             ("DISCONNECTED  (BACK/OK TO EXIT)", 65)
         };
-        let _ = Text::new(status, Point::new(status_x, 128), text_sub).draw(display);
+        let _ = Text::new(status, Point::new(status_x, 122), text_sub).draw(display);
 
-        // Bottom: static one-time pre-USB SD self-test result (+ optional error count)
-        let _ = Text::new(selftest_line, Point::new(10, 154), text_dim).draw(display);
-        if !err_label.is_empty() {
-            let _ = Text::new(&err_label, Point::new(236, 154), text_err).draw(display);
+        // Bottom: static one-time pre-USB SD self-test + idle/error MSC diagnostic line
+        let _ = Text::new(selftest_line, Point::new(10, 144), text_dim).draw(display);
+        if !diag_line.is_empty() {
+            let style = if has_err { text_err } else { text_dim };
+            let _ = Text::new(&diag_line, Point::new(10, 160), style).draw(display);
         }
 
         let _ = display.flush_strip().await;
@@ -153,15 +160,13 @@ async fn draw_usb_storage_screen(
     }
 }
 
-/// Dedicated, maximum-speed Boot-Time USB Storage Mode.
+/// Dedicated, maximum-speed Boot-Time USB Storage Mode task.
 ///
-/// Runs ONLY Display (zero periodic redraws), Exit button watcher, direct multi-block
-/// (`CMD17`/`CMD18`/`CMD24`/`CMD25`) SPI SD access, and pure single-interface USB-OTG MSC.
-/// Pressing Back or Encoder click cleanly disconnects USB-OTG D+, restores hardware
-/// USB-Serial/JTAG PHY routing, deselects SPI2 CS pins, sets `SKIP_MSC_ONCE` in RTC memory,
-/// and triggers a clean system reset back into the Main Menu.
+/// Spawned as an independent Embassy task ONLY when Dedicated USB Storage Mode is active so its
+/// async state machine uses **0 bytes** of the Embassy task arena during normal Main Menu boots.
 #[cfg(feature = "has-sd")]
-pub async fn run_dedicated_usb_storage_mode(
+#[embassy_executor::task]
+pub async fn dedicated_usb_storage_task(
     display_dev: DisplayDevice,
     strip_buf: &'static mut [u8],
     mut enc: EncoderInputs,
@@ -185,48 +190,57 @@ pub async fn run_dedicated_usb_storage_mode(
 
     let batch_buf = MSC_BATCH_BUF.init([[0u8; 512]; MSC_BATCH_BLOCKS]);
 
-    // One-time Pre-USB SD self-test (64 sequential sectors = 32 KiB + MBR 0x55AA verification)
+    // One-time Pre-USB SD self-test (1-sector CMD17 latency + 64 sequential sectors = 32 KiB + MBR 0x55AA)
     let mut selftest_line: String<48> = String::new();
     let mut err_detail: String<32> = String::new();
     let mut initial_blocks: u32 = 0;
     let mut sd_ok = false;
+    let mut one_sec_us: u64 = 0;
     let mut elapsed_ms: u64 = 0;
     let mut mbr_ok = false;
 
     match init_res {
         Ok(blocks) if blocks > 0 => {
             initial_blocks = blocks;
-            let t0 = Instant::now();
-            let test_sectors = blocks.min(64);
-            let mut lba = 0u32;
-            let mut read_err = None;
-            while lba < test_sectors {
-                let chunk = ((test_sectors - lba) as usize).min(MSC_BATCH_BLOCKS);
-                if let Err(e) = sd.read_blocks(lba, &mut batch_buf[..chunk]).await {
-                    read_err = Some(e);
-                    break;
+            // Measure 1-sector CMD17 latency
+            let t1 = Instant::now();
+            let one_res = sd.read_blocks(0, &mut batch_buf[..1]).await;
+            one_sec_us = t1.elapsed().as_micros();
+            if let Err(e) = one_res {
+                let _ = write!(err_detail, "Read1({:?})", e);
+                let _ = write!(selftest_line, "SD ERR: Read1({:?})", e);
+            } else {
+                mbr_ok = batch_buf[0][510] == 0x55 && batch_buf[0][511] == 0xAA;
+                let t0 = Instant::now();
+                let test_sectors = blocks.min(64);
+                let mut lba = 0u32;
+                let mut read_err = None;
+                while lba < test_sectors {
+                    let chunk = ((test_sectors - lba) as usize).min(MSC_BATCH_BLOCKS);
+                    if let Err(e) = sd.read_blocks(lba, &mut batch_buf[..chunk]).await {
+                        read_err = Some(e);
+                        break;
+                    }
+                    lba += chunk as u32;
                 }
-                if lba == 0 {
-                    mbr_ok = batch_buf[0][510] == 0x55 && batch_buf[0][511] == 0xAA;
-                }
-                lba += chunk as u32;
-            }
-            elapsed_ms = t0.elapsed().as_millis();
-            match read_err {
-                None => {
-                    sd_ok = true;
-                    let _ = write!(err_detail, "none");
-                    let _ = write!(
-                        selftest_line,
-                        "SD {}MHz 32K={}ms MBR:{}",
-                        sd.data_khz() / 1000,
-                        elapsed_ms,
-                        if mbr_ok { "OK" } else { "NO" }
-                    );
-                }
-                Some(e) => {
-                    let _ = write!(err_detail, "Read({:?})", e);
-                    let _ = write!(selftest_line, "SD ERR: Read({:?})", e);
+                elapsed_ms = t0.elapsed().as_millis();
+                match read_err {
+                    None => {
+                        sd_ok = true;
+                        let _ = write!(err_detail, "none");
+                        let _ = write!(
+                            selftest_line,
+                            "SD {}MHz 1s={}us 32K={}ms MBR:{}",
+                            sd.data_khz() / 1000,
+                            one_sec_us,
+                            elapsed_ms,
+                            if mbr_ok { "OK" } else { "NO" }
+                        );
+                    }
+                    Some(e) => {
+                        let _ = write!(err_detail, "Read({:?})", e);
+                        let _ = write!(selftest_line, "SD ERR: Read({:?})", e);
+                    }
                 }
             }
         }
@@ -240,7 +254,7 @@ pub async fn run_dedicated_usb_storage_mode(
         }
     }
 
-    draw_usb_storage_screen(&mut display, false, &selftest_line, 0).await;
+    draw_usb_storage_screen(&mut display, false, &selftest_line, None).await;
     display.set_brightness(DisplayBrightness::Pct80);
 
     // Restore SD clock after initial display draw so USB-MSC starts with zero clock switch overhead.
@@ -262,9 +276,10 @@ pub async fn run_dedicated_usb_storage_mode(
         skip_once
     );
     esp_println::println!(
-        "[msc-boot] sd_ok={} blocks={} 32k_ms={} mbr={} err={}",
+        "[msc-boot] sd_ok={} blocks={} 1s_us={} 32k_ms={} mbr={} err={}",
         sd_ok,
         initial_blocks,
+        one_sec_us,
         elapsed_ms,
         if mbr_ok { "ok" } else { "err" },
         err_detail.as_str()
@@ -300,22 +315,51 @@ pub async fn run_dedicated_usb_storage_mode(
     let spi_bus = sd.spi_bus();
     let active_data_khz = sd.data_khz();
     {
-        // Zero-interference UI watcher: redraws ONLY on actual USB connect/disconnect transitions.
+        // Zero-interference UI watcher: redraws on USB connect/disconnect transitions, or ONLY after
+        // >2.5s of complete USB idle (or on I/O error) so active transfers are never interrupted.
         let ui_watcher = async {
             let mut last_connected = false;
+            let mut last_diag = MscDiagSnapshot::default();
             loop {
-                let connected = wait_usb_msc_configured().await;
-                if connected != last_connected {
-                    last_connected = connected;
-                    draw_usb_storage_screen(
-                        &mut display,
-                        connected,
-                        &selftest_line,
-                        msc_io_error_count(),
-                    )
-                    .await;
-                    let _gate = SPI_TRANSACTION_GATE.lock().await;
-                    let _ = set_spi_freq_khz(spi_bus, active_data_khz).await;
+                match select(
+                    wait_usb_msc_configured(),
+                    Timer::after(Duration::from_millis(2600)),
+                )
+                .await
+                {
+                    Either::First(connected) => {
+                        if connected != last_connected {
+                            last_connected = connected;
+                            let d = msc_diag_snapshot();
+                            let show = (d.reads > 0 || d.writes > 0 || d.errs > 0).then_some(d);
+                            draw_usb_storage_screen(&mut display, connected, &selftest_line, show)
+                                .await;
+                            let _gate = SPI_TRANSACTION_GATE.lock().await;
+                            let _ = set_spi_freq_khz(spi_bus, active_data_khz).await;
+                            last_diag = d;
+                        }
+                    }
+                    Either::Second(()) => {
+                        let d = msc_diag_snapshot();
+                        let now_ms = Instant::now().as_millis() as u32;
+                        let idle_ms = now_ms.wrapping_sub(d.last_activity_ms);
+                        let changed = d.reads != last_diag.reads
+                            || d.writes != last_diag.writes
+                            || d.errs != last_diag.errs
+                            || d.last_opcode != last_diag.last_opcode;
+                        if changed && (d.errs > last_diag.errs || idle_ms >= 2500) {
+                            draw_usb_storage_screen(
+                                &mut display,
+                                last_connected,
+                                &selftest_line,
+                                Some(d),
+                            )
+                            .await;
+                            let _gate = SPI_TRANSACTION_GATE.lock().await;
+                            let _ = set_spi_freq_khz(spi_bus, active_data_khz).await;
+                            last_diag = d;
+                        }
+                    }
                 }
             }
         };

@@ -36,7 +36,7 @@ pub const SCSI_SYNCHRONIZE_CACHE_10: u8 = 0x35;
 pub const SCSI_MODE_SENSE_10: u8 = 0x5A;
 
 pub const SECTOR_SIZE: u32 = 512;
-pub const MSC_BATCH_BLOCKS: usize = 8; // 4 KiB per CMD18/CMD25 batch
+pub const MSC_BATCH_BLOCKS: usize = 16; // 8 KiB per CMD18/CMD25 batch (static in Dedicated MSC)
 
 /// Returns `true` when a BOT Data-In transfer needs a 0-byte ZLP before the 13-byte CSW so the
 /// host terminates its Bulk IN URB cleanly instead of consuming the CSW as Data-In payload.
@@ -191,6 +191,9 @@ pub trait MscBlockBackend {
     fn is_mounted(&self) -> bool;
     fn allow_host_eject(&self) -> bool;
     fn on_host_eject(&mut self, _start: bool) {}
+    fn on_command(&mut self, _opcode: u8) {}
+    fn on_read_cmd(&mut self) {}
+    fn on_write_cmd(&mut self) {}
     fn on_sectors_read(&mut self, _count: u32) {}
     fn on_sectors_written(&mut self, _count: u32) {}
     fn on_io_error(&mut self) {}
@@ -286,7 +289,7 @@ impl MscEngine {
         &mut self,
         io: &mut I,
         backend: &mut B,
-        batch_buf: &mut [[u8; 512]; MSC_BATCH_BLOCKS],
+        batch_buf: &mut [[u8; 512]],
     ) {
         io.wait_enabled().await;
 
@@ -298,6 +301,7 @@ impl MscEngine {
         let Some(cbw) = Cbw::parse(&cbw_buf[..n]) else {
             return;
         };
+        backend.on_command(cbw.opcode());
         let reset_gen = io.bot_reset_generation();
 
         let mounted = backend.is_mounted();
@@ -443,6 +447,7 @@ impl MscEngine {
                 }
             }
             SCSI_READ_10 => {
+                backend.on_read_cmd();
                 let (lba, blocks) = cbw.rw10_params();
                 if !mounted || self.cached_blocks == 0 {
                     self.sense = (0x02, 0x3A, 0x00);
@@ -469,8 +474,9 @@ impl MscEngine {
                 let mut sent_bytes: u32 = 0;
                 let mut done: u16 = 0;
 
+                let max_batch = batch_buf.len().max(1);
                 while done < blocks {
-                    let batch = ((blocks - done) as usize).min(MSC_BATCH_BLOCKS);
+                    let batch = ((blocks - done) as usize).min(max_batch);
                     let cur_lba = lba + done as u32;
                     if !backend.read_blocks(cur_lba, &mut batch_buf[..batch]).await {
                         ok = false;
@@ -511,6 +517,7 @@ impl MscEngine {
                 }
             }
             SCSI_WRITE_10 => {
+                backend.on_write_cmd();
                 let (lba, blocks) = cbw.rw10_params();
                 if !mounted || self.cached_blocks == 0 {
                     self.sense = (0x02, 0x3A, 0x00);
@@ -545,8 +552,9 @@ impl MscEngine {
                 let mut recv_bytes: u32 = 0;
                 let mut done: u16 = 0;
 
+                let max_batch = batch_buf.len().max(1);
                 while done < blocks {
-                    let batch = ((blocks - done) as usize).min(MSC_BATCH_BLOCKS);
+                    let batch = ((blocks - done) as usize).min(max_batch);
                     for sec in &mut batch_buf[..batch] {
                         let mut off = 0usize;
                         while off < sec.len() {
@@ -628,7 +636,7 @@ mod xtensa_impl {
     use core::mem::MaybeUninit;
     use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
-    use embassy_time::Duration;
+    use embassy_time::{Duration, Instant};
     use embassy_usb::{
         Builder, Handler,
         control::{InResponse, OutResponse, Recipient, Request, RequestType},
@@ -642,16 +650,39 @@ mod xtensa_impl {
     static BOT_RESET_SIGNAL: Signal<CriticalSectionRawMutex, u32> = Signal::new();
     static USB_MSC_CONFIGURED: AtomicBool = AtomicBool::new(false);
     static USB_MSC_CONFIGURED_SIG: Signal<CriticalSectionRawMutex, bool> = Signal::new();
+    static MSC_READ_CMDS: AtomicU32 = AtomicU32::new(0);
+    static MSC_WRITE_CMDS: AtomicU32 = AtomicU32::new(0);
     static MSC_IO_ERRORS: AtomicU32 = AtomicU32::new(0);
+    static MSC_LAST_OPCODE: AtomicU32 = AtomicU32::new(0);
+    static MSC_LAST_ACTIVITY_MS: AtomicU32 = AtomicU32::new(0);
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct MscDiagSnapshot {
+        pub reads: u32,
+        pub writes: u32,
+        pub errs: u32,
+        pub last_opcode: u8,
+        pub last_activity_ms: u32,
+    }
 
     pub fn reset_usb_msc_state() {
         USB_MSC_CONFIGURED.store(false, Ordering::Release);
         USB_MSC_CONFIGURED_SIG.reset();
+        MSC_READ_CMDS.store(0, Ordering::Relaxed);
+        MSC_WRITE_CMDS.store(0, Ordering::Relaxed);
         MSC_IO_ERRORS.store(0, Ordering::Relaxed);
+        MSC_LAST_OPCODE.store(0, Ordering::Relaxed);
+        MSC_LAST_ACTIVITY_MS.store(0, Ordering::Relaxed);
     }
 
-    pub fn msc_io_error_count() -> u32 {
-        MSC_IO_ERRORS.load(Ordering::Relaxed)
+    pub fn msc_diag_snapshot() -> MscDiagSnapshot {
+        MscDiagSnapshot {
+            reads: MSC_READ_CMDS.load(Ordering::Relaxed),
+            writes: MSC_WRITE_CMDS.load(Ordering::Relaxed),
+            errs: MSC_IO_ERRORS.load(Ordering::Relaxed),
+            last_opcode: MSC_LAST_OPCODE.load(Ordering::Relaxed) as u8,
+            last_activity_ms: MSC_LAST_ACTIVITY_MS.load(Ordering::Relaxed),
+        }
     }
 
     pub async fn wait_usb_msc_configured() -> bool {
@@ -805,6 +836,19 @@ mod xtensa_impl {
             }
         }
 
+        fn on_command(&mut self, opcode: u8) {
+            MSC_LAST_OPCODE.store(opcode as u32, Ordering::Relaxed);
+            MSC_LAST_ACTIVITY_MS.store(Instant::now().as_millis() as u32, Ordering::Relaxed);
+        }
+
+        fn on_read_cmd(&mut self) {
+            MSC_READ_CMDS.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn on_write_cmd(&mut self) {
+            MSC_WRITE_CMDS.fetch_add(1, Ordering::Relaxed);
+        }
+
         fn on_sectors_read(&mut self, count: u32) {
             USB_MSC_READ_SECTORS.fetch_add(count, Ordering::Relaxed);
         }
@@ -853,6 +897,19 @@ mod xtensa_impl {
 
         fn allow_host_eject(&self) -> bool {
             false
+        }
+
+        fn on_command(&mut self, opcode: u8) {
+            MSC_LAST_OPCODE.store(opcode as u32, Ordering::Relaxed);
+            MSC_LAST_ACTIVITY_MS.store(Instant::now().as_millis() as u32, Ordering::Relaxed);
+        }
+
+        fn on_read_cmd(&mut self) {
+            MSC_READ_CMDS.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn on_write_cmd(&mut self) {
+            MSC_WRITE_CMDS.fetch_add(1, Ordering::Relaxed);
         }
 
         fn on_sectors_read(&mut self, count: u32) {
@@ -926,8 +983,9 @@ mod xtensa_impl {
         }
 
         /// Runs the Bulk-Only Transport SCSI command loop via inter-task `storage_task` RPC.
+        /// Uses a 1-sector buffer to keep `usb_hid_task`'s Embassy arena footprint minimal.
         pub async fn run(&mut self) -> ! {
-            let mut batch_buf = [[0u8; 512]; MSC_BATCH_BLOCKS];
+            let mut one_sector = [[0u8; 512]; 1];
             let mut backend = RpcBackend;
             let mut io = EmbassyBulkIo::<D> {
                 ep_in: &mut self.ep_in,
@@ -935,13 +993,13 @@ mod xtensa_impl {
             };
             loop {
                 self.engine
-                    .process_one(&mut io, &mut backend, &mut batch_buf)
+                    .process_one(&mut io, &mut backend, &mut one_sector)
                     .await;
             }
         }
 
         /// Runs the Bulk-Only Transport SCSI command loop directly against `EspSdCard`
-        /// using an externally staged static 4 KiB batch buffer (zero stack bloat, zero `block_on`).
+        /// using an externally staged static 8 KiB batch buffer (zero stack bloat, zero `block_on`).
         #[cfg(feature = "has-sd")]
         pub async fn run_direct(
             &mut self,
@@ -1228,34 +1286,44 @@ mod tests {
         let mut io = MockBulkIo::new();
         let mut batch = [[0u8; 512]; MSC_BATCH_BLOCKS];
 
-        // Multi-batch READ_10: 10 sectors starting at LBA 2 -> batches of 8 + 2, NO ZLP!
+        // Multi-batch READ_10: 20 sectors starting at LBA 2 -> batches of 16 + 4, NO ZLP!
         let mut cdb = [0u8; 10];
         cdb[0] = SCSI_READ_10;
         cdb[2..6].copy_from_slice(&2u32.to_be_bytes());
-        cdb[7..9].copy_from_slice(&10u16.to_be_bytes());
-        io.push_cbw(make_cbw(10, 10 * 512, 0x80, 0, &cdb));
+        cdb[7..9].copy_from_slice(&20u16.to_be_bytes());
+        io.push_cbw(make_cbw(10, 20 * 512, 0x80, 0, &cdb));
         block_on_host(engine.process_one(&mut io, &mut backend, &mut batch));
         let resp = io.take_in();
-        assert_eq!(resp.len(), 10 * 512 + CSW_LEN);
+        assert_eq!(resp.len(), 20 * 512 + CSW_LEN);
         assert_eq!(io.zlp_count, 0);
-        assert_eq!(backend.read_calls, vec![(2, 8), (10, 2)]);
-        for i in 0..10 {
+        assert_eq!(backend.read_calls, vec![(2, 16), (18, 4)]);
+        for i in 0..20 {
             assert!(resp[i * 512..(i + 1) * 512].iter().all(|&b| b == (2 + i) as u8));
         }
-        assert_eq!(parse_csw(&resp[10 * 512..]), (10, 0, CSW_STATUS_PASSED));
+        assert_eq!(parse_csw(&resp[20 * 512..]), (10, 0, CSW_STATUS_PASSED));
 
-        // Multi-batch WRITE_10: 10 sectors at LBA 5
+        // Single-sector WRITE_10 (1 sector at LBA 1)
+        cdb[0] = SCSI_WRITE_10;
+        cdb[2..6].copy_from_slice(&1u32.to_be_bytes());
+        cdb[7..9].copy_from_slice(&1u16.to_be_bytes());
+        io.push_cbw(make_cbw(101, 512, 0x00, 0, &cdb));
+        io.out_data.extend(core::iter::repeat_n(0x5Au8, 512));
+        block_on_host(engine.process_one(&mut io, &mut backend, &mut batch));
+        assert_eq!(parse_csw(&io.take_in()), (101, 0, CSW_STATUS_PASSED));
+        assert!(backend.sectors[1].iter().all(|&b| b == 0x5A));
+
+        // Multi-batch WRITE_10: 20 sectors at LBA 5 -> batches of 16 + 4
         cdb[0] = SCSI_WRITE_10;
         cdb[2..6].copy_from_slice(&5u32.to_be_bytes());
-        cdb[7..9].copy_from_slice(&10u16.to_be_bytes());
-        io.push_cbw(make_cbw(11, 10 * 512, 0x00, 0, &cdb));
-        for i in 0..10 {
+        cdb[7..9].copy_from_slice(&20u16.to_be_bytes());
+        io.push_cbw(make_cbw(11, 20 * 512, 0x00, 0, &cdb));
+        for i in 0..20 {
             io.out_data.extend(core::iter::repeat_n(0x90 + i as u8, 512));
         }
         block_on_host(engine.process_one(&mut io, &mut backend, &mut batch));
         assert_eq!(parse_csw(&io.take_in()), (11, 0, CSW_STATUS_PASSED));
-        assert_eq!(backend.write_calls, vec![(5, 8), (13, 2)]);
-        for i in 0..10 {
+        assert_eq!(backend.write_calls, vec![(1, 1), (5, 16), (21, 4)]);
+        for i in 0..20 {
             assert!(backend.sectors[5 + i].iter().all(|&b| b == 0x90 + i as u8));
         }
 

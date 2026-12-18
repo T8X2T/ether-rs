@@ -105,7 +105,7 @@ use crate::tasks::usb::usb_hid_task;
     feature = "has-usb",
     feature = "has-sd"
 ))]
-use crate::tasks::usb::run_dedicated_usb_storage_mode;
+use crate::tasks::usb::dedicated_usb_storage_task;
 #[cfg(all(target_arch = "xtensa", has_board_feature, feature = "has-wifi"))]
 use crate::tasks::wifi::wifi_task;
 #[cfg(all(
@@ -183,7 +183,7 @@ async fn main(spawner: Spawner) {
     #[cfg(all(feature = "has-usb", feature = "has-sd"))]
     if crate::sys::usb_config::should_enter_dedicated_msc(usb_cfg, skip_msc) {
         let strip_buf = DISPLAY_STRIP_BUF.init([0u8; DISPLAY_STRIP_BUF_BYTES]);
-        run_dedicated_usb_storage_mode(
+        if let Err(e) = spawner.spawn(dedicated_usb_storage_task(
             board.display,
             strip_buf,
             board.encoder,
@@ -192,8 +192,13 @@ async fn main(spawner: Spawner) {
             reset_reason,
             skip_reg,
             skip_msc,
-        )
-        .await;
+        )) {
+            println!("[boot] spawn dedicated_usb_storage_task failed: {:?}", e);
+            esp_hal::system::software_reset();
+        }
+        loop {
+            core::future::pending::<()>().await;
+        }
     }
 
     #[cfg(feature = "has-battery-gauge")]
