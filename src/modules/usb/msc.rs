@@ -153,6 +153,16 @@ pub fn build_request_sense(sense_key: u8, asc: u8, ascq: u8) -> [u8; 18] {
     out
 }
 
+/// Matches a tagged MSC SD RPC response against the expected monotonic `req_id`,
+/// discarding stale/late responses from earlier timed-out RPCs.
+pub fn match_msc_rpc_response<T>(expected_req_id: u32, resp_req_id: u32, resp: T) -> Option<T> {
+    if resp_req_id == expected_req_id {
+        Some(resp)
+    } else {
+        None
+    }
+}
+
 /// Evaluates BOT class-specific control IN request (`GET_MAX_LUN = 0xFE`).
 pub fn handle_bot_control_in(request: u8, buf: &mut [u8]) -> Option<usize> {
     if request == MSC_REQ_GET_MAX_LUN && !buf.is_empty() {
@@ -1360,5 +1370,20 @@ mod tests {
         assert!(!needs_data_in_zlp(252, 0x80, 12));
         assert!(!needs_data_in_zlp(512, 0x80, 512));
         assert!(!needs_data_in_zlp(512, 0x00, 0));
+    }
+
+    #[test]
+    fn msc_rpc_ignores_stale_req_id_responses() {
+        // Simulate a late response from req_id=41 arriving while caller is awaiting req_id=42
+        let incoming = [(41u32, true), (40u32, false), (42u32, true)];
+        let mut matched = None;
+        for (id, payload) in incoming {
+            if let Some(val) = match_msc_rpc_response(42, id, payload) {
+                matched = Some((id, val));
+                break;
+            }
+        }
+        assert_eq!(matched, Some((42, true)));
+        assert_eq!(match_msc_rpc_response(43, 42, true), None);
     }
 }

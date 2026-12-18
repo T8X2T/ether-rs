@@ -39,7 +39,8 @@ use crate::{
             IrCommand, LED_CONFIG_READY, MSC_SD_REQ, MSC_SD_RESP, MscSdRequest, MscSdResponse,
             NFC_COMMANDS, NfcCommand, RF_COMMANDS, RfCommand, SCRIPT_COMMANDS, SD_STATUS,
             STORAGE_COMMANDS, STORAGE_SLEEP_DONE, ScriptCommand, StorageCommand,
-            TELEMETRY_SNAPSHOT, TaggedWebUiSdRequest, TaggedWebUiSdResponse, UI_CONFIG_READY,
+            TELEMETRY_SNAPSHOT, TaggedMscSdRequest, TaggedMscSdResponse, TaggedWebUiSdRequest,
+            TaggedWebUiSdResponse, UI_CONFIG_READY,
             USB_COMMANDS, USB_MSC_ACTIVE, UsbCommand, WEBUI_SD_REQ, WEBUI_SD_RESP, WebUiSdRequest,
             WebUiSdResponse, active_keymap,
         },
@@ -1734,8 +1735,13 @@ pub async fn storage_task(dev: SdCardDevice) {
     }
 }
 
-async fn handle_msc_sd_req(storage: &mut StorageManager, spi_bus: SdSpiBus, req: MscSdRequest) {
-    let resp = match req {
+async fn handle_msc_sd_req(
+    storage: &mut StorageManager,
+    spi_bus: SdSpiBus,
+    tagged: TaggedMscSdRequest,
+) {
+    let req_id = tagged.req_id;
+    let resp = match tagged.req {
         MscSdRequest::QueryBlocks => {
             let mut blocks = sd_step(spi_bus, spi_bus.profile.data_khz, || storage.block_count())
                 .await
@@ -1793,7 +1799,7 @@ async fn handle_msc_sd_req(storage: &mut StorageManager, spi_bus: SdSpiBus, req:
             MscSdResponse::Ok(ok)
         }
     };
-    MSC_SD_RESP.signal(resp);
+    MSC_SD_RESP.signal(TaggedMscSdResponse { req_id, resp });
 }
 
 async fn handle_webui_sd_req(

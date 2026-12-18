@@ -250,9 +250,21 @@ pub enum MscSdRequest {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub struct TaggedMscSdRequest {
+    pub req_id: u32,
+    pub req: MscSdRequest,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub enum MscSdResponse {
     Blocks(u32),
     Ok(bool),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TaggedMscSdResponse {
+    pub req_id: u32,
+    pub resp: MscSdResponse,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -514,8 +526,9 @@ pub static USB_MSC_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub static USB_MSC_READ_SECTORS: AtomicU32 = AtomicU32::new(0);
 pub static USB_MSC_WRITE_SECTORS: AtomicU32 = AtomicU32::new(0);
 pub static USB_JIGGLER_ACTIVE: AtomicBool = AtomicBool::new(false);
-pub static MSC_SD_REQ: Channel<CriticalSectionRawMutex, MscSdRequest, 1> = Channel::new();
-pub static MSC_SD_RESP: Signal<CriticalSectionRawMutex, MscSdResponse> = Signal::new();
+pub static MSC_SD_REQ_SEQ: AtomicU32 = AtomicU32::new(1);
+pub static MSC_SD_REQ: Channel<CriticalSectionRawMutex, TaggedMscSdRequest, 1> = Channel::new();
+pub static MSC_SD_RESP: Signal<CriticalSectionRawMutex, TaggedMscSdResponse> = Signal::new();
 
 pub fn set_active_keymap(km: KeymapLayout) {
     let code = match km {
@@ -539,45 +552,47 @@ pub fn active_keymap() -> KeymapLayout {
 pub static MSC_SD_RPC_GATE: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
 pub static SD_QUIESCING: AtomicBool = AtomicBool::new(false);
 
-pub async fn msc_sd_block_count() -> u32 {
-    let _gate = MSC_SD_RPC_GATE.lock().await;
+async fn msc_sd_rpc_locked(req: MscSdRequest) -> Option<MscSdResponse> {
     if SD_QUIESCING.load(Ordering::Acquire) {
-        return 0;
+        return None;
     }
+    let req_id = MSC_SD_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
     while MSC_SD_REQ.try_receive().is_ok() {}
     MSC_SD_RESP.reset();
-    if with_timeout(
+    with_timeout(
         Duration::from_secs(2),
-        MSC_SD_REQ.send(MscSdRequest::QueryBlocks),
+        MSC_SD_REQ.send(TaggedMscSdRequest { req_id, req }),
     )
     .await
-    .is_err()
-    {
-        return 0;
+    .ok()?;
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        let msg = with_timeout(deadline - now, MSC_SD_RESP.wait()).await.ok()?;
+        if let Some(resp) =
+            crate::modules::usb::msc::match_msc_rpc_response(req_id, msg.req_id, msg.resp)
+        {
+            return Some(resp);
+        }
     }
-    match with_timeout(Duration::from_secs(2), MSC_SD_RESP.wait()).await {
-        Ok(MscSdResponse::Blocks(n)) => n,
+}
+
+pub async fn msc_sd_block_count() -> u32 {
+    let _gate = MSC_SD_RPC_GATE.lock().await;
+    match msc_sd_rpc_locked(MscSdRequest::QueryBlocks).await {
+        Some(MscSdResponse::Blocks(n)) => n,
         _ => 0,
     }
 }
 
 pub async fn msc_sd_read_sector(lba: u32, out: &mut [u8; 512]) -> bool {
     let _gate = MSC_SD_RPC_GATE.lock().await;
-    if SD_QUIESCING.load(Ordering::Acquire) {
-        return false;
-    }
-    MSC_SD_RESP.reset();
-    if with_timeout(
-        Duration::from_secs(2),
-        MSC_SD_REQ.send(MscSdRequest::ReadSector { lba }),
-    )
-    .await
-    .is_err()
-    {
-        return false;
-    }
-    match with_timeout(Duration::from_secs(2), MSC_SD_RESP.wait()).await {
-        Ok(MscSdResponse::Ok(true)) => {
+    match msc_sd_rpc_locked(MscSdRequest::ReadSector { lba }).await {
+        Some(MscSdResponse::Ok(true)) => {
             let guard = crate::sys::staging::MSC_SECTOR_BUF.lock().await;
             out.copy_from_slice(&*guard);
             true
@@ -595,19 +610,9 @@ pub async fn msc_sd_write_sector(lba: u32, data: &[u8; 512]) -> bool {
         let mut guard = crate::sys::staging::MSC_SECTOR_BUF.lock().await;
         guard.copy_from_slice(data);
     }
-    MSC_SD_RESP.reset();
-    if with_timeout(
-        Duration::from_secs(2),
-        MSC_SD_REQ.send(MscSdRequest::WriteSector { lba }),
-    )
-    .await
-    .is_err()
-    {
-        return false;
-    }
     matches!(
-        with_timeout(Duration::from_secs(2), MSC_SD_RESP.wait()).await,
-        Ok(MscSdResponse::Ok(true))
+        msc_sd_rpc_locked(MscSdRequest::WriteSector { lba }).await,
+        Some(MscSdResponse::Ok(true))
     )
 }
 pub static STORAGE_COMMANDS: Channel<CriticalSectionRawMutex, StorageCommand, 8> = Channel::new();
