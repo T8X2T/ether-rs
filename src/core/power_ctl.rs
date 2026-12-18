@@ -1,8 +1,7 @@
 //! Low-level hang-proof power cut and RTC deep-sleep helpers.
 
 use esp_hal::{
-    gpio::{Level, Output, OutputConfig},
-    peripherals::{GPIO6, GPIO15, GPIO21, LPWR},
+    peripherals::{GPIO6, LPWR},
     rtc_cntl::{
         Rtc,
         sleep::{Ext0WakeupSource, WakeupLevel},
@@ -12,9 +11,16 @@ use esp_hal::{
 /// Immediately cuts display backlight (`GPIO21` LOW) and board power latch (`GPIO15` LOW).
 /// Safe to invoke directly from `Priority2` even if Thread-Mode tasks are frozen.
 pub fn power_cut_immediate() {
-    // SAFETY: One-way terminal shutdown path; drives TFT_BL and BOARD_PWR_EN LOW directly.
-    let _bl = Output::new(unsafe { GPIO21::steal() }, Level::Low, OutputConfig::default());
-    let _pwr = Output::new(unsafe { GPIO15::steal() }, Level::Low, OutputConfig::default());
+    #[cfg(feature = "has-power-hold")]
+    {
+        use esp_hal::{
+            gpio::{Level, Output, OutputConfig},
+            peripherals::{GPIO15, GPIO21},
+        };
+        // SAFETY: One-way terminal shutdown path; drives TFT_BL and BOARD_PWR_EN LOW directly.
+        let _bl = Output::new(unsafe { GPIO21::steal() }, Level::Low, OutputConfig::default());
+        let _pwr = Output::new(unsafe { GPIO15::steal() }, Level::Low, OutputConfig::default());
+    }
 }
 
 /// Shared terminal deep-sleep entry with EXT0 wakeup on `BK_BTN` (`GPIO6` LOW).

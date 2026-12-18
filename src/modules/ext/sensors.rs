@@ -64,8 +64,8 @@ impl Bme280Calib {
         if let Some(h) = h_ext {
             cal.dig_h2 = i16::from_le_bytes([h[0], h[1]]);
             cal.dig_h3 = h[2];
-            cal.dig_h4 = ((h[3] as i16) << 4) | ((h[4] as i16) & 0x0F);
-            cal.dig_h5 = ((h[5] as i16) << 4) | (((h[4] as i16) >> 4) & 0x0F);
+            cal.dig_h4 = ((h[3] as i8 as i16) << 4) | ((h[4] as i16) & 0x0F);
+            cal.dig_h5 = ((h[5] as i8 as i16) << 4) | (((h[4] >> 4) as i16) & 0x0F);
             cal.dig_h6 = h[6] as i8;
         }
         cal

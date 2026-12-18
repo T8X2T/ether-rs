@@ -674,9 +674,9 @@ pub async fn webui_sd_rpc_read(req: WebUiSdRequest, out: &mut [u8]) -> Option<(u
     let _gate = WEBUI_SD_RPC_GATE.lock().await;
     match webui_sd_rpc_locked(req).await {
         Some(WebUiSdResponse::ChunkRead { len, eof, ok: true }) => {
-            let n = (len as usize).min(out.len());
+            let guard = crate::sys::staging::WEBUI_SD_BUF.lock().await;
+            let n = (len as usize).min(out.len()).min(guard.len());
             if n > 0 {
-                let guard = crate::sys::staging::WEBUI_SD_BUF.lock().await;
                 out[..n].copy_from_slice(&guard[..n]);
             }
             Some((n, eof))

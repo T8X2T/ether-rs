@@ -317,9 +317,9 @@ impl MenuNavigator {
         self.selected = (self.selected as isize + delta as isize).rem_euclid(len) as usize;
     }
 
-    pub fn selected_item(&self) -> OptionItem {
+    pub fn selected_item(&self) -> Option<OptionItem> {
         let idx = self.selected.min(self.list.items.len().saturating_sub(1));
-        self.list.items[idx]
+        self.list.items.get(idx).copied()
     }
 
     pub fn enter_submenu(&mut self, id: MenuId) {
@@ -367,39 +367,45 @@ mod tests {
         assert_eq!(nav.list.as_slice().len(), 13);
 
         nav.move_by(-1);
-        assert_eq!(nav.selected_item().label, "Config / Info");
+        assert_eq!(nav.selected_item().unwrap().label, "Config / Info");
 
         nav.enter_submenu(MenuId::Config);
         assert_eq!(nav.current, MenuId::Config);
         assert_eq!(nav.selected, 0);
-        assert_eq!(nav.selected_item().label, "Battery & PMIC");
+        assert_eq!(nav.selected_item().unwrap().label, "Battery & PMIC");
 
         nav.move_by(1);
-        assert_eq!(nav.selected_item().label, "Display Brightness");
+        assert_eq!(nav.selected_item().unwrap().label, "Display Brightness");
         nav.move_by(1);
-        assert_eq!(nav.selected_item().label, "UI Theme");
+        assert_eq!(nav.selected_item().unwrap().label, "UI Theme");
         nav.move_by(1);
-        assert_eq!(nav.selected_item().label, "Screen Rotation");
+        assert_eq!(nav.selected_item().unwrap().label, "Screen Rotation");
         nav.move_by(1);
-        assert_eq!(nav.selected_item().label, "Screen Timeout");
+        assert_eq!(nav.selected_item().unwrap().label, "Screen Timeout");
         nav.move_by(1);
-        assert_eq!(nav.selected_item().label, "Boot App");
+        assert_eq!(nav.selected_item().unwrap().label, "Boot App");
         nav.move_by(1);
-        assert_eq!(nav.selected_item().label, "Keymap Layout");
+        assert_eq!(nav.selected_item().unwrap().label, "Keymap Layout");
         nav.move_by(1);
-        assert_eq!(nav.selected_item().label, "Audio Volume");
+        assert_eq!(nav.selected_item().unwrap().label, "Audio Volume");
         nav.move_by(1);
-        assert_eq!(nav.selected_item().label, "USB 5V OTG Boost");
+        assert_eq!(nav.selected_item().unwrap().label, "USB 5V OTG Boost");
         nav.move_by(1);
-        assert_eq!(nav.selected_item().label, "LED Color");
+        assert_eq!(nav.selected_item().unwrap().label, "LED Color");
         nav.move_by(1);
-        assert_eq!(nav.selected_item().label, "LED Brightness");
+        assert_eq!(nav.selected_item().unwrap().label, "LED Brightness");
         nav.move_by(1);
-        assert_eq!(nav.selected_item().label, "USB Storage");
-        assert_eq!(nav.selected_item().action, MenuAction::ConfigUsbStorage);
+        assert_eq!(nav.selected_item().unwrap().label, "USB Storage");
+        assert_eq!(
+            nav.selected_item().unwrap().action,
+            MenuAction::ConfigUsbStorage
+        );
         nav.move_by(1);
-        assert_eq!(nav.selected_item().label, "Serial CLI");
-        assert_eq!(nav.selected_item().action, MenuAction::ConfigSerialCli);
+        assert_eq!(nav.selected_item().unwrap().label, "Serial CLI");
+        assert_eq!(
+            nav.selected_item().unwrap().action,
+            MenuAction::ConfigSerialCli
+        );
 
         assert!(nav.pop());
         assert_eq!(nav.current, MenuId::Root);

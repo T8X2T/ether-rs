@@ -191,25 +191,29 @@ impl BatteryMonitor {
             return Err(());
         }
 
-        for ram_addr in [0x929Fu16, 0x929Du16] {
-            self.write_gauge_u16(0x3E, ram_addr).await?;
-            Timer::after(Duration::from_millis(2)).await;
-            let chksum_len = self.read_gauge_u16(0x60).await?;
-            self.write_gauge_u16(0x3E, ram_addr).await?;
-            Timer::after(Duration::from_millis(2)).await;
-            let old_val = self.read_gauge_u16(0x40).await?;
-            let new_be = cap_mah.swap_bytes();
-            self.write_gauge_u16(0x40, new_be).await?;
-            Timer::after(Duration::from_millis(2)).await;
-            let old_chk = (chksum_len & 0xFF) as u8;
-            let new_chk = bq27220_checksum(old_chk, old_val, cap_mah);
-            self.write_gauge_u16(0x60, (chksum_len & 0xFF00) | new_chk as u16)
-                .await?;
-            Timer::after(Duration::from_millis(2)).await;
+        let update_res: Result<(), ()> = async {
+            for ram_addr in [0x929Fu16, 0x929Du16] {
+                self.write_gauge_u16(0x3E, ram_addr).await?;
+                Timer::after(Duration::from_millis(2)).await;
+                let chksum_len = self.read_gauge_u16(0x60).await?;
+                self.write_gauge_u16(0x3E, ram_addr).await?;
+                Timer::after(Duration::from_millis(2)).await;
+                let old_val = self.read_gauge_u16(0x40).await?;
+                let new_be = cap_mah.swap_bytes();
+                self.write_gauge_u16(0x40, new_be).await?;
+                Timer::after(Duration::from_millis(2)).await;
+                let old_chk = (chksum_len & 0xFF) as u8;
+                let new_chk = bq27220_checksum(old_chk, old_val, cap_mah);
+                self.write_gauge_u16(0x60, (chksum_len & 0xFF00) | new_chk as u16)
+                    .await?;
+                Timer::after(Duration::from_millis(2)).await;
+            }
+            Ok(())
         }
+        .await;
 
-        // EXIT_CFG_UPDATE_REINIT
-        self.write_gauge_u16(0x00, 0x0091).await?;
+        // Always attempt EXIT_CFG_UPDATE_REINIT (0x0091) so BQ27220 is never left halted in CFGUPDATE.
+        let exit_res = self.write_gauge_u16(0x00, 0x0091).await;
         Timer::after(Duration::from_millis(2)).await;
         for _ in 0..10 {
             if let Ok(st) = self.read_gauge_u16(0x3A).await
@@ -223,7 +227,8 @@ impl BatteryMonitor {
         if was_sealed {
             let _ = self.write_gauge_u16(0x00, 0x0030).await;
         }
-        Ok(())
+        update_res?;
+        exit_res
     }
 
     async fn read_pmic_vbat_mv(&mut self) -> Result<u16, ()> {

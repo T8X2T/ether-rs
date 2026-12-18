@@ -30,8 +30,11 @@ pub async fn power_gauge_task(devs: PowerGaugeDevices, mut wdt: Wdt<TIMG0<'stati
     wdt.feed();
     let mut mon = BatteryMonitor::new(devs);
     let _ = mon.init().await;
+    wdt.feed();
     Timer::after(Duration::from_millis(50)).await;
-    if let Ok(init) = mon.read_telemetry().await {
+    if let Ok(Ok(init)) =
+        embassy_time::with_timeout(Duration::from_secs(2), mon.read_telemetry()).await
+    {
         println!(
             "[bat] BQ27220 soc={}% v={}mV i={}mA chg={:?}",
             init.soc_pct, init.voltage_mv, init.current_ma, init.charge_state
@@ -56,8 +59,13 @@ pub async fn power_gauge_task(devs: PowerGaugeDevices, mut wdt: Wdt<TIMG0<'stati
         )
         .await
         {
-            Either::First(()) => match mon.read_telemetry().await {
-                Ok(telem) => {
+            Either::First(()) => match embassy_time::with_timeout(
+                Duration::from_secs(2),
+                mon.read_telemetry(),
+            )
+            .await
+            {
+                Ok(Ok(telem)) => {
                     consecutive_i2c_errs = 0;
                     {
                         let mut snap = TELEMETRY_SNAPSHOT.lock().await;
@@ -68,25 +76,34 @@ pub async fn power_gauge_task(devs: PowerGaugeDevices, mut wdt: Wdt<TIMG0<'stati
                     }
                     let _ = BATTERY_TELEMETRY.try_send(telem);
                 }
-                Err(()) => {
+                Ok(Err(())) | Err(_) => {
                     consecutive_i2c_errs = consecutive_i2c_errs.saturating_add(1);
                     if consecutive_i2c_errs >= 3 {
+                        wdt.feed();
                         recover_i2c0_runtime(mon.i2c_bus()).await;
+                        wdt.feed();
                         let _ = mon.init().await;
+                        wdt.feed();
                         consecutive_i2c_errs = 0;
                     }
                 }
             },
             Either::Second(PowerCommand::SetOtg(enable)) => {
-                if mon.set_otg_boost(enable).await.is_err() {
+                if embassy_time::with_timeout(Duration::from_secs(2), mon.set_otg_boost(enable))
+                    .await
+                    .is_ok_and(|r| r.is_ok())
+                {
+                    consecutive_i2c_errs = 0;
+                } else {
                     consecutive_i2c_errs = consecutive_i2c_errs.saturating_add(1);
                     if consecutive_i2c_errs >= 3 {
+                        wdt.feed();
                         recover_i2c0_runtime(mon.i2c_bus()).await;
+                        wdt.feed();
                         let _ = mon.init().await;
+                        wdt.feed();
                         consecutive_i2c_errs = 0;
                     }
-                } else {
-                    consecutive_i2c_errs = 0;
                 }
             }
         }

@@ -787,7 +787,7 @@ impl DashboardState {
     }
 
     pub fn select(&mut self) -> Option<MenuAction> {
-        let entry = self.nav.selected_item();
+        let entry = self.nav.selected_item()?;
         match entry.action {
             MenuAction::OpenSubmenu(sub) => {
                 self.nav.enter_submenu(sub);
@@ -3945,7 +3945,10 @@ impl DashboardState {
                 let mut l2: String<52> = String::new();
                 let mut l3: String<52> = String::new();
                 let mut l4: String<52> = String::new();
-                let utc = core::str::from_utf8(&fix.utc_hhmmss).unwrap_or("000000");
+                let utc = core::str::from_utf8(&fix.utc_hhmmss)
+                    .ok()
+                    .filter(|s| s.is_ascii() && s.len() >= 6)
+                    .unwrap_or("000000");
                 let _ = write!(
                     l1,
                     "Fix: {}  Sats:{}  UTC:{}:{}:{}",
@@ -4147,7 +4150,7 @@ mod tests {
 
         dash.move_selection(-1);
         assert_eq!(dash.nav.selected, 12);
-        assert_eq!(dash.nav.selected_item().label, "Config / Info");
+        assert_eq!(dash.nav.selected_item().unwrap().label, "Config / Info");
 
         assert_eq!(dash.select(), None);
         assert_eq!(dash.nav.current, MenuId::Config);

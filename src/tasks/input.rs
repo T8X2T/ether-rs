@@ -127,6 +127,8 @@ pub async fn input_task(mut enc: EncoderInputs) {
                     enc.back.wait_for_high().await;
                 }
                 Timer::after(Duration::from_millis(50)).await;
+                // Drop EncoderInputs (releasing GPIO6) before stealing GPIO6 for EXT0 wakeup.
+                drop(enc);
                 // SAFETY: Terminal deep sleep from Priority2; LPWR is exclusively used for sleep.
                 enter_deep_sleep_rtc(unsafe { LPWR::steal() });
             } else {
