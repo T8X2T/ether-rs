@@ -8,7 +8,7 @@ use crate::{
     hal::led::Rgb,
     modules::{
         ir::protocols::{IrFrame, IrProtocol},
-        nfc::protocols::{NfcDeviceType, NfcDump},
+        nfc::protocols::NfcDeviceType,
         rf::{
             cc1101::ModulationProfile,
             protocols::{DecodedSubGhz, SubGhzProtocol},
@@ -322,12 +322,7 @@ impl ScriptHost for DeviceScriptHost {
         }
         {
             let mut slot = NFC_SAVE_STAGING.lock().await;
-            *slot = Some(NfcDump::new(
-                NfcDeviceType::Iso14443a,
-                uid_vec,
-                [0x04, 0x00],
-                0x08,
-            ));
+            slot.reset_in_place(NfcDeviceType::Iso14443a, uid_vec, [0x04, 0x00], 0x08);
         }
         if NFC_COMMANDS.try_send(NfcCommand::StartEmulate).is_err() {
             println!("[script] nfc queue full");

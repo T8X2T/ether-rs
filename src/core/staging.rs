@@ -90,6 +90,89 @@ impl<T: 'static> StagingSlot<T> {
     }
 }
 
+/// Initializes a `StaticCell<[u8; N]>` directly in `.bss` with zeroes (no stack temporary).
+pub fn init_zeroed_array<const N: usize>(cell: &'static StaticCell<[u8; N]>) -> &'static mut [u8; N] {
+    let slot = cell.uninit();
+    unsafe {
+        core::ptr::write_bytes(slot.as_mut_ptr(), 0, 1);
+        slot.assume_init_mut()
+    }
+}
+
+/// Initializes a `StaticCell<[[u8; B]; N]>` directly in `.bss` with zeroes (no stack temporary).
+pub fn init_zeroed_blocks<const B: usize, const N: usize>(
+    cell: &'static StaticCell<[[u8; B]; N]>,
+) -> &'static mut [[u8; B]; N] {
+    let slot = cell.uninit();
+    unsafe {
+        core::ptr::write_bytes(slot.as_mut_ptr(), 0, 1);
+        slot.assume_init_mut()
+    }
+}
+
+/// Zero-stack `.bss` staging slot for `NfcDump` (~5.2 KiB): initializes `NfcDump` directly in
+/// `.bss` via `NfcDump::init_in_place` so a 5.2 KiB temporary is never placed on the stack.
+pub struct NfcStagingSlot {
+    state: Mutex<CriticalSectionRawMutex, (Option<&'static mut NfcDump>, bool)>,
+    cell: StaticCell<NfcDump>,
+}
+
+pub struct NfcStagingGuard<'a> {
+    guard: MutexGuard<'a, CriticalSectionRawMutex, (Option<&'static mut NfcDump>, bool)>,
+}
+
+impl NfcStagingGuard<'_> {
+    pub fn as_ref(&self) -> Option<&NfcDump> {
+        if self.guard.1 {
+            self.guard.0.as_deref()
+        } else {
+            None
+        }
+    }
+
+    pub fn as_mut(&mut self) -> Option<&mut NfcDump> {
+        if self.guard.1 {
+            self.guard.0.as_deref_mut()
+        } else {
+            None
+        }
+    }
+
+    pub fn is_none(&self) -> bool {
+        !self.guard.1
+    }
+
+    pub fn reset_in_place(
+        &mut self,
+        device_type: crate::modules::nfc::protocols::NfcDeviceType,
+        uid: Vec<u8, 10>,
+        atqa: [u8; 2],
+        sak: u8,
+    ) -> &mut NfcDump {
+        self.guard.1 = true;
+        let dump = self.guard.0.as_deref_mut().unwrap();
+        dump.reset_in_place(device_type, uid, atqa, sak);
+        dump
+    }
+}
+
+impl NfcStagingSlot {
+    pub const fn new() -> Self {
+        Self {
+            state: Mutex::new((None, false)),
+            cell: StaticCell::new(),
+        }
+    }
+
+    pub async fn lock(&'static self) -> NfcStagingGuard<'static> {
+        let mut guard = self.state.lock().await;
+        if guard.0.is_none() {
+            guard.0 = Some(NfcDump::init_in_place(self.cell.uninit()));
+        }
+        NfcStagingGuard { guard }
+    }
+}
+
 pub static HP_EXECUTOR: StaticCell<InterruptExecutor<0>> = StaticCell::new();
 #[cfg(any(feature = "has-wifi", feature = "has-ble"))]
 pub static ESP_WIFI_CTRL: StaticCell<EspWifiController<'static>> = StaticCell::new();
@@ -106,7 +189,7 @@ pub static SUB_SAVE_STAGING: Mutex<CriticalSectionRawMutex, Vec<i32, MAX_PULSE_T
     Mutex::new(Vec::new());
 pub static IR_RAW_STAGING: Mutex<CriticalSectionRawMutex, Vec<i32, MAX_IR_TIMINGS>> =
     Mutex::new(Vec::new());
-pub static NFC_SAVE_STAGING: StagingSlot<NfcDump> = StagingSlot::new();
+pub static NFC_SAVE_STAGING: NfcStagingSlot = NfcStagingSlot::new();
 pub static NFC_CUSTOM_KEYS: Mutex<CriticalSectionRawMutex, Vec<[u8; 6], MAX_CUSTOM_MIFARE_KEYS>> =
     Mutex::new(Vec::new());
 pub static WEBUI_SD_BUF: Mutex<CriticalSectionRawMutex, [u8; 512]> = Mutex::new([0u8; 512]);

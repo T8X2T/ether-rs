@@ -6,7 +6,7 @@ use crate::{
         led::Rgb,
     },
     modules::{
-        nfc::protocols::{NfcDeviceType, NfcDump, classify_iso14443a},
+        nfc::protocols::{NfcDeviceType, classify_iso14443a},
         pn532_hardware::Pn532,
     },
     sys::{
@@ -263,9 +263,12 @@ pub async fn nfc_task(dev: Pn532Device) {
                             }
                             let (pages, uid_out) = {
                                 let mut slot = NFC_SAVE_STAGING.lock().await;
-                                let out = slot.get_or_insert_with(|| {
-                                    NfcDump::new(NfcDeviceType::Srix4k, Vec::new(), [0, 0], 0)
-                                });
+                                let out = slot.reset_in_place(
+                                    NfcDeviceType::Srix4k,
+                                    Vec::new(),
+                                    [0, 0],
+                                    0,
+                                );
                                 pn532.dump_srix_into(&uid, out).await;
                                 (out.pages.len() as u16, out.uid.clone())
                             };
@@ -391,14 +394,12 @@ pub async fn nfc_task(dev: Pn532Device) {
                                 match mode {
                                     NfcMode::Poll { dump } => {
                                         let mut slot = NFC_SAVE_STAGING.lock().await;
-                                        let out = slot.get_or_insert_with(|| {
-                                            NfcDump::new(
-                                                NfcDeviceType::Iso14443a,
-                                                Vec::new(),
-                                                [0, 0],
-                                                0,
-                                            )
-                                        });
+                                        let out = slot.reset_in_place(
+                                            NfcDeviceType::Iso14443a,
+                                            Vec::new(),
+                                            [0, 0],
+                                            0,
+                                        );
                                         let cancelled_cmd = if dump {
                                             match select(
                                                 NFC_COMMANDS.receive(),
@@ -481,14 +482,12 @@ pub async fn nfc_task(dev: Pn532Device) {
                                     NfcMode::Emv => {
                                         let (uid, atqa, sak) = {
                                             let mut slot = NFC_SAVE_STAGING.lock().await;
-                                            let out = slot.get_or_insert_with(|| {
-                                                NfcDump::new(
-                                                    NfcDeviceType::EmvIsoDep,
-                                                    Vec::new(),
-                                                    [0, 0],
-                                                    0,
-                                                )
-                                            });
+                                            let out = slot.reset_in_place(
+                                                NfcDeviceType::EmvIsoDep,
+                                                Vec::new(),
+                                                [0, 0],
+                                                0,
+                                            );
                                             let _ = pn532.read_emv_into(&tag, out).await;
                                             (out.uid.clone(), out.atqa, out.sak)
                                         };

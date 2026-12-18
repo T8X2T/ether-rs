@@ -414,6 +414,47 @@ impl NfcDump {
         }
     }
 
+    /// Initializes a `MaybeUninit<NfcDump>` directly in `.bss` without constructing a ~5.2 KiB
+    /// `NfcDump` temporary on the Thread-Mode stack.
+    pub fn init_in_place(slot: &mut core::mem::MaybeUninit<Self>) -> &mut Self {
+        let ptr = slot.as_mut_ptr();
+        unsafe {
+            core::ptr::addr_of_mut!((*ptr).device_type).write(NfcDeviceType::Iso14443a);
+            core::ptr::addr_of_mut!((*ptr).uid).write(Vec::new());
+            core::ptr::addr_of_mut!((*ptr).atqa).write([0, 0]);
+            core::ptr::addr_of_mut!((*ptr).sak).write(0);
+            core::ptr::addr_of_mut!((*ptr).ats).write(Vec::new());
+            core::ptr::addr_of_mut!((*ptr).blocks).write(Vec::new());
+            core::ptr::addr_of_mut!((*ptr).pages).write(Vec::new());
+            core::ptr::addr_of_mut!((*ptr).valid_blocks).write([u32::MAX; 8]);
+            core::ptr::addr_of_mut!((*ptr).valid_pages).write([u32::MAX; 8]);
+            core::ptr::addr_of_mut!((*ptr).incomplete).write(false);
+            core::ptr::addr_of_mut!((*ptr).emv).write(None);
+            slot.assume_init_mut()
+        }
+    }
+
+    /// Resets an existing `NfcDump` in place (zero stack allocation).
+    pub fn reset_in_place(
+        &mut self,
+        device_type: NfcDeviceType,
+        uid: Vec<u8, 10>,
+        atqa: [u8; 2],
+        sak: u8,
+    ) {
+        self.device_type = device_type;
+        self.uid = uid;
+        self.atqa = atqa;
+        self.sak = sak;
+        self.ats.clear();
+        self.blocks.clear();
+        self.pages.clear();
+        self.valid_blocks = [u32::MAX; 8];
+        self.valid_pages = [u32::MAX; 8];
+        self.incomplete = false;
+        self.emv = None;
+    }
+
     pub fn reset_validity(&mut self, default_valid: bool) {
         let fill = if default_valid { u32::MAX } else { 0 };
         self.valid_blocks = [fill; 8];

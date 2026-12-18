@@ -211,7 +211,7 @@ pub async fn dedicated_usb_storage_task(
         init_res = sd.init_and_query_blocks().await;
     }
 
-    let batch_buf = MSC_BATCH_BUF.init([[0u8; 512]; MSC_BATCH_BLOCKS]);
+    let batch_buf = crate::sys::staging::init_zeroed_blocks(&MSC_BATCH_BUF);
 
     // One-time Pre-USB SD self-test (1-sector CMD17 latency + 64 sequential sectors = 32 KiB + MBR 0x55AA)
     let mut selftest_line: String<48> = String::new();

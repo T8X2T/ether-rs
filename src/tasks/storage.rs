@@ -11,7 +11,7 @@ use crate::{
     hal::bus::{SPI_TRANSACTION_GATE, SharedSpiBus, set_spi_freq_khz},
     modules::{
         ir::protocols::{IrFrame, IrProtocol},
-        nfc::protocols::{NfcDeviceType, NfcDump},
+        nfc::protocols::NfcDeviceType,
         rf::{
             cc1101::ModulationProfile,
             protocols::{DecodedSubGhz, encode_ook},
@@ -484,16 +484,7 @@ async fn load_nfc_chunked(
 ) -> Result<(), StorageError> {
     {
         let mut slot = NFC_SAVE_STAGING.lock().await;
-        let out = slot
-            .get_or_insert_with(|| NfcDump::new(NfcDeviceType::Iso14443a, Vec::new(), [0, 0], 0));
-        out.device_type = NfcDeviceType::Iso14443a;
-        out.uid.clear();
-        out.atqa = [0, 0];
-        out.sak = 0;
-        out.ats.clear();
-        out.blocks.clear();
-        out.pages.clear();
-        out.emv = None;
+        slot.reset_in_place(NfcDeviceType::Iso14443a, Vec::new(), [0, 0], 0);
     }
 
     let mut offset: u32 = 0;

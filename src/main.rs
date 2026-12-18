@@ -38,8 +38,7 @@ use {
             bus::SLEEP_READY,
             power_ctl::enter_deep_sleep_rtc,
             staging::{
-                DASHBOARD_STATE, DISPLAY_STRIP_BUF, DISPLAY_STRIP_BUF_BYTES, HP_EXECUTOR,
-                SCRIPT_VM_STAGING,
+                DASHBOARD_STATE, DISPLAY_STRIP_BUF, HP_EXECUTOR, SCRIPT_VM_STAGING,
             },
         },
         tasks::{cli::cli_task, input::input_task, script::script_task, ui::ui_task},
@@ -182,7 +181,7 @@ async fn main(spawner: Spawner) {
     );
     #[cfg(all(feature = "has-usb", feature = "has-sd"))]
     if crate::sys::usb_config::should_enter_dedicated_msc(usb_cfg, skip_msc) {
-        let strip_buf = DISPLAY_STRIP_BUF.init([0u8; DISPLAY_STRIP_BUF_BYTES]);
+        let strip_buf = crate::sys::staging::init_zeroed_array(&DISPLAY_STRIP_BUF);
         if let Err(e) = spawner.spawn(dedicated_usb_storage_task(
             board.display,
             strip_buf,
@@ -339,7 +338,7 @@ async fn main(spawner: Spawner) {
         }
     }
 
-    let strip_buf = DISPLAY_STRIP_BUF.init([0u8; DISPLAY_STRIP_BUF_BYTES]);
+    let strip_buf = crate::sys::staging::init_zeroed_array(&DISPLAY_STRIP_BUF);
     let dash_state = DASHBOARD_STATE.init(DashboardState::new());
     if let Err(e) = spawner.spawn(ui_task(board.display, strip_buf, dash_state)) {
         println!("[boot] spawn ui_task failed: {:?}", e);
