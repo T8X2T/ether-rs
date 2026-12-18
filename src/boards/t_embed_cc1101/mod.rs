@@ -125,7 +125,7 @@ mod xtensa_impl {
     }
 
     pub struct SdCardDevice {
-        pub spi: SharedSpiDevice,
+        pub cs: Output<'static>,
         pub spi_bus: &'static SharedSpiBus,
         pub spi_profile: SdSpiProfile,
     }
@@ -542,6 +542,20 @@ mod xtensa_impl {
         let cc_cs = Output::new(res.cc_cs, Level::High, OutputConfig::default());
         let sd_cs = Output::new(res.sd_cs, Level::High, OutputConfig::default());
 
+        // Hardware-reset ST7789 via TFT_RST (GPIO40, shared with I2S speaker WS) so the display
+        // controller starts in an identical power-on state on BOTH cold boot AND soft-reset
+        // (e.g., exiting Dedicated USB Storage Mode while 3.3V stays powered).
+        {
+            let mut tft_rst = Output::new(
+                res.i2s_ws_tft_rst.reborrow(),
+                Level::Low,
+                OutputConfig::default(),
+            );
+            Timer::after_millis(15).await;
+            tft_rst.set_high();
+            Timer::after_millis(120).await;
+        }
+
         #[allow(clippy::manual_div_ceil)]
         let (rx_buffer, rx_descriptors, tx_buffer, tx_descriptors) = dma_buffers!(SPI_DMA_BUF_SIZE);
         let dma_rx_buf = DmaRxBuf::new(rx_descriptors, rx_buffer).expect("valid SPI RX DMA buf");
@@ -603,7 +617,7 @@ mod xtensa_impl {
                 },
             },
             sdcard: SdCardDevice {
-                spi: SpiDevice::new(spi_mutex, sd_cs),
+                cs: sd_cs,
                 spi_bus: spi_mutex,
                 spi_profile: SdSpiProfile {
                     init_khz: SPI_FREQ_SD_INIT_KHZ,

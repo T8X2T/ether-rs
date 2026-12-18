@@ -141,6 +141,8 @@ esp_bootloader_esp_idf::esp_app_desc!();
 async fn main(spawner: Spawner) {
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let startup = init_board(esp_hal::init(config));
+    // Ensure internal USB PHY is routed back to hardware USB-Serial/JTAG after any prior USB-OTG session.
+    crate::sys::usb_config::restore_usb_serial_jtag_phy();
     println!("[boot] ether-rs ({})", BOARD_INFO.name);
     let BoardStartup {
         board_resources,
@@ -178,7 +180,7 @@ async fn main(spawner: Spawner) {
         usb_cfg.usb_msc_enabled, usb_cfg.serial_cli_enabled, skip_msc
     );
     #[cfg(all(feature = "has-usb", feature = "has-sd"))]
-    if usb_cfg.usb_msc_enabled && !skip_msc {
+    if crate::sys::usb_config::should_enter_dedicated_msc(usb_cfg, skip_msc) {
         let strip_buf = DISPLAY_STRIP_BUF.init([0u8; DISPLAY_STRIP_BUF_BYTES]);
         run_dedicated_usb_storage_mode(
             board.display,

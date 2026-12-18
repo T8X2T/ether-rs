@@ -87,7 +87,7 @@ mod xtensa_impl {
     }
 
     pub struct SdCardDevice {
-        pub spi: SharedSpiDevice,
+        pub cs: Output<'static>,
         pub spi_bus: &'static SharedSpiBus,
         pub spi_profile: SdSpiProfile,
     }

@@ -7,9 +7,26 @@
 pub const USB_CONFIG_MAGIC: [u8; 4] = *b"USBC";
 pub const USB_CONFIG_VERSION: u8 = 1;
 pub const USB_CONFIG_BYTES: usize = 8;
+pub const SKIP_MSC_ONCE_MAGIC: u32 = 0x534B_4950; // "SKIP"
 
 const FLAG_USB_MSC: u8 = 1 << 0;
 const FLAG_SERIAL_CLI: u8 = 1 << 1;
+
+/// Pure boot-gate predicate: enters Dedicated USB Storage Mode iff enabled in flash config
+/// and the one-shot RTC `SKIP_MSC_ONCE` flag was not set by a prior EXIT reboot.
+pub const fn should_enter_dedicated_msc(cfg: UsbConfig, skip_msc_once: bool) -> bool {
+    cfg.usb_msc_enabled && !skip_msc_once
+}
+
+/// Pure RTC scratch-register helper (shared between hardware `LPWR::store0` and host tests).
+pub fn take_skip_msc_once_from_reg(reg_val: &mut u32) -> bool {
+    if *reg_val == SKIP_MSC_ONCE_MAGIC {
+        *reg_val = 0;
+        true
+    } else {
+        false
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UsbConfig {
@@ -101,7 +118,6 @@ mod flash_store {
     /// clear of the bootloader, partition table, NVS header, `phy_init` (`0xF000`), and `app0` (`0x10000`).
     const USB_CONFIG_FLASH_OFFSET: u32 = 0xE000;
     const FLASH_SECTOR_SIZE: u32 = 4096;
-    const SKIP_MSC_ONCE_MAGIC: u32 = 0x534B_4950; // "SKIP"
 
     /// Sets the one-shot RTC scratch flag so the next soft-reboot skips Dedicated USB Storage Mode.
     pub fn set_skip_msc_once() {
@@ -113,13 +129,41 @@ mod flash_store {
     /// Reads and clears the one-shot RTC scratch flag. Returns `true` if set.
     pub fn take_skip_msc_once() -> bool {
         let store0 = esp_hal::peripherals::LPWR::regs().store0();
-        let val = store0.read().bits();
-        if val == SKIP_MSC_ONCE_MAGIC {
-            store0.write(|w| unsafe { w.bits(0) });
+        let mut val = store0.read().bits();
+        if take_skip_msc_once_from_reg(&mut val) {
+            store0.write(|w| unsafe { w.bits(val) });
             true
         } else {
             false
         }
+    }
+
+    /// Restores the ESP32-S3 internal USB PHY routing back to hardware `USB_SERIAL_JTAG`.
+    ///
+    /// `esp-hal`'s `otg_fs` driver sets `LPWR.usb_conf.{sw_hw_usb_phy_sel, sw_usb_phy_sel}` in the
+    /// RTC domain (which survives `software_reset()`), and `Bus::drop` leaves them set. Clearing
+    /// them here ensures `USB_SERIAL_JTAG` (`espflash` / `cargo run --release` / CLI) works cleanly
+    /// after exiting Dedicated USB Storage Mode.
+    pub fn restore_usb_serial_jtag_phy() {
+        esp_hal::peripherals::LPWR::regs().usb_conf().modify(|_, w| {
+            w.sw_hw_usb_phy_sel().clear_bit();
+            w.sw_usb_phy_sel().clear_bit()
+        });
+        esp_hal::peripherals::USB_WRAP::regs()
+            .otg_conf()
+            .modify(|_, w| {
+                w.usb_pad_enable().clear_bit();
+                w.phy_sel().clear_bit()
+            });
+    }
+
+    /// Soft-disconnects USB-OTG (drops D+ pull-up so the host OS detects clean detach) and
+    /// restores internal USB PHY routing to hardware `USB_SERIAL_JTAG`.
+    pub fn disconnect_usb_otg_and_restore_jtag() {
+        esp_hal::peripherals::USB0::regs()
+            .dctl()
+            .modify(|_, w| w.sftdiscon().set_bit());
+        restore_usb_serial_jtag_phy();
     }
 
     #[repr(C, align(4))]
@@ -151,7 +195,10 @@ mod flash_store {
 }
 
 #[cfg(target_arch = "xtensa")]
-pub use flash_store::{load_from_flash, save_to_flash, set_skip_msc_once, take_skip_msc_once};
+pub use flash_store::{
+    disconnect_usb_otg_and_restore_jtag, load_from_flash, restore_usb_serial_jtag_phy,
+    save_to_flash, set_skip_msc_once, take_skip_msc_once,
+};
 
 #[cfg(test)]
 mod tests {
@@ -211,5 +258,30 @@ mod tests {
         for len in 0..USB_CONFIG_BYTES {
             assert_eq!(UsbConfig::from_bytes(&valid[..len]), None);
         }
+    }
+
+    #[test]
+    fn boot_gate_and_rtc_skip_msc_once_logic() {
+        let msc_off = UsbConfig::new(false, true);
+        let msc_on = UsbConfig::new(true, true);
+
+        // MSC OFF never enters dedicated USB storage mode
+        assert!(!should_enter_dedicated_msc(msc_off, false));
+        assert!(!should_enter_dedicated_msc(msc_off, true));
+
+        // MSC ON enters iff SKIP_MSC_ONCE was not set
+        assert!(should_enter_dedicated_msc(msc_on, false));
+        assert!(!should_enter_dedicated_msc(msc_on, true));
+
+        // One-shot RTC register clears itself on first read
+        let mut reg = SKIP_MSC_ONCE_MAGIC;
+        assert!(take_skip_msc_once_from_reg(&mut reg));
+        assert_eq!(reg, 0);
+        assert!(!take_skip_msc_once_from_reg(&mut reg));
+
+        // Random/power-on garbage in RTC register does not falsely skip MSC
+        let mut garbage = 0xDEAD_BEEFu32;
+        assert!(!take_skip_msc_once_from_reg(&mut garbage));
+        assert_eq!(garbage, 0xDEAD_BEEF);
     }
 }
