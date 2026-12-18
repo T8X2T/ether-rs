@@ -1846,7 +1846,8 @@ pub async fn ui_task(
     let mut next_marquee_at = Instant::now() + Duration::from_millis(450);
 
     loop {
-        let has_long_lfn = matches!(dash.active_view, ActiveView::FileBrowser(_))
+        let has_long_lfn = idle_stage < 2
+            && matches!(dash.active_view, ActiveView::FileBrowser(_))
             && dash
                 .selected_dir_entry()
                 .is_some_and(|e| e.display_name().len() > 32);
@@ -2122,11 +2123,7 @@ pub async fn ui_task(
         }
 
         if idle_stage < 2 {
-            let usb_cfg = crate::sys::usb_config::load_from_flash();
-    dash.usb_msc_enabled = usb_cfg.usb_msc_enabled;
-    dash.serial_cli_enabled = usb_cfg.serial_cli_enabled;
-
-    dash.render_dirty(&mut display).await;
+            dash.render_dirty(&mut display).await;
         }
     }
 }
