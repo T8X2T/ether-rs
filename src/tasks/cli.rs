@@ -2,10 +2,27 @@
 
 use crate::{
     modules::cli::{CLI_HELP_TEXT, CliCommand, LineBuffer, parse_cli_line},
-    sys::bus::{RF_COMMANDS, RfCommand, WIFI_COMMANDS, WifiCommand},
+    storage::fat32_clean::{RawSectorIo, clear_fat32_dirty_bit},
+    sys::bus::{
+        RF_COMMANDS, RfCommand, WIFI_COMMANDS, WifiCommand, msc_sd_read_sector, msc_sd_write_sector,
+    },
 };
+use core::fmt::Write as _;
 use embedded_io_async::{Read, Write};
 use esp_hal::usb_serial_jtag::UsbSerialJtag;
+use heapless::String;
+
+struct StorageRpcSectorIo;
+
+impl RawSectorIo for StorageRpcSectorIo {
+    async fn read_sector(&mut self, lba: u32, out: &mut [u8; 512]) -> bool {
+        msc_sd_read_sector(lba, out).await
+    }
+
+    async fn write_sector(&mut self, lba: u32, data: &[u8; 512]) -> bool {
+        msc_sd_write_sector(lba, data).await
+    }
+}
 
 pub async fn dispatch_cli_command<W: Write>(cmd: CliCommand, tx: &mut W) {
     match cmd {
@@ -36,6 +53,28 @@ pub async fn dispatch_cli_command<W: Write>(cmd: CliCommand, tx: &mut W) {
         CliCommand::RfStop => {
             RF_COMMANDS.send(RfCommand::StopRx).await;
             let _ = tx.write_all(b"OK\r\n").await;
+        }
+        CliCommand::SdClearDirty => {
+            let mut io = StorageRpcSectorIo;
+            let mut msg: String<128> = String::new();
+            match clear_fat32_dirty_bit(&mut io).await {
+                Ok(rep) => {
+                    let status = if rep.modified {
+                        "cleaned"
+                    } else {
+                        "already clean"
+                    };
+                    let _ = writeln!(
+                        msg,
+                        "[sd] FAT32 part_lba={} fat1={} fat[1]=0x{:08X} -> 0x{:08X} ({})\r",
+                        rep.part_lba, rep.fat1_lba, rep.old_fat1, rep.new_fat1, status
+                    );
+                }
+                Err(e) => {
+                    let _ = writeln!(msg, "[sd] clear-dirty failed: {:?}\r", e);
+                }
+            }
+            let _ = tx.write_all(msg.as_bytes()).await;
         }
         CliCommand::Reboot => {
             let _ = tx.write_all(b"Rebooting...\r\n").await;

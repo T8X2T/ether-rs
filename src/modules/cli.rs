@@ -1,13 +1,14 @@
 pub const CLI_HELP_TEXT: &str = "\
 Commands:
-  help         Show this help text
-  status       Show device status
-  wifi scan    Start Wi-Fi scan
-  wifi portal  Start Wi-Fi captive portal
-  wifi stop    Stop active Wi-Fi task
-  rf scan      Start Sub-GHz RF scan
-  rf stop      Stop active Sub-GHz RF task
-  reboot       Reboot device
+  help            Show this help text
+  status          Show device status
+  wifi scan       Start Wi-Fi scan
+  wifi portal     Start Wi-Fi captive portal
+  wifi stop       Stop active Wi-Fi task
+  rf scan         Start Sub-GHz RF scan
+  rf stop         Stop active Sub-GHz RF task
+  sd clear-dirty  Clear FAT32 dirty bit on SD card
+  reboot          Reboot device
 ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,6 +20,7 @@ pub enum CliCommand {
     WifiStop,
     RfScan,
     RfStop,
+    SdClearDirty,
     Reboot,
     Unknown,
 }
@@ -59,6 +61,12 @@ pub fn parse_cli_line(line: &str) -> Option<CliCommand> {
                     CliCommand::RfScan
                 } else if sub.eq_ignore_ascii_case("stop") {
                     CliCommand::RfStop
+                } else {
+                    CliCommand::Unknown
+                }
+            } else if first.eq_ignore_ascii_case("sd") {
+                if sub.eq_ignore_ascii_case("clear-dirty") {
+                    CliCommand::SdClearDirty
                 } else {
                     CliCommand::Unknown
                 }
@@ -127,9 +135,14 @@ mod tests {
         assert_eq!(parse_cli_line("WIFI stop"), Some(CliCommand::WifiStop));
         assert_eq!(parse_cli_line("  Rf   SCAN  "), Some(CliCommand::RfScan));
         assert_eq!(parse_cli_line("rf stop"), Some(CliCommand::RfStop));
+        assert_eq!(
+            parse_cli_line("  SD   Clear-Dirty "),
+            Some(CliCommand::SdClearDirty)
+        );
         assert_eq!(parse_cli_line("ReBoOt"), Some(CliCommand::Reboot));
         assert!(CLI_HELP_TEXT.contains("wifi scan"));
         assert!(CLI_HELP_TEXT.contains("rf stop"));
+        assert!(CLI_HELP_TEXT.contains("sd clear-dirty"));
     }
 
     #[test]
