@@ -1,7 +1,10 @@
-//! Zero-heap PCAP capture: bounded ring buffer fed from the promiscuous RX
-//! callback (never blocks on SD), drained cooperatively to
-//! `/ether/pcaps/CAP_XXXX.PCA` (8.3) via the chunked `WEBUI_SD_REQ` bridge
-//! (`WEBUI_SD_BUF` 512 B staging + `WriteChunk`), i.e. the `storage_task` path.
+//! PSRAM-backed Wi-Fi PCAP capture: bounded ring buffer dynamically allocated in
+//! external Octal PSRAM (with small DRAM fallback when PSRAM is absent) on capture
+//! start and freed on stop, keeping internal DRAM `.bss` untouched when idle.
+//!
+//! Fed from the promiscuous RX callback (`on_rx_frame`, never allocates or blocks),
+//! and drained cooperatively to `/ether/pcaps/CAP_XXXX.PCA` (8.3) via the chunked
+//! `WEBUI_SD_REQ` bridge (`WEBUI_SD_BUF` 512 B staging + `WriteChunk`).
 //!
 //! Captured frames: Beacon / Probe-Response (SSID/BSSID context) and Data
 //! frames carrying EAPOL (EtherType `0x888E`, 4-way handshake / PMKID).
@@ -11,10 +14,18 @@ use crate::sys::bus::{
     STORAGE_COMMANDS, StorageCommand, WebUiSdRequest, WebUiSdResponse, webui_sd_rpc,
     webui_sd_rpc_write,
 };
+#[cfg(any(target_arch = "xtensa", test))]
+use core::alloc::Layout;
+#[cfg(target_arch = "xtensa")]
+use core::alloc::GlobalAlloc;
 #[cfg(target_arch = "xtensa")]
 use core::cell::RefCell;
+#[cfg(any(target_arch = "xtensa", test))]
+use core::ptr::NonNull;
+#[cfg(any(target_arch = "xtensa", test))]
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 #[cfg(target_arch = "xtensa")]
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU16, Ordering};
+use core::sync::atomic::AtomicU16;
 #[cfg(target_arch = "xtensa")]
 use embassy_futures::yield_now;
 #[cfg(target_arch = "xtensa")]
@@ -26,9 +37,16 @@ use embassy_sync::{
 use embassy_time::{Duration, Timer};
 use heapless::String;
 
-pub const RING_SLOTS: usize = 24;
+/// Primary PSRAM-backed PCAP ring capacity (256 × 336 B ≈ 84 KiB in Octal PSRAM).
+pub const RING_SLOTS: usize = 256;
+/// Fallback ring capacity when external PSRAM is unavailable (e.g. minimal ESP32-S3).
+pub const FALLBACK_RING_SLOTS: usize = 16;
 pub const SLOT_BYTES: usize = 320;
-pub const FLUSH_THRESHOLD_SLOTS: usize = 18;
+/// Cooperative SD flush watermark for the 256-slot PSRAM ring.
+pub const FLUSH_THRESHOLD_SLOTS: usize = 32;
+/// Maximum slots drained per non-forced `flush_pending(false)` call so SD RPCs stay bounded.
+#[cfg(target_arch = "xtensa")]
+const FLUSH_BATCH_MAX_SLOTS: usize = 48;
 pub const PCAP_DIR: &str = "/ether/pcaps";
 pub const PCAP_MAGIC: u32 = 0xA1B2_C3D4;
 pub const PCAP_VERSION_MAJOR: u16 = 2;
@@ -39,11 +57,12 @@ pub const GLOBAL_HDR_LEN: usize = 24;
 pub const REC_HDR_LEN: usize = 16;
 pub const SD_CHUNK_BYTES: usize = 512;
 
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureKind {
-    Beacon,
-    ProbeResponse,
-    Eapol,
+    Beacon = 0,
+    ProbeResponse = 1,
+    Eapol = 2,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -58,7 +77,7 @@ pub struct PcapStats {
     pub flushes: u32,
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", test))]
 #[derive(Clone, Copy)]
 struct Slot {
     ts_sec: u32,
@@ -69,57 +88,241 @@ struct Slot {
     data: [u8; SLOT_BYTES],
 }
 
-#[cfg(target_arch = "xtensa")]
-const EMPTY_SLOT: Slot = Slot {
-    ts_sec: 0,
-    ts_usec: 0,
-    incl_len: 0,
-    orig_len: 0,
-    kind: CaptureKind::Beacon,
-    data: [0u8; SLOT_BYTES],
-};
+/// Computes the cooperative flush threshold for a ring of `capacity` slots.
+/// For the 256-slot PSRAM ring this returns `FLUSH_THRESHOLD_SLOTS` (32); for smaller
+/// fallback rings it scales to `3/4` of capacity (at least 1 when `capacity > 0`).
+#[inline]
+pub const fn flush_threshold_for_capacity(capacity: usize) -> usize {
+    if capacity == 0 {
+        return 0;
+    }
+    let scaled = (capacity * 3) / 4;
+    let clamped = if scaled == 0 { 1 } else { scaled };
+    if FLUSH_THRESHOLD_SLOTS < clamped {
+        FLUSH_THRESHOLD_SLOTS
+    } else {
+        clamped
+    }
+}
 
-#[cfg(target_arch = "xtensa")]
-struct Ring {
-    slots: [Slot; RING_SLOTS],
+/// Dynamically allocated PCAP capture ring buffer.
+///
+/// On ESP32-S3 (`xtensa`), attempts to allocate `RING_SLOTS` (`256` slots ≈ `84 KiB`)
+/// in external Octal PSRAM (`MemoryCapability::External`), falling back to
+/// `FALLBACK_RING_SLOTS` (`16` slots) in internal DRAM heap if PSRAM is absent.
+#[cfg(any(target_arch = "xtensa", test))]
+struct PcapRing {
+    ptr: NonNull<Slot>,
+    layout: Layout,
+    capacity: usize,
     head: usize,
     tail: usize,
     count: usize,
 }
 
-#[cfg(target_arch = "xtensa")]
-impl Ring {
-    const fn new() -> Self {
-        Self {
-            slots: [EMPTY_SLOT; RING_SLOTS],
+// SAFETY: `PcapRing` exclusively owns its heap/PSRAM allocation (`ptr`, `layout`) and is
+// only accessed while synchronized under `RING` (`CriticalSectionRawMutex` on Xtensa,
+// `std::sync::Mutex` in host tests).
+#[cfg(any(target_arch = "xtensa", test))]
+unsafe impl Send for PcapRing {}
+
+#[cfg(any(target_arch = "xtensa", test))]
+impl PcapRing {
+    #[cfg(target_arch = "xtensa")]
+    fn try_alloc_slots(capacity: usize, external_only: bool) -> Option<Self> {
+        if capacity == 0 {
+            return None;
+        }
+        let layout = Layout::array::<Slot>(capacity).ok()?;
+        // SAFETY: `layout` has non-zero size (`capacity * size_of::<Slot>()`) and valid alignment.
+        let raw = unsafe {
+            if external_only {
+                esp_alloc::HEAP.alloc_caps(esp_alloc::MemoryCapability::External.into(), layout)
+            } else {
+                esp_alloc::HEAP.alloc(layout)
+            }
+        };
+        let ptr = NonNull::new(raw.cast::<Slot>())?;
+        // SAFETY: `ptr` points to a freshly allocated `layout.size()`-byte region; all-zero
+        // bytes are a valid bit pattern for `Slot` (`CaptureKind::Beacon = 0`).
+        unsafe {
+            core::ptr::write_bytes(raw, 0, layout.size());
+        }
+        Some(Self {
+            ptr,
+            layout,
+            capacity,
             head: 0,
             tail: 0,
             count: 0,
+        })
+    }
+
+    #[cfg(target_arch = "xtensa")]
+    fn try_new() -> Option<Self> {
+        Self::try_alloc_slots(RING_SLOTS, true)
+            .or_else(|| Self::try_alloc_slots(FALLBACK_RING_SLOTS, false))
+    }
+
+    #[cfg(all(test, not(target_arch = "xtensa")))]
+    fn try_new_with_capacity(capacity: usize) -> Option<Self> {
+        if capacity == 0 {
+            return None;
+        }
+        let layout = Layout::array::<Slot>(capacity).ok()?;
+        // SAFETY: `layout` has non-zero size and valid `Slot` alignment.
+        let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+        let ptr = NonNull::new(raw.cast::<Slot>())?;
+        Some(Self {
+            ptr,
+            layout,
+            capacity,
+            head: 0,
+            tail: 0,
+            count: 0,
+        })
+    }
+
+    #[cfg(all(test, not(target_arch = "xtensa")))]
+    fn try_new() -> Option<Self> {
+        Self::try_new_with_capacity(RING_SLOTS)
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.head = 0;
+        self.tail = 0;
+        self.count = 0;
+    }
+
+    #[inline]
+    fn push(
+        &mut self,
+        data: &[u8],
+        orig_len: u16,
+        ts_sec: u32,
+        ts_usec: u32,
+        kind: CaptureKind,
+    ) -> bool {
+        if self.count >= self.capacity {
+            return false;
+        }
+        let copy_len = data.len().min(SLOT_BYTES);
+        // SAFETY: `self.head < self.capacity`, and `&mut self` guarantees exclusive access
+        // to the allocated `[Slot; self.capacity]` backing buffer.
+        let slot = unsafe { &mut *self.ptr.as_ptr().add(self.head) };
+        slot.ts_sec = ts_sec;
+        slot.ts_usec = ts_usec;
+        slot.incl_len = copy_len as u16;
+        slot.orig_len = orig_len;
+        slot.kind = kind;
+        slot.data[..copy_len].copy_from_slice(&data[..copy_len]);
+        self.head = (self.head + 1) % self.capacity;
+        self.count += 1;
+        true
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<Slot> {
+        if self.count == 0 {
+            return None;
+        }
+        // SAFETY: `self.tail < self.capacity` and `self.count > 0`, so this slot was initialized.
+        let slot = unsafe { *self.ptr.as_ptr().add(self.tail) };
+        self.tail = (self.tail + 1) % self.capacity;
+        self.count -= 1;
+        Some(slot)
+    }
+}
+
+#[cfg(any(target_arch = "xtensa", test))]
+impl Drop for PcapRing {
+    fn drop(&mut self) {
+        #[cfg(target_arch = "xtensa")]
+        // SAFETY: `self.ptr` was allocated from `esp_alloc::HEAP` with `self.layout`.
+        unsafe {
+            esp_alloc::HEAP.dealloc(self.ptr.as_ptr().cast::<u8>(), self.layout);
+        }
+        #[cfg(all(test, not(target_arch = "xtensa")))]
+        // SAFETY: `self.ptr` was allocated via `std::alloc::alloc_zeroed` with `self.layout`.
+        unsafe {
+            std::alloc::dealloc(self.ptr.as_ptr().cast::<u8>(), self.layout);
         }
     }
 }
 
 #[cfg(target_arch = "xtensa")]
-static RING: BlockingMutex<CriticalSectionRawMutex, RefCell<Ring>> =
-    BlockingMutex::new(RefCell::new(Ring::new()));
+static RING: BlockingMutex<CriticalSectionRawMutex, RefCell<Option<PcapRing>>> =
+    BlockingMutex::new(RefCell::new(None));
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(all(test, not(target_arch = "xtensa")))]
+static RING: std::sync::Mutex<Option<PcapRing>> = std::sync::Mutex::new(None);
+
+#[cfg(any(target_arch = "xtensa", test))]
+#[inline]
+fn with_ring<R>(f: impl FnOnce(&mut Option<PcapRing>) -> R) -> R {
+    #[cfg(target_arch = "xtensa")]
+    {
+        RING.lock(|cell| f(&mut cell.borrow_mut()))
+    }
+    #[cfg(all(test, not(target_arch = "xtensa")))]
+    {
+        let mut guard = match RING.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        f(&mut guard)
+    }
+}
+
+/// Allocates the PSRAM-backed PCAP ring buffer (`256` slots, or `16`-slot fallback if PSRAM
+/// is unavailable). If already open, clears any stale entries in place. Returns `false` on OOM.
+#[cfg(any(target_arch = "xtensa", test))]
+pub fn open_pcap_ring() -> bool {
+    let already_open = with_ring(|slot| {
+        if let Some(ring) = slot.as_mut() {
+            ring.clear();
+            true
+        } else {
+            false
+        }
+    });
+    if already_open {
+        return true;
+    }
+    let Some(ring) = PcapRing::try_new() else {
+        return false;
+    };
+    let old = with_ring(|slot| slot.replace(ring));
+    drop(old);
+    true
+}
+
+/// Releases the PCAP ring buffer and returns its PSRAM/heap allocation immediately.
+/// Callers must disable capture (`set_active(false)`) and flush before closing.
+#[cfg(any(target_arch = "xtensa", test))]
+pub fn close_pcap_ring() {
+    let old = with_ring(|slot| slot.take());
+    drop(old);
+}
+
+#[cfg(any(target_arch = "xtensa", test))]
 static BEACON_COUNT: AtomicU32 = AtomicU32::new(0);
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", test))]
 static PROBE_RESP_COUNT: AtomicU32 = AtomicU32::new(0);
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", test))]
 static EAPOL_COUNT: AtomicU32 = AtomicU32::new(0);
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", test))]
 static CAPTURED_COUNT: AtomicU32 = AtomicU32::new(0);
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", test))]
 static DROPPED_COUNT: AtomicU32 = AtomicU32::new(0);
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", test))]
 static WRITTEN_PACKETS: AtomicU32 = AtomicU32::new(0);
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", test))]
 static WRITTEN_BYTES: AtomicU32 = AtomicU32::new(0);
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", test))]
 static FLUSH_COUNT: AtomicU32 = AtomicU32::new(0);
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", test))]
 static CHANNEL_COUNTS: [AtomicU32; 14] = [const { AtomicU32::new(0) }; 14];
 
 #[cfg(target_arch = "xtensa")]
@@ -139,17 +342,17 @@ static WRITER: Mutex<CriticalSectionRawMutex, WriterState> = Mutex::new(WriterSt
 static CAPTURE_SEQ: AtomicU16 = AtomicU16::new(1);
 #[cfg(target_arch = "xtensa")]
 static SESSION_OPEN: AtomicBool = AtomicBool::new(false);
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", test))]
 pub static PCAP_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", test))]
 pub fn set_active(active: bool) {
-    PCAP_ACTIVE.store(active, Ordering::Relaxed);
+    PCAP_ACTIVE.store(active, Ordering::Release);
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", test))]
 pub fn is_active() -> bool {
-    PCAP_ACTIVE.load(Ordering::Relaxed)
+    PCAP_ACTIVE.load(Ordering::Acquire)
 }
 
 /// Classifies a raw 802.11 frame; `Some` only for Beacon/Probe-Response/EAPOL.
@@ -202,9 +405,13 @@ pub const fn snap_frame_len(data_len: usize) -> (u16, u16) {
 }
 
 /// RX-callback entry point: strips the trailing 4-byte FCS, classifies, snap-truncates
-/// to `SLOT_BYTES`, and try-pushes into the ring. Never blocks; drops only when full.
-#[cfg(target_arch = "xtensa")]
+/// to `SLOT_BYTES`, and try-pushes into the pre-allocated ring. Never allocates or blocks;
+/// returns `None` safely if the ring is closed, or increments `dropped` if full.
+#[cfg(any(target_arch = "xtensa", test))]
 pub fn on_rx_frame(frame: &[u8], ts_sec: u32, ts_usec: u32, channel: u8) -> Option<CaptureKind> {
+    if ring_capacity() == 0 {
+        return None;
+    }
     let kind = classify_frame(frame)?;
     let data = if frame.len() > 28 { &frame[..frame.len() - 4] } else { frame };
     match kind {
@@ -230,7 +437,7 @@ pub fn on_rx_frame(frame: &[u8], ts_sec: u32, ts_usec: u32, channel: u8) -> Opti
     Some(kind)
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", test))]
 fn push_slot(
     data: &[u8],
     orig_len: u16,
@@ -238,54 +445,39 @@ fn push_slot(
     ts_usec: u32,
     kind: CaptureKind,
 ) -> bool {
-    RING.lock(|cell| {
-        let mut ring = cell.borrow_mut();
-        if ring.count >= RING_SLOTS {
-            return false;
-        }
-        let head = ring.head;
-        let slot = &mut ring.slots[head];
-        slot.ts_sec = ts_sec;
-        slot.ts_usec = ts_usec;
-        slot.incl_len = data.len() as u16;
-        slot.orig_len = orig_len;
-        slot.kind = kind;
-        slot.data[..data.len()].copy_from_slice(data);
-        ring.head = (ring.head + 1) % RING_SLOTS;
-        ring.count += 1;
-        true
+    with_ring(|slot| match slot.as_mut() {
+        Some(ring) => ring.push(data, orig_len, ts_sec, ts_usec, kind),
+        None => false,
     })
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", test))]
 fn pop_slot() -> Option<Slot> {
-    RING.lock(|cell| {
-        let mut ring = cell.borrow_mut();
-        if ring.count == 0 {
-            return None;
-        }
-        let slot = ring.slots[ring.tail];
-        ring.tail = (ring.tail + 1) % RING_SLOTS;
-        ring.count -= 1;
-        Some(slot)
-    })
+    with_ring(|slot| slot.as_mut().and_then(PcapRing::pop))
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", test))]
 pub fn ring_fill() -> usize {
-    RING.lock(|cell| cell.borrow().count)
+    with_ring(|slot| slot.as_ref().map_or(0, |r| r.count))
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", test))]
 #[allow(dead_code)]
-pub const fn ring_capacity() -> usize {
-    RING_SLOTS
+pub fn ring_capacity() -> usize {
+    with_ring(|slot| slot.as_ref().map_or(0, |r| r.capacity))
 }
 
-/// True once `FLUSH_THRESHOLD_SLOTS` frames await draining.
-#[cfg(target_arch = "xtensa")]
+/// True once the ring reaches its cooperative flush watermark (`FLUSH_THRESHOLD_SLOTS`
+/// for the 256-slot PSRAM ring, or 75% of capacity for smaller fallback rings).
+#[cfg(any(target_arch = "xtensa", test))]
 pub fn should_flush() -> bool {
-    ring_fill() >= FLUSH_THRESHOLD_SLOTS
+    with_ring(|slot| match slot.as_ref() {
+        Some(ring) => {
+            let threshold = flush_threshold_for_capacity(ring.capacity);
+            threshold > 0 && ring.count >= threshold
+        }
+        None => false,
+    })
 }
 
 #[cfg(target_arch = "xtensa")]
@@ -304,7 +496,7 @@ pub fn channel_packet_count(channel: u8) -> u32 {
     }
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", test))]
 pub fn stats() -> PcapStats {
     PcapStats {
         beacons: BEACON_COUNT.load(Ordering::Relaxed),
@@ -487,7 +679,11 @@ pub async fn flush_pending(force: bool) -> Result<u32, ()> {
     let mut chunk_len = 0usize;
     let mut pending_pkts = 0u32;
     let mut written = 0u32;
-    let max_pops = if force { usize::MAX } else { RING_SLOTS };
+    let max_pops = if force {
+        usize::MAX
+    } else {
+        FLUSH_BATCH_MAX_SLOTS
+    };
     let mut popped = 0usize;
     if !state.header_written {
         chunk[..GLOBAL_HDR_LEN].copy_from_slice(&global_header());
@@ -620,5 +816,83 @@ mod tests {
             SLOT_BYTES as u32
         );
         assert_eq!(u32::from_le_bytes(rh_long[12..16].try_into().unwrap()), 420);
+    }
+
+    #[test]
+    fn pcap_ring_open_close_burst_overflow_and_drain() {
+        let mut beacon = [0u8; 40];
+        beacon[0] = 0x80; // Beacon
+        beacon[10] = 0xDE;
+        beacon[11] = 0xAD;
+
+        // Closed ring: on_rx_frame is a safe no-op and does not allocate or increment counters.
+        close_pcap_ring();
+        assert_eq!(ring_capacity(), 0);
+        assert_eq!(ring_fill(), 0);
+        assert!(!should_flush());
+        let before_closed = stats();
+        assert_eq!(on_rx_frame(&beacon, 1, 100, 6), None);
+        assert_eq!(stats(), before_closed);
+
+        // Open 256-slot ring, verify capacity and flush thresholds.
+        assert!(open_pcap_ring());
+        assert_eq!(ring_capacity(), RING_SLOTS);
+        assert_eq!(ring_fill(), 0);
+        assert!(!should_flush());
+        assert_eq!(flush_threshold_for_capacity(RING_SLOTS), FLUSH_THRESHOLD_SLOTS);
+        assert_eq!(flush_threshold_for_capacity(FALLBACK_RING_SLOTS), 12);
+
+        let base = stats();
+        // Push up to FLUSH_THRESHOLD_SLOTS - 1 -> should_flush() remains false.
+        for i in 0..(FLUSH_THRESHOLD_SLOTS - 1) {
+            assert_eq!(
+                on_rx_frame(&beacon, 10, i as u32, 1),
+                Some(CaptureKind::Beacon)
+            );
+        }
+        assert!(!should_flush());
+        // Reaching FLUSH_THRESHOLD_SLOTS flips should_flush() to true.
+        assert_eq!(
+            on_rx_frame(&beacon, 10, 999, 1),
+            Some(CaptureKind::Beacon)
+        );
+        assert!(should_flush());
+
+        // Fill remaining capacity up to RING_SLOTS (256), then push 5 overflow frames.
+        for i in FLUSH_THRESHOLD_SLOTS..RING_SLOTS {
+            assert_eq!(
+                on_rx_frame(&beacon, 11, i as u32, 6),
+                Some(CaptureKind::Beacon)
+            );
+        }
+        assert_eq!(ring_fill(), RING_SLOTS);
+        for i in 0..5 {
+            assert_eq!(
+                on_rx_frame(&beacon, 12, i, 11),
+                Some(CaptureKind::Beacon)
+            );
+        }
+        let after_burst = stats();
+        assert_eq!(after_burst.captured - base.captured, RING_SLOTS as u32);
+        assert_eq!(after_burst.dropped - base.dropped, 5);
+        assert_eq!(ring_fill(), RING_SLOTS);
+
+        // Drain all RING_SLOTS frames in FIFO order and verify FCS-stripped payload integrity.
+        let mut drained = 0usize;
+        while let Some(slot) = pop_slot() {
+            assert_eq!(slot.kind, CaptureKind::Beacon);
+            assert_eq!(slot.incl_len, 36); // 40 - 4-byte FCS
+            assert_eq!(slot.data[10], 0xDE);
+            assert_eq!(slot.data[11], 0xAD);
+            drained += 1;
+        }
+        assert_eq!(drained, RING_SLOTS);
+        assert_eq!(ring_fill(), 0);
+        assert!(!should_flush());
+
+        // Close ring and confirm capacity returns to 0 and subsequent on_rx_frame is a no-op.
+        close_pcap_ring();
+        assert_eq!(ring_capacity(), 0);
+        assert_eq!(on_rx_frame(&beacon, 13, 0, 1), None);
     }
 }

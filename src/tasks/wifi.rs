@@ -447,6 +447,11 @@ pub async fn wifi_task(
                 reset_wifi_attack_counters();
                 while WIFI_SNIFFER_QUEUE.try_receive().is_ok() {}
                 let base = pcap::stats();
+                if !pcap::open_pcap_ring() {
+                    println!("[wifi] pcap ring allocation failed");
+                    let _ = APP_EVENTS.try_send(AppEvent::WifiOpError("PCAP MEM ERR"));
+                    continue;
+                }
                 pcap::set_active(true);
                 match WifiScanner::start(wifi_ctrl, wifi.reborrow()).await {
                     Ok(mut scanner) => {
@@ -518,12 +523,14 @@ pub async fn wifi_task(
                         }
                         scanner.stop().await;
                         pcap::set_active(false);
+                        pcap::close_pcap_ring();
                         reset_wifi_attack_counters();
                         _active_mode = WifiMode::Idle;
                         let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
                     }
                     Err(e) => {
                         pcap::set_active(false);
+                        pcap::close_pcap_ring();
                         println!("[wifi] pcap capture start error: {:?}", e);
                         let _ = APP_EVENTS.try_send(AppEvent::WifiOpError("PCAP INIT ERR"));
                     }
