@@ -56,6 +56,25 @@ use super::{
     menu::{MenuAction, MenuId, MenuNavigator},
 };
 
+/// Compute the screen-space rectangle for a single waterfall cell at physical
+/// row `py` (already scaled into display coordinates via `layout.y(...)`).
+///
+/// Avoids double-scaling `py` through `layout.point(_, py)` and guarantees a
+/// non-zero `(width >= 1, height == 1)` cell even on `< 170` px displays.
+pub fn waterfall_cell_rect(
+    layout: &super::layout::Layout,
+    bin: usize,
+    py: u16,
+) -> embedded_graphics::primitives::Rectangle {
+    let x0 = layout.x((bin * 5) as i32);
+    let x1 = layout.x(((bin + 1) * 5) as i32);
+    let width = (x1 - x0).max(1) as u32;
+    embedded_graphics::primitives::Rectangle::new(
+        embedded_graphics::prelude::Point::new(x0, py as i32),
+        embedded_graphics::prelude::Size::new(width, 1),
+    )
+}
+
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActiveView {
@@ -1788,56 +1807,59 @@ impl DashboardState {
         let text_warn = MonoTextStyle::new(font, warn);
         let text_chg = MonoTextStyle::new(font, chg);
 
-        if let Some(sec_left) = self.sleep_countdown {
-            let _ = Rectangle::new(layout.point(0, 0), layout.panel_size(0, 0, 22))
-                .into_styled(PrimitiveStyle::with_fill(warn))
-                .draw(display);
-            let mut msg: String<32> = String::new();
-            let _ = write!(msg, "DEEP SLEEP IN {}/3", sec_left);
-            let _ = Text::new(&msg, layout.header_point(96), text_sel).draw(display);
-        } else if let Some(toast) = self.toast_msg {
-            let _ = Rectangle::new(layout.point(0, 0), layout.panel_size(0, 0, 22))
-                .into_styled(PrimitiveStyle::with_fill(pri))
-                .draw(display);
-            let _ = Text::new(toast, layout.header_point(8), text_sel).draw(display);
-        } else {
-            let _ = Text::new(self.active_title, layout.header_point(6), text_pri).draw(display);
+        if strip_y < layout.header().bottom() {
+            if let Some(sec_left) = self.sleep_countdown {
+                let _ = Rectangle::new(layout.point(0, 0), layout.panel_size(0, 0, 22))
+                    .into_styled(PrimitiveStyle::with_fill(warn))
+                    .draw(display);
+                let mut msg: String<32> = String::new();
+                let _ = write!(msg, "DEEP SLEEP IN {}/3", sec_left);
+                let _ = Text::new(&msg, layout.header_point(96), text_sel).draw(display);
+            } else if let Some(toast) = self.toast_msg {
+                let _ = Rectangle::new(layout.point(0, 0), layout.panel_size(0, 0, 22))
+                    .into_styled(PrimitiveStyle::with_fill(pri))
+                    .draw(display);
+                let _ = Text::new(toast, layout.header_point(8), text_sel).draw(display);
+            } else {
+                let _ = Text::new(self.active_title, layout.header_point(6), text_pri)
+                    .draw(display);
 
-            if BOARD_CAPABILITIES.sd {
-                let sd_style = if self.sd_mounted { text_pri } else { text_warn };
-                let _ = Text::new(
-                    if self.sd_mounted { "SD:OK" } else { "NO SD" },
-                    layout.header_point(164),
-                    sd_style,
-                )
-                .draw(display);
+                if BOARD_CAPABILITIES.sd {
+                    let sd_style = if self.sd_mounted { text_pri } else { text_warn };
+                    let _ = Text::new(
+                        if self.sd_mounted { "SD:OK" } else { "NO SD" },
+                        layout.header_point(164),
+                        sd_style,
+                    )
+                    .draw(display);
+                }
+
+                if BOARD_CAPABILITIES.battery_gauge {
+                    let mut bat: String<24> = String::new();
+                    let v_whole = self.battery_mv / 1000;
+                    let v_frac = (self.battery_mv % 1000) / 10;
+                    let bolt = if self.battery_charging { "+" } else { "" };
+                    let _ = write!(
+                        bat,
+                        "{}{}% {}.{:02}V",
+                        bolt, self.battery_soc, v_whole, v_frac
+                    );
+                    let bat_style = if self.battery_charging {
+                        text_chg
+                    } else {
+                        text_sec
+                    };
+                    let _ = Text::new(&bat, layout.header_point(204), bat_style).draw(display);
+                }
             }
 
-            if BOARD_CAPABILITIES.battery_gauge {
-                let mut bat: String<24> = String::new();
-                let v_whole = self.battery_mv / 1000;
-                let v_frac = (self.battery_mv % 1000) / 10;
-                let bolt = if self.battery_charging { "+" } else { "" };
-                let _ = write!(
-                    bat,
-                    "{}{}% {}.{:02}V",
-                    bolt, self.battery_soc, v_whole, v_frac
-                );
-                let bat_style = if self.battery_charging {
-                    text_chg
-                } else {
-                    text_sec
-                };
-                let _ = Text::new(&bat, layout.header_point(204), bat_style).draw(display);
-            }
+            let _ = Line::new(
+                layout.point(0, 21),
+                layout.point(DESIGN_WIDTH as i32 - 1, 21),
+            )
+            .into_styled(PrimitiveStyle::with_stroke(dim, 1))
+            .draw(display);
         }
-
-        let _ = Line::new(
-            layout.point(0, 21),
-            layout.point(DESIGN_WIDTH as i32 - 1, 21),
-        )
-        .into_styled(PrimitiveStyle::with_stroke(dim, 1))
-        .draw(display);
 
         match self.active_view {
             ActiveView::Menu => {
@@ -2137,12 +2159,9 @@ impl DashboardState {
                         if let Some(row) = wf.row_at_age(age) {
                             for (bin, &dbm) in row.iter().enumerate() {
                                 let col = rssi_to_rgb565(dbm);
-                                let _ = Rectangle::new(
-                                    layout.point((bin * 5) as i32, py as i32),
-                                    layout.size(5, 1),
-                                )
-                                .into_styled(PrimitiveStyle::with_fill(col))
-                                .draw(display);
+                                let _ = waterfall_cell_rect(layout, bin, py)
+                                    .into_styled(PrimitiveStyle::with_fill(col))
+                                    .draw(display);
                             }
                         }
                     }
@@ -4634,5 +4653,35 @@ mod tests {
         // Rolling counter increments on next TX
         let (dec2, _) = dash.build_custom_tx_frame();
         assert_eq!(dec2.unwrap().cnt, 2);
+    }
+
+    #[test]
+    fn waterfall_cell_rect_preserves_physical_y_and_nonzero_size_on_compact_displays() {
+        use crate::ui::layout::{FontMetrics, Layout};
+
+        let font_6x10 = FontMetrics {
+            char_width: 6,
+            line_height: 10,
+        };
+        let font_4x6 = FontMetrics {
+            char_width: 4,
+            line_height: 6,
+        };
+
+        // Native 320x170 display: physical y is preserved verbatim, 5x1 cell.
+        let native = Layout::new(320, 170, font_6x10);
+        let r_native = waterfall_cell_rect(&native, 10, 62);
+        assert_eq!(r_native.top_left.x, 50);
+        assert_eq!(r_native.top_left.y, 62);
+        assert_eq!(r_native.size.width, 5);
+        assert_eq!(r_native.size.height, 1);
+
+        // Compact 128x64 display (< 170px): py is NOT double-scaled and size is non-zero.
+        let compact = Layout::new(128, 64, font_4x6);
+        let py = compact.y(48) as u16;
+        let r_compact = waterfall_cell_rect(&compact, 7, py);
+        assert_eq!(r_compact.top_left.y, py as i32);
+        assert!(r_compact.size.width >= 1);
+        assert_eq!(r_compact.size.height, 1);
     }
 }

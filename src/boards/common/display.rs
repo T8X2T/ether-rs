@@ -308,6 +308,14 @@ impl<M: AudioDisplayMuxContract> DrawTarget for St7789<M> {
     {
         self.canvas.draw_iter(pixels)
     }
+
+    fn fill_solid(
+        &mut self,
+        area: &embedded_graphics_core::primitives::Rectangle,
+        color: Self::Color,
+    ) -> Result<(), Self::Error> {
+        self.canvas.fill_solid(area, color)
+    }
 }
 
 #[cfg(target_arch = "xtensa")]

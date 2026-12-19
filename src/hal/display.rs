@@ -5,6 +5,7 @@ use embedded_graphics_core::{
     geometry::{OriginDimensions, Size},
     pixelcolor::{Rgb565, raw::RawU16},
     prelude::*,
+    primitives::Rectangle,
 };
 
 pub use crate::boards::board::{SCREEN_HEIGHT, SCREEN_WIDTH, STRIP_HEIGHT};
@@ -175,6 +176,40 @@ impl DrawTarget for StripCanvas {
         }
         Ok(())
     }
+
+    fn fill_solid(&mut self, area: &Rectangle, color: Self::Color) -> Result<(), Self::Error> {
+        let w = area.size.width as i32;
+        let h = area.size.height as i32;
+        if w <= 0 || h <= 0 {
+            return Ok(());
+        }
+        let y_min = self.y as i32;
+        let y_max = y_min + STRIP_HEIGHT as i32;
+        let x0 = area.top_left.x.max(0);
+        let x1 = area.top_left.x.saturating_add(w).min(SCREEN_WIDTH as i32);
+        let y0 = area.top_left.y.max(y_min);
+        let y1 = area.top_left.y.saturating_add(h).min(y_max);
+        if x0 >= x1 || y0 >= y1 {
+            return Ok(());
+        }
+        let raw = RawU16::from(color).into_inner().to_be_bytes();
+        let stride = SCREEN_WIDTH as usize * 2;
+        let col_start = x0 as usize * 2;
+        let col_end = x1 as usize * 2;
+        for py in y0..y1 {
+            let row_off = (py - y_min) as usize * stride;
+            let row_slice = &mut self.buffer[row_off + col_start..row_off + col_end];
+            if raw[0] == raw[1] {
+                row_slice.fill(raw[0]);
+            } else {
+                for px in row_slice.chunks_exact_mut(2) {
+                    px[0] = raw[0];
+                    px[1] = raw[1];
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 pub trait DisplayPort:
@@ -193,4 +228,43 @@ pub trait DisplayPort:
     async fn sleep(&mut self);
     async fn reinit_after_audio(&mut self, rotation: ScreenRotation, brightness: DisplayBrightness);
     fn audio_mux(&self) -> &Self::AudioMux;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use embedded_graphics_core::geometry::Point;
+
+    #[test]
+    fn strip_canvas_fill_solid_clips_to_active_strip() {
+        let buf = Box::leak(Box::new([0u8; SCREEN_WIDTH as usize * STRIP_HEIGHT as usize * 2]));
+        let mut canvas = StripCanvas::new(buf);
+        let bg = Rgb565::new(0, 0, 0);
+        let fg = Rgb565::new(31, 0, 0);
+        let fg_bytes = RawU16::from(fg).into_inner().to_be_bytes();
+
+        canvas.begin_strip(20, bg);
+        // Disjoint rectangle above strip (y=0..10) must not touch strip y=20..30
+        canvas
+            .fill_solid(&Rectangle::new(Point::new(0, 0), Size::new(100, 10)), fg)
+            .unwrap();
+        assert!(canvas.bytes().iter().all(|&b| b == 0));
+
+        // Partially overlapping rectangle (x=-2..4, y=18..23) -> clips to x=0..4, local_y=0..3
+        canvas
+            .fill_solid(&Rectangle::new(Point::new(-2, 18), Size::new(6, 5)), fg)
+            .unwrap();
+        let stride = SCREEN_WIDTH as usize * 2;
+        for ly in 0..STRIP_HEIGHT as usize {
+            for x in 0..8usize {
+                let idx = ly * stride + x * 2;
+                let px = [canvas.bytes()[idx], canvas.bytes()[idx + 1]];
+                if ly < 3 && x < 4 {
+                    assert_eq!(px, fg_bytes);
+                } else {
+                    assert_eq!(px, [0, 0]);
+                }
+            }
+        }
+    }
 }
