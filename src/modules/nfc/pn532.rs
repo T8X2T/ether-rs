@@ -196,11 +196,14 @@ pub async fn dump_tag_into_with<T: Pn532TagOps, F: FnMut() -> bool>(
 }
 
 /// Dumps all 128 × 32-bit blocks (512 B) of a selected SRIX4K tag into `out.pages`.
-pub async fn dump_srix_into_with<T: Pn532TagOps>(
+/// Calls `should_cancel()` between block reads so the caller can abort cooperatively.
+/// Returns `true` if aborted early by `should_cancel`.
+pub async fn dump_srix_into_with<T: Pn532TagOps, F: FnMut() -> bool>(
     ops: &mut T,
     uid: &Vec<u8, 10>,
     out: &mut NfcDump,
-) {
+    mut should_cancel: F,
+) -> bool {
     out.device_type = NfcDeviceType::Srix4k;
     out.uid.clear();
     let _ = out.uid.extend_from_slice(uid);
@@ -214,6 +217,10 @@ pub async fn dump_srix_into_with<T: Pn532TagOps>(
     out.emv = None;
 
     for blk in 0..128u8 {
+        if should_cancel() {
+            out.incomplete = true;
+            return true;
+        }
         match ops.srix_read_block_op(blk).await {
             Some(data) => {
                 let _ = out.pages.push(data);
@@ -225,6 +232,7 @@ pub async fn dump_srix_into_with<T: Pn532TagOps>(
             }
         }
     }
+    false
 }
 
 /// Writes safe SRIX4K EEPROM blocks (`7..128`, skipping OTP/counter blocks `0..=6` and invalid blocks).
@@ -269,7 +277,12 @@ pub async fn write_dump_with<T: Pn532TagOps>(
                 .auth_sector_op(&mut target_num, first_block, &tag.uid, custom_keys)
                 .await
             {
-                skipped = skipped.saturating_add(block_count as u16);
+                let avail = dump
+                    .blocks
+                    .len()
+                    .saturating_sub(first_block as usize)
+                    .min(block_count as usize);
+                skipped = skipped.saturating_add(avail as u16);
                 continue;
             }
             for b in 0..block_count {
@@ -892,8 +905,14 @@ impl Pn532 {
     }
 
     /// Dumps all 128 × 32-bit blocks (512 B) of a selected SRIX4K tag into `out.pages`.
-    pub async fn dump_srix_into(&mut self, uid: &Vec<u8, 10>, out: &mut NfcDump) {
-        dump_srix_into_with(self, uid, out).await;
+    /// Returns `true` if aborted early by `should_cancel`.
+    pub async fn dump_srix_into<F: FnMut() -> bool>(
+        &mut self,
+        uid: &Vec<u8, 10>,
+        out: &mut NfcDump,
+        should_cancel: F,
+    ) -> bool {
+        dump_srix_into_with(self, uid, out, should_cancel).await
     }
 
     /// Writes safe SRIX4K EEPROM blocks (`7..128`, skipping OTP/counter blocks `0..=6` and invalid blocks).
@@ -1084,7 +1103,11 @@ mod tests {
             _uid: &[u8],
             _custom_keys: &[[u8; 6]],
         ) -> bool {
-            let sector = (first_block / 4) as usize;
+            let sector = if first_block < 128 {
+                (first_block / 4) as usize
+            } else {
+                32 + ((first_block - 128) / 16) as usize
+            };
             self.authed_sectors.get(sector).copied().unwrap_or(false)
         }
 
@@ -1274,7 +1297,8 @@ mod tests {
         ops.fail_srix_block = Some(20);
 
         let mut dump = NfcDump::new(NfcDeviceType::Iso14443a, Vec::new(), [0, 0], 0);
-        block_on_host(dump_srix_into_with(&mut ops, &uid, &mut dump));
+        let cancelled = block_on_host(dump_srix_into_with(&mut ops, &uid, &mut dump, || false));
+        assert!(!cancelled);
         assert_eq!(dump.device_type, NfcDeviceType::Srix4k);
         assert_eq!(dump.pages.len(), 128);
         assert!(dump.is_page_valid(7));
@@ -1288,6 +1312,16 @@ mod tests {
         assert!(!ops.written_srix.contains(&6));
         assert!(ops.written_srix.contains(&7));
         assert!(!ops.written_srix.contains(&20));
+
+        // Cooperative cancellation mid-SRIX dump aborts cleanly with incomplete = true
+        let mut checks = 0u32;
+        let cancelled = block_on_host(dump_srix_into_with(&mut ops, &uid, &mut dump, || {
+            checks += 1;
+            checks > 10
+        }));
+        assert!(cancelled);
+        assert!(dump.incomplete);
+        assert_eq!(dump.pages.len(), 10);
     }
 
     #[test]
@@ -1316,6 +1350,18 @@ mod tests {
         assert_eq!(written, 1);
         assert_eq!(skipped, 7);
         assert_eq!(ops.written_blocks, std::vec![1]);
+
+        // Partial dump (6 blocks): failed auth on sector 1 only counts the 2 available blocks
+        let mut partial = NfcDump::new(NfcDeviceType::MifareClassic1K, tag.uid.clone(), [0, 4], 0x08);
+        for blk in 0..6u8 {
+            let _ = partial.blocks.push([blk; 16]);
+        }
+        partial.reset_validity(true);
+        ops.written_blocks.clear();
+        let (pw, ps) = block_on_host(write_dump_with(&mut ops, &tag, &partial, &[]));
+        // Sector 0: blk 1 & 2 written (2), blk 0 & 3 skipped (2); Sector 1: 2 blocks skipped (not 4)
+        assert_eq!(pw, 2);
+        assert_eq!(ps, 4);
 
         let mut ntag_dump = NfcDump::new(NfcDeviceType::Ntag213, tag.uid.clone(), [0, 0x44], 0x00);
         for pg in 0..45u8 {

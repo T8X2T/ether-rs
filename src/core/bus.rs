@@ -809,8 +809,15 @@ pub async fn acquire_led_ch0() -> Option<crate::boards::board::LedTxChannel> {
     .await
     .is_err()
     {
-        let mut st = RMT_BORROW_STATE.lock().await;
-        st.release();
+        let granted = {
+            let mut st = RMT_BORROW_STATE.lock().await;
+            st.cancel_or_timeout()
+        };
+        if granted
+            && let Ok(ch0) = with_timeout(Duration::from_millis(50), LED_RMT_RELEASED.wait()).await
+        {
+            LED_RMT_RETURN.signal(ch0);
+        }
         LED_RMT_RELEASED.reset();
         return None;
     }

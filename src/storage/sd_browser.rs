@@ -525,7 +525,9 @@ pub fn resolve_copy_dst_name(
     is_move: bool,
 ) -> String<16> {
     if !is_move
-        && src_path.trim_end_matches('/') == dst_path.trim_end_matches('/')
+        && src_path
+            .trim_end_matches('/')
+            .eq_ignore_ascii_case(dst_path.trim_end_matches('/'))
         && src_name.eq_ignore_ascii_case(dst_short)
     {
         let (base, ext) = dst_short.split_once('.').unwrap_or((dst_short, ""));
@@ -548,11 +550,15 @@ pub fn resolve_copy_dst_name(
 /// Returns `true` if `dst_root_dir` is the same directory as `src_root_dir` or a descendant
 /// (case-insensitive), preventing recursive directory copy/move loops.
 pub fn is_same_or_descendant_dir(src_root_dir: &str, dst_root_dir: &str) -> bool {
-    dst_root_dir.eq_ignore_ascii_case(src_root_dir)
-        || (dst_root_dir.len() > src_root_dir.len()
-            && dst_root_dir.as_bytes()[..src_root_dir.len()]
-                .eq_ignore_ascii_case(src_root_dir.as_bytes())
-            && dst_root_dir.as_bytes()[src_root_dir.len()] == b'/')
+    let src = src_root_dir.trim_end_matches('/');
+    let dst = dst_root_dir.trim_end_matches('/');
+    if src.is_empty() {
+        return dst.is_empty() || dst.starts_with('/');
+    }
+    dst.eq_ignore_ascii_case(src)
+        || (dst.len() > src.len()
+            && dst.as_bytes()[..src.len()].eq_ignore_ascii_case(src.as_bytes())
+            && dst.as_bytes()[src.len()] == b'/')
 }
 
 #[cfg(test)]
@@ -712,9 +718,9 @@ mod tests {
 
     #[test]
     fn copy_dst_collision_suffix_and_descendant_dir_guard() {
-        // Same-folder copy gets `_C` suffix (preserving extension, <= 8.3)
+        // Same-folder copy gets `_C` suffix (case-insensitive path & name, preserving extension, <= 8.3)
         assert_eq!(
-            resolve_copy_dst_name("/ether/subghz", "CAP0001.SUB", "/ether/subghz/", "CAP0001.SUB", false)
+            resolve_copy_dst_name("/ether/subghz", "CAP0001.SUB", "/ETHER/SUBGHZ/", "CAP0001.SUB", false)
                 .as_str(),
             "CAP000_C.SUB"
         );
@@ -730,9 +736,10 @@ mod tests {
             "CAP0001.SUB"
         );
 
-        // Directory self/descendant guard
+        // Directory self/descendant guard (including trailing slashes and root `/`)
         assert!(is_same_or_descendant_dir("/ether/subghz", "/ETHER/SUBGHZ"));
-        assert!(is_same_or_descendant_dir("/ether/subghz", "/ether/subghz/nested"));
+        assert!(is_same_or_descendant_dir("/ether/subghz/", "/ether/subghz/nested"));
+        assert!(is_same_or_descendant_dir("/", "/ether/subghz"));
         assert!(!is_same_or_descendant_dir("/ether/subghz", "/ether/subghz2"));
         assert!(!is_same_or_descendant_dir("/ether/subghz", "/ether/ir"));
     }

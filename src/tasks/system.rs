@@ -21,7 +21,7 @@ use crate::{
 #[cfg(feature = "has-battery-gauge")]
 use embassy_futures::select::{Either3, select3};
 #[cfg(feature = "has-battery-gauge")]
-use embassy_time::{Duration, Timer};
+use embassy_time::{Duration, Instant, Timer};
 #[cfg(feature = "has-battery-gauge")]
 use esp_hal::{peripherals::TIMG0, timer::timg::Wdt};
 #[cfg(any(feature = "has-battery-gauge", feature = "has-led"))]
@@ -55,17 +55,19 @@ pub async fn power_gauge_task(devs: PowerGaugeDevices, mut wdt: Wdt<TIMG0<'stati
     let mut consecutive_i2c_errs: u8 = 0;
     let mut consecutive_recoveries: u8 = 0;
     let mut backoff_ticks_remaining: u8 = 0;
+    let mut next_poll = Instant::now() + Duration::from_secs(2);
 
     loop {
         wdt.feed();
         match select3(
-            Timer::after(Duration::from_secs(2)),
+            Timer::at(next_poll),
             POWER_COMMANDS.receive(),
             WDT_FEED_SIGNAL.wait(),
         )
         .await
         {
             Either3::First(()) => {
+                next_poll = Instant::now() + Duration::from_secs(2);
                 if backoff_ticks_remaining > 0 {
                     backoff_ticks_remaining -= 1;
                     continue;

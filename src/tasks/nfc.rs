@@ -281,7 +281,7 @@ pub async fn nfc_task(dev: Pn532Device) {
                                 mode = NfcMode::Idle;
                                 continue;
                             }
-                            let (pages, uid_out) = {
+                            let (cancelled, pages, uid_out) = {
                                 let mut slot = NFC_SAVE_STAGING.lock().await;
                                 let out = slot.reset_in_place(
                                     NfcDeviceType::Srix4k,
@@ -289,9 +289,34 @@ pub async fn nfc_task(dev: Pn532Device) {
                                     [0, 0],
                                     0,
                                 );
-                                pn532.dump_srix_into(&uid, out).await;
-                                (out.pages.len() as u16, out.uid.clone())
+                                let cancelled = pn532
+                                    .dump_srix_into(&uid, out, || !NFC_COMMANDS.is_empty())
+                                    .await;
+                                (cancelled, out.pages.len() as u16, out.uid.clone())
                             };
+                            if cancelled {
+                                if let Ok(cmd) = NFC_COMMANDS.try_receive() {
+                                    match cmd {
+                                        NfcCommand::StopPoll => {
+                                            let _ = pn532.sam_configuration().await;
+                                            let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
+                                            mode = NfcMode::Idle;
+                                        }
+                                        NfcCommand::PowerDown => {
+                                            let _ = pn532.power_down().await;
+                                            NFC_SLEEP_DONE.signal(());
+                                            mode = NfcMode::Idle;
+                                        }
+                                        other => {
+                                            pending_cmd = Some(other);
+                                            mode = NfcMode::Idle;
+                                        }
+                                    }
+                                } else {
+                                    mode = NfcMode::Idle;
+                                }
+                                continue;
+                            }
                             let _ = embassy_time::with_timeout(
                                 Duration::from_millis(50),
                                 APP_EVENTS.send(AppEvent::NfcTag {
