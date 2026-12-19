@@ -322,12 +322,17 @@ impl Pn532 {
 
     /// Dumps all sectors/pages (including full MIFARE 4K 256 blocks & NTAG215/216 135/231 pages)
     /// directly into `out` to avoid allocating a large `NfcDump` on the async task stack.
-    pub async fn dump_tag_into(
+    ///
+    /// Calls `should_cancel()` between sector/block/page I2C transactions so the caller can abort
+    /// cooperatively without ever cancelling an in-flight I2C0 transfer mid-byte.
+    /// Returns `true` if aborted early by `should_cancel`.
+    pub async fn dump_tag_into<F: FnMut() -> bool>(
         &mut self,
         tag: &Iso14443aTag,
         custom_keys: &[[u8; 6]],
         out: &mut NfcDump,
-    ) {
+        mut should_cancel: F,
+    ) -> bool {
         let mut cc_byte: Option<u8> = None;
         if tag.sak == 0x00
             && let Ok(page0_3) = self.mifare_read_block(tag.target_num, 0).await
@@ -354,12 +359,20 @@ impl Pn532 {
             NfcDeviceType::MifareClassic1K | NfcDeviceType::MifareClassic4K => {
                 let sectors = dev_type.mifare_sector_count();
                 for sector in 0..sectors {
+                    if should_cancel() {
+                        out.incomplete = true;
+                        return true;
+                    }
                     let (first_block, block_count) = mifare_sector_layout(sector);
                     let authed = self
                         .auth_sector(&mut target_num, first_block, &tag.uid, custom_keys)
                         .await;
                     if authed {
                         for b in 0..block_count {
+                            if should_cancel() {
+                                out.incomplete = true;
+                                return true;
+                            }
                             let blk_idx = out.blocks.len();
                             match self.mifare_read_block(target_num, first_block + b).await {
                                 Ok(blk) => {
@@ -388,6 +401,10 @@ impl Pn532 {
                 let total_pages = dev_type.ntag_page_count();
                 let mut page = 0u8;
                 while page < total_pages {
+                    if should_cancel() {
+                        out.incomplete = true;
+                        return true;
+                    }
                     if let Ok(chunk) = self.mifare_read_block(target_num, page).await {
                         for p in 0..4usize {
                             if page as usize + p >= total_pages as usize {
@@ -417,6 +434,7 @@ impl Pn532 {
             }
             NfcDeviceType::Iso14443a | NfcDeviceType::Srix4k => {}
         }
+        false
     }
 
     /// Transceives an ISO14443-4 APDU via PN532 `InDataExchange (0x40)` and strips the status byte.

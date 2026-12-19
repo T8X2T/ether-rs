@@ -65,6 +65,19 @@ async fn probe_and_configure_pn532(pn532: &mut Pn532) -> Option<(u8, u8)> {
     }
 }
 
+async fn flash_nfc_led_and_restore(rgb: Rgb, pending_cmd: &mut Option<NfcCommand>) {
+    let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(rgb));
+    if let Either::First(cmd) = select(
+        NFC_COMMANDS.receive(),
+        Timer::after(Duration::from_millis(180)),
+    )
+    .await
+    {
+        *pending_cmd = Some(cmd);
+    }
+    let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
+}
+
 #[embassy_executor::task]
 pub async fn nfc_task(dev: Pn532Device) {
     let mut pn532 = Pn532::new(dev);
@@ -73,10 +86,14 @@ pub async fn nfc_task(dev: Pn532Device) {
     let mut armed = false;
     let mut idle_ticks: u16 = 0;
     let mut consecutive_i2c_errs: u8 = 0;
+    let mut pending_cmd: Option<NfcCommand> = None;
 
     loop {
         match mode {
-            NfcMode::Idle => match NFC_COMMANDS.receive().await {
+            NfcMode::Idle => match match pending_cmd.take() {
+                Some(c) => c,
+                None => NFC_COMMANDS.receive().await,
+            } {
                 NfcCommand::StartPoll { dump } => {
                     if fw_info.is_none() || pn532.sam_configuration().await.is_err() {
                         fw_info = probe_and_configure_pn532(&mut pn532).await;
@@ -176,6 +193,7 @@ pub async fn nfc_task(dev: Pn532Device) {
                 }
                 NfcCommand::StopPoll => {
                     armed = false;
+                    let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
                 }
                 NfcCommand::PowerDown => {
                     armed = false;
@@ -201,7 +219,7 @@ pub async fn nfc_task(dev: Pn532Device) {
                         mode = NfcMode::Idle;
                     }
                     other => {
-                        let _ = NFC_COMMANDS.try_send(other);
+                        pending_cmd = Some(other);
                         mode = NfcMode::Idle;
                     }
                 },
@@ -226,7 +244,7 @@ pub async fn nfc_task(dev: Pn532Device) {
                             mode = NfcMode::Idle;
                         }
                         other => {
-                            let _ = NFC_COMMANDS.try_send(other);
+                            pending_cmd = Some(other);
                             mode = NfcMode::Idle;
                         }
                     },
@@ -242,7 +260,12 @@ pub async fn nfc_task(dev: Pn532Device) {
                                         0
                                     }
                                 };
-                                let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(
+                                let _ = APP_EVENTS.try_send(AppEvent::SavedFile(if written > 0 {
+                                    "SRIX WRITTEN"
+                                } else {
+                                    "WRITE FAIL"
+                                }));
+                                flash_nfc_led_and_restore(
                                     if written > 0 {
                                         Rgb {
                                             r: 0,
@@ -252,12 +275,9 @@ pub async fn nfc_task(dev: Pn532Device) {
                                     } else {
                                         Rgb { r: 220, g: 0, b: 0 }
                                     },
-                                ));
-                                let _ = APP_EVENTS.try_send(AppEvent::SavedFile(if written > 0 {
-                                    "SRIX WRITTEN"
-                                } else {
-                                    "WRITE FAIL"
-                                }));
+                                    &mut pending_cmd,
+                                )
+                                .await;
                                 mode = NfcMode::Idle;
                                 continue;
                             }
@@ -272,11 +292,6 @@ pub async fn nfc_task(dev: Pn532Device) {
                                 pn532.dump_srix_into(&uid, out).await;
                                 (out.pages.len() as u16, out.uid.clone())
                             };
-                            let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
-                                r: 0,
-                                g: 220,
-                                b: 48,
-                            }));
                             let _ = embassy_time::with_timeout(
                                 Duration::from_millis(50),
                                 APP_EVENTS.send(AppEvent::NfcTag {
@@ -287,6 +302,15 @@ pub async fn nfc_task(dev: Pn532Device) {
                                     blocks: 0,
                                     pages,
                                 }),
+                            )
+                            .await;
+                            flash_nfc_led_and_restore(
+                                Rgb {
+                                    r: 0,
+                                    g: 220,
+                                    b: 48,
+                                },
+                                &mut pending_cmd,
                             )
                             .await;
                             mode = NfcMode::Idle;
@@ -306,9 +330,12 @@ pub async fn nfc_task(dev: Pn532Device) {
                             NfcCommand::StartPoll { dump: d } => mode = NfcMode::Poll { dump: d },
                             NfcCommand::StartEmv => mode = NfcMode::Emv,
                             NfcCommand::StartSrix => mode = NfcMode::Srix,
-                            NfcCommand::StartWrite => mode = NfcMode::Write,
+                            NfcCommand::StartWrite => {
+                                pending_cmd = Some(NfcCommand::StartWrite);
+                                mode = NfcMode::Idle;
+                            }
                             NfcCommand::StartEmulate => {
-                                let _ = NFC_COMMANDS.try_send(NfcCommand::StartEmulate);
+                                pending_cmd = Some(NfcCommand::StartEmulate);
                                 mode = NfcMode::Idle;
                             }
                             NfcCommand::StopPoll => {
@@ -363,14 +390,13 @@ pub async fn nfc_task(dev: Pn532Device) {
                             mode = NfcMode::Srix;
                         }
                         NfcCommand::StartWrite => {
-                            armed = fw_info.is_some()
-                                && pn532.start_passive_target_detection().await.is_ok();
-                            idle_ticks = 0;
-                            mode = NfcMode::Write;
+                            armed = false;
+                            pending_cmd = Some(NfcCommand::StartWrite);
+                            mode = NfcMode::Idle;
                         }
                         NfcCommand::StartEmulate => {
                             armed = false;
-                            let _ = NFC_COMMANDS.try_send(NfcCommand::StartEmulate);
+                            pending_cmd = Some(NfcCommand::StartEmulate);
                             mode = NfcMode::Idle;
                         }
                         NfcCommand::StopPoll => {
@@ -401,17 +427,15 @@ pub async fn nfc_task(dev: Pn532Device) {
                                             0,
                                         );
                                         let cancelled_cmd = if dump {
-                                            match select(
-                                                NFC_COMMANDS.receive(),
-                                                pn532.dump_tag_into(&tag, &custom_keys, out),
-                                            )
-                                            .await
-                                            {
-                                                Either::First(cmd) => {
-                                                    out.incomplete = true;
-                                                    Some(cmd)
-                                                }
-                                                Either::Second(()) => None,
+                                            let cancelled = pn532
+                                                .dump_tag_into(&tag, &custom_keys, out, || {
+                                                    !NFC_COMMANDS.is_empty()
+                                                })
+                                                .await;
+                                            if cancelled {
+                                                NFC_COMMANDS.try_receive().ok()
+                                            } else {
+                                                None
                                             }
                                         } else {
                                             let dev_type =
@@ -444,7 +468,7 @@ pub async fn nfc_task(dev: Pn532Device) {
                                                     mode = NfcMode::Idle;
                                                 }
                                                 other => {
-                                                    let _ = NFC_COMMANDS.try_send(other);
+                                                    pending_cmd = Some(other);
                                                     mode = NfcMode::Idle;
                                                 }
                                             }
@@ -459,12 +483,6 @@ pub async fn nfc_task(dev: Pn532Device) {
                                         drop(slot);
                                         drop(custom_keys);
 
-                                        let _ =
-                                            LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
-                                                r: 0,
-                                                g: 220,
-                                                b: 48,
-                                            }));
                                         let _ = embassy_time::with_timeout(
                                             Duration::from_millis(50),
                                             APP_EVENTS.send(AppEvent::NfcTag {
@@ -475,6 +493,15 @@ pub async fn nfc_task(dev: Pn532Device) {
                                                 blocks,
                                                 pages,
                                             }),
+                                        )
+                                        .await;
+                                        flash_nfc_led_and_restore(
+                                            Rgb {
+                                                r: 0,
+                                                g: 220,
+                                                b: 48,
+                                            },
+                                            &mut pending_cmd,
                                         )
                                         .await;
                                         mode = NfcMode::Idle;
@@ -492,12 +519,6 @@ pub async fn nfc_task(dev: Pn532Device) {
                                             (out.uid.clone(), out.atqa, out.sak)
                                         };
                                         drop(custom_keys);
-                                        let _ =
-                                            LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
-                                                r: 0,
-                                                g: 220,
-                                                b: 48,
-                                            }));
                                         let _ = embassy_time::with_timeout(
                                             Duration::from_millis(50),
                                             APP_EVENTS.send(AppEvent::NfcTag {
@@ -508,6 +529,15 @@ pub async fn nfc_task(dev: Pn532Device) {
                                                 blocks: 0,
                                                 pages: 0,
                                             }),
+                                        )
+                                        .await;
+                                        flash_nfc_led_and_restore(
+                                            Rgb {
+                                                r: 0,
+                                                g: 220,
+                                                b: 48,
+                                            },
+                                            &mut pending_cmd,
                                         )
                                         .await;
                                         mode = NfcMode::Idle;
@@ -535,7 +565,14 @@ pub async fn nfc_task(dev: Pn532Device) {
                                         };
                                         drop(slot);
                                         drop(custom_keys);
-                                        let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(
+                                        let _ = APP_EVENTS.try_send(AppEvent::SavedFile(
+                                            if written > 0 {
+                                                "NFC WRITTEN"
+                                            } else {
+                                                "WRITE FAIL"
+                                            },
+                                        ));
+                                        flash_nfc_led_and_restore(
                                             if written > 0 {
                                                 Rgb {
                                                     r: 0,
@@ -545,14 +582,9 @@ pub async fn nfc_task(dev: Pn532Device) {
                                             } else {
                                                 Rgb { r: 220, g: 0, b: 0 }
                                             },
-                                        ));
-                                        let _ = APP_EVENTS.try_send(AppEvent::SavedFile(
-                                            if written > 0 {
-                                                "NFC WRITTEN"
-                                            } else {
-                                                "WRITE FAIL"
-                                            },
-                                        ));
+                                            &mut pending_cmd,
+                                        )
+                                        .await;
                                         mode = NfcMode::Idle;
                                     }
                                     _ => {}

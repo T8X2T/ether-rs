@@ -93,7 +93,7 @@ pub async fn ble_task(
                                 BleCommand::Stop => break 'scan,
                                 BleCommand::StartScan => {}
                                 other => {
-                                    let _ = BLE_COMMANDS.try_send(other);
+                                    pending_cmd = Some(other);
                                     break 'scan;
                                 }
                             }
@@ -113,7 +113,7 @@ pub async fn ble_task(
                                 BleCommand::Stop => break 'scan,
                                 BleCommand::StartScan => {}
                                 other => {
-                                    let _ = BLE_COMMANDS.try_send(other);
+                                    pending_cmd = Some(other);
                                     break 'scan;
                                 }
                             },
