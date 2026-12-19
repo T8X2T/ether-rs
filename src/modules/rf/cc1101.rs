@@ -100,6 +100,14 @@ pub fn vco_cal_for_freq(freq_mhz: f64) -> (u8, u8, u8) {
     }
 }
 
+/// Builds the 4-byte CC1101 burst-write frame for `FREQ2..FREQ0` (`0x0D..=0x0F`),
+/// returning `None` if `freq_mhz` is outside the supported CC1101 ISM bands.
+pub fn fast_tune_freq_burst(freq_mhz: f64) -> Option<[u8; 4]> {
+    band_for_freq(freq_mhz)?;
+    let (f2, f1, f0) = compute_freq_regs(freq_mhz);
+    Some([reg::FREQ2 | WRITE_BURST, f2, f1, f0])
+}
+
 #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
 pub mod reg {
     pub const IOCFG0: u8 = 0x02;
@@ -153,7 +161,6 @@ pub mod strobe {
 
 #[cfg(target_arch = "xtensa")]
 const READ_BURST: u8 = 0xC0;
-#[cfg(target_arch = "xtensa")]
 const WRITE_BURST: u8 = 0x40;
 
 #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
@@ -519,6 +526,50 @@ impl Cc1101 {
         Ok(())
     }
 
+    /// Single-lock fast tune + enter RX for Analyzer/Waterfall frequency sweeps.
+    ///
+    /// Relies on `MCSM0 = 0x18` (`FS_AUTOCAL = 01`: auto-calibrate on IDLE -> RX)
+    /// to avoid two redundant manual `SCAL` calibrations and ~18 separate
+    /// `SPI_TRANSACTION_GATE` locks per frequency bin.
+    pub async fn tune_and_rx_fast(
+        &mut self,
+        freq_mhz: f64,
+    ) -> Result<(), Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>>
+    {
+        let band = band_for_freq(freq_mhz).ok_or(Cc1101Error::InvalidFrequency)?;
+        let freq_burst = fast_tune_freq_burst(freq_mhz).ok_or(Cc1101Error::InvalidFrequency)?;
+        let (test0, fscal2, fsctrl0) = vco_cal_for_freq(freq_mhz);
+
+        if self.current_band != Some(band) {
+            let (sw1_hi, sw0_hi) = sw_pins_for_band(band);
+            if sw1_hi {
+                self.sw1.set_high();
+            } else {
+                self.sw1.set_low();
+            }
+            if sw0_hi {
+                self.sw0.set_high();
+            } else {
+                self.sw0.set_low();
+            }
+            self.current_band = Some(band);
+            Timer::after(Duration::from_millis(10)).await;
+        }
+
+        let _gate = SPI_TRANSACTION_GATE.lock().await;
+        set_spi_freq_khz(self.spi_bus, self.spi_profile.khz)
+            .await
+            .map_err(|_| Cc1101Error::Config)?;
+        self.spi.write(&[strobe::SIDLE]).await?;
+        self.spi.write(&[reg::FSCTRL0 & 0x3F, fsctrl0]).await?;
+        self.spi.write(&freq_burst).await?;
+        self.spi.write(&[reg::TEST0 & 0x3F, test0]).await?;
+        self.spi.write(&[reg::FSCAL2 & 0x3F, fscal2]).await?;
+        self.spi.write(&[strobe::SFRX]).await?;
+        self.spi.write(&[strobe::SRX]).await?;
+        Ok(())
+    }
+
     pub async fn enter_rx(
         &mut self,
     ) -> Result<(), Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>>
@@ -583,5 +634,14 @@ mod tests {
         assert_eq!(vco_cal_for_freq(315.0), (0x0B, 0x0A, 0x00));
         assert_eq!(vco_cal_for_freq(433.92), (0x09, 0x2A, 0x00));
         assert_eq!(vco_cal_for_freq(868.35), (0x09, 0x2A, 0x00));
+    }
+
+    #[test]
+    fn fast_tune_freq_burst_encodes_contiguous_freq_regs() {
+        assert_eq!(
+            fast_tune_freq_burst(433.92),
+            Some([reg::FREQ2 | WRITE_BURST, 0x10, 0xB0, 0x71])
+        );
+        assert_eq!(fast_tune_freq_burst(500.0), None);
     }
 }

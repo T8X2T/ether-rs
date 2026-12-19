@@ -54,7 +54,7 @@ pub async fn rf_task(mut radio: Cc1101, mut rmt_rf: RmtSubGhz) {
                             {
                                 peak_rssi = r;
                             }
-                            Timer::after(Duration::from_millis(5)).await;
+                            Timer::after(Duration::from_millis(35)).await;
                         }
                     };
                     select3(
@@ -122,9 +122,7 @@ pub async fn rf_task(mut radio: Cc1101, mut rmt_rf: RmtSubGhz) {
                             if !RF_COMMANDS.is_empty() {
                                 break;
                             }
-                            if radio.set_frequency_mhz(freq).await.is_ok()
-                                && radio.enter_rx().await.is_ok()
-                            {
+                            if radio.tune_and_rx_fast(freq).await.is_ok() {
                                 Timer::after(Duration::from_millis(3)).await;
                                 let val = radio.rssi_dbm().await.unwrap_or(-120);
                                 let bar = analyzer_bar_for_freq(freq);
@@ -167,9 +165,7 @@ pub async fn rf_task(mut radio: Cc1101, mut rmt_rf: RmtSubGhz) {
                                 break;
                             }
                             let freq = band.freq_for_bin(bin);
-                            if radio.set_frequency_mhz(freq).await.is_ok()
-                                && radio.enter_rx().await.is_ok()
-                            {
+                            if radio.tune_and_rx_fast(freq).await.is_ok() {
                                 Timer::after(Duration::from_millis(2)).await;
                                 let val = radio.rssi_dbm().await.unwrap_or(-120);
                                 *slot = val.clamp(-128, 0) as i8;
