@@ -98,11 +98,20 @@ fn is_authorized(headers: &str, target: &str) -> bool {
     false
 }
 
-/// Returns the active SoftAP SSID and WPA2 password, initialized before tasks start.
+fn fallback_ap_config() -> ApConfig {
+    let mut ssid = String::new();
+    let _ = ssid.push_str(crate::storage::flipper_fs::DEFAULT_AP_SSID);
+    let mut pass = String::new();
+    let tok = WEBUI_AUTH_TOKEN.load(Ordering::Relaxed);
+    let _ = write!(pass, "{:08X}{:08X}", tok, !tok);
+    ApConfig { ssid, pass }
+}
+
+/// Returns the active SoftAP SSID and WPA2 password (falling back safely if queried before init).
 pub fn get_ap_config() -> ApConfig {
     ACTIVE_AP_CONFIG
         .lock(|cell| cell.borrow().clone())
-        .expect("SoftAP credentials initialized before tasks start")
+        .unwrap_or_else(fallback_ap_config)
 }
 
 /// Updates the in-memory SoftAP credentials displayed on `ActiveView::WifiWebUi`.

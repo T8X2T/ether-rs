@@ -150,7 +150,9 @@ impl NfcStagingGuard<'_> {
         sak: u8,
     ) -> &mut NfcDump {
         self.guard.1 = true;
-        let dump = self.guard.0.as_deref_mut().unwrap();
+        let Some(dump) = self.guard.0.as_deref_mut() else {
+            unreachable!("NfcStagingSlot::lock initializes guard.0 before returning guard");
+        };
         dump.reset_in_place(device_type, uid, atqa, sak);
         dump
     }

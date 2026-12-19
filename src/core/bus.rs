@@ -735,6 +735,9 @@ pub async fn webui_sd_rpc(req: WebUiSdRequest) -> Option<WebUiSdResponse> {
 /// so a timed-out or cancelled caller can never be clobbered by a subsequent write.
 pub async fn webui_sd_rpc_write(data: &[u8], req: WebUiSdRequest) -> Option<WebUiSdResponse> {
     let _gate = WEBUI_SD_RPC_GATE.lock().await;
+    if SD_QUIESCING.load(Ordering::Acquire) || USB_MSC_ACTIVE.load(Ordering::Acquire) {
+        return None;
+    }
     {
         let mut guard = crate::sys::staging::WEBUI_SD_BUF.lock().await;
         let n = data.len().min(guard.len());
@@ -830,6 +833,7 @@ pub async fn acquire_led_ch0() -> Option<crate::boards::board::LedTxChannel> {
     {
         let mut st = RMT_BORROW_STATE.lock().await;
         *st = RmtBorrowState::Idle;
+        LED_RMT_RELEASED.reset();
         return None;
     }
 
@@ -855,6 +859,7 @@ pub async fn acquire_led_ch0() -> Option<crate::boards::board::LedTxChannel> {
                     LED_RMT_RETURN.signal(ch0);
                 }
             }
+            LED_RMT_RELEASED.reset();
             None
         }
     }
