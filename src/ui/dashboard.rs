@@ -56,6 +56,24 @@ use super::{
     menu::{MenuAction, MenuId, MenuNavigator},
 };
 
+/// Computes the first visible list index for a scrollable viewport of `visible_rows`.
+pub const fn visible_window_start(selected: usize, visible_rows: usize) -> usize {
+    if visible_rows > 0 && selected >= visible_rows {
+        selected + 1 - visible_rows
+    } else {
+        0
+    }
+}
+
+/// Formats header battery telemetry (`+85% 4.12V` or `85% 4.12V`) into `out`.
+pub fn format_battery_status(soc: u8, mv: u16, charging: bool, out: &mut String<24>) {
+    out.clear();
+    let v_whole = mv / 1000;
+    let v_frac = (mv % 1000) / 10;
+    let bolt = if charging { "+" } else { "" };
+    let _ = write!(out, "{}{}% {}.{:02}V", bolt, soc, v_whole, v_frac);
+}
+
 /// Compute the screen-space rectangle for a single waterfall cell at physical
 /// row `py` (already scaled into display coordinates via `layout.y(...)`).
 ///
@@ -1836,13 +1854,11 @@ impl DashboardState {
 
                 if BOARD_CAPABILITIES.battery_gauge {
                     let mut bat: String<24> = String::new();
-                    let v_whole = self.battery_mv / 1000;
-                    let v_frac = (self.battery_mv % 1000) / 10;
-                    let bolt = if self.battery_charging { "+" } else { "" };
-                    let _ = write!(
-                        bat,
-                        "{}{}% {}.{:02}V",
-                        bolt, self.battery_soc, v_whole, v_frac
+                    format_battery_status(
+                        self.battery_soc,
+                        self.battery_mv,
+                        self.battery_charging,
+                        &mut bat,
                     );
                     let bat_style = if self.battery_charging {
                         text_chg
@@ -1864,11 +1880,7 @@ impl DashboardState {
         match self.active_view {
             ActiveView::Menu => {
                 let visible_rows = layout.visible_rows(28, 26, 22, false);
-                let start = if self.nav.selected >= visible_rows {
-                    self.nav.selected + 1 - visible_rows
-                } else {
-                    0
-                };
+                let start = visible_window_start(self.nav.selected, visible_rows);
                 for (row, entry) in self
                     .nav
                     .list
@@ -4688,5 +4700,20 @@ mod tests {
         assert_eq!(r_compact.top_left.y, py as i32);
         assert!(r_compact.size.width >= 1);
         assert_eq!(r_compact.size.height, 1);
+    }
+
+    #[test]
+    fn visible_window_start_and_battery_status_formatting() {
+        assert_eq!(visible_window_start(0, 5), 0);
+        assert_eq!(visible_window_start(4, 5), 0);
+        assert_eq!(visible_window_start(5, 5), 1);
+        assert_eq!(visible_window_start(9, 5), 5);
+        assert_eq!(visible_window_start(3, 0), 0);
+
+        let mut bat: String<24> = String::new();
+        format_battery_status(87, 4125, true, &mut bat);
+        assert_eq!(bat.as_str(), "+87% 4.12V");
+        format_battery_status(42, 3705, false, &mut bat);
+        assert_eq!(bat.as_str(), "42% 3.70V");
     }
 }

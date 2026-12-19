@@ -83,6 +83,68 @@ impl RmtBorrowState {
     }
 }
 
+/// Pure state machine modeling `AUDIO_DISPLAY_LOCK` / `AUDIO_SPEAKER_ACTIVE` / `DISPLAY_REINIT_NEEDED`.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AudioDisplayMuxState {
+    speaker_active: bool,
+    display_reinit_pending: bool,
+}
+
+#[cfg(test)]
+impl AudioDisplayMuxState {
+    pub const fn new() -> Self {
+        Self {
+            speaker_active: false,
+            display_reinit_pending: false,
+        }
+    }
+
+    pub fn begin_speaker(&mut self) {
+        self.speaker_active = true;
+    }
+
+    pub fn end_speaker(&mut self) {
+        self.speaker_active = false;
+        self.display_reinit_pending = true;
+    }
+
+    pub const fn can_render_display(&self) -> bool {
+        !self.speaker_active
+    }
+
+    pub fn consume_display_reinit(&mut self) -> bool {
+        let was_pending = self.display_reinit_pending;
+        self.display_reinit_pending = false;
+        was_pending
+    }
+}
+
+/// Pure idle screen dimmer/off stage calculator (`0 = active`, `1 = dim`, `2 = off`).
+pub const fn next_idle_stage(current_stage: u8, elapsed_secs: u64, timeout_secs: u64) -> u8 {
+    if timeout_secs == 0 {
+        return 0;
+    }
+    let dim_secs = if timeout_secs / 2 > 5 {
+        timeout_secs / 2
+    } else {
+        5
+    };
+    if elapsed_secs >= timeout_secs {
+        2
+    } else if elapsed_secs >= dim_secs && current_stage < 1 {
+        1
+    } else {
+        current_stage
+    }
+}
+
+/// Monotonic sequence matcher for sleep quiescing (`SLEEP_QUIESCE_SEQ` vs `*_SLEEP_DONE`).
+#[inline]
+pub const fn sleep_quiesce_acked(expected_seq: u32, acked_seq: u32) -> bool {
+    expected_seq != 0 && acked_seq == expected_seq
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,5 +225,44 @@ mod tests {
         assert!(st.try_grant());
         assert!(st.cancel_or_timeout());
         assert_eq!(st, RmtBorrowState::Idle);
+    }
+
+    #[test]
+    fn audio_display_mux_state_blocks_display_and_tracks_reinit() {
+        let mut mux = AudioDisplayMuxState::new();
+        assert!(mux.can_render_display());
+        assert!(!mux.consume_display_reinit());
+
+        mux.begin_speaker();
+        assert!(!mux.can_render_display());
+
+        mux.end_speaker();
+        assert!(mux.can_render_display());
+        assert!(mux.consume_display_reinit());
+        assert!(!mux.consume_display_reinit());
+    }
+
+    #[test]
+    fn idle_screen_stage_progression_and_never_timeout() {
+        // timeout == 0 ("Never") always returns stage 0
+        assert_eq!(next_idle_stage(2, 999, 0), 0);
+
+        // 30s timeout -> dim at 15s, off at 30s
+        assert_eq!(next_idle_stage(0, 14, 30), 0);
+        assert_eq!(next_idle_stage(0, 15, 30), 1);
+        assert_eq!(next_idle_stage(1, 29, 30), 1);
+        assert_eq!(next_idle_stage(1, 30, 30), 2);
+
+        // Short 8s timeout -> dim floor is 5s, off at 8s
+        assert_eq!(next_idle_stage(0, 4, 8), 0);
+        assert_eq!(next_idle_stage(0, 5, 8), 1);
+        assert_eq!(next_idle_stage(1, 8, 8), 2);
+    }
+
+    #[test]
+    fn sleep_quiesce_sequence_rejects_zero_and_stale_acks() {
+        assert!(!sleep_quiesce_acked(0, 0));
+        assert!(!sleep_quiesce_acked(3, 2));
+        assert!(sleep_quiesce_acked(3, 3));
     }
 }

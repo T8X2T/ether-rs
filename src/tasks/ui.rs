@@ -59,7 +59,7 @@ use heapless::String;
 
 async fn wait_for_quiesce_ack(ack: &AtomicU32, generation: u32, timeout: Duration) -> bool {
     embassy_time::with_timeout(timeout, async {
-        while ack.load(Ordering::Acquire) != generation {
+        while !crate::sys::bus_logic::sleep_quiesce_acked(generation, ack.load(Ordering::Acquire)) {
             Timer::after(Duration::from_millis(10)).await;
         }
     })
@@ -2084,23 +2084,18 @@ pub async fn ui_task(
 
         // Dynamic idle screen dimmer (`timeout / 2`) and screen-off (`timeout`), disabled when `0` (`Never`).
         let timeout_secs = dash.screen_timeout_s.secs() as u64;
-        if timeout_secs == 0 {
-            if idle_stage > 0 {
-                display.set_brightness(dash.display_brightness);
-                idle_stage = 0;
+        let target_stage = crate::sys::bus_logic::next_idle_stage(
+            idle_stage,
+            last_activity.elapsed().as_secs(),
+            timeout_secs,
+        );
+        if target_stage != idle_stage {
+            match target_stage {
+                0 => display.set_brightness(dash.display_brightness),
+                1 => DisplayPort::set_backlight_dim(&mut display),
+                _ => DisplayPort::set_backlight_off(&mut display),
             }
-        } else {
-            let idle = last_activity.elapsed();
-            let dim_secs = (timeout_secs / 2).max(5);
-            if idle >= Duration::from_secs(timeout_secs) {
-                if idle_stage < 2 {
-                    DisplayPort::set_backlight_off(&mut display);
-                    idle_stage = 2;
-                }
-            } else if idle >= Duration::from_secs(dim_secs) && idle_stage < 1 {
-                DisplayPort::set_backlight_dim(&mut display);
-                idle_stage = 1;
-            }
+            idle_stage = target_stage;
         }
 
         if dash.active_view == ActiveView::WifiAttack {

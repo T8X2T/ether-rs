@@ -516,6 +516,45 @@ impl SdBrowser {
     }
 }
 
+/// Auto-suffixes `_C` when copying a file into the same folder under the same 8.3 name.
+pub fn resolve_copy_dst_name(
+    src_path: &str,
+    src_name: &str,
+    dst_path: &str,
+    dst_short: &str,
+    is_move: bool,
+) -> String<16> {
+    if !is_move
+        && src_path.trim_end_matches('/') == dst_path.trim_end_matches('/')
+        && src_name.eq_ignore_ascii_case(dst_short)
+    {
+        let (base, ext) = dst_short.split_once('.').unwrap_or((dst_short, ""));
+        let mut alt: String<16> = String::new();
+        for ch in base.chars().take(6) {
+            let _ = alt.push(ch);
+        }
+        let _ = alt.push_str("_C");
+        if !ext.is_empty() {
+            let _ = alt.push('.');
+            let _ = alt.push_str(ext);
+        }
+        return alt;
+    }
+    let mut out: String<16> = String::new();
+    let _ = out.push_str(dst_short);
+    out
+}
+
+/// Returns `true` if `dst_root_dir` is the same directory as `src_root_dir` or a descendant
+/// (case-insensitive), preventing recursive directory copy/move loops.
+pub fn is_same_or_descendant_dir(src_root_dir: &str, dst_root_dir: &str) -> bool {
+    dst_root_dir.eq_ignore_ascii_case(src_root_dir)
+        || (dst_root_dir.len() > src_root_dir.len()
+            && dst_root_dir.as_bytes()[..src_root_dir.len()]
+                .eq_ignore_ascii_case(src_root_dir.as_bytes())
+            && dst_root_dir.as_bytes()[src_root_dir.len()] == b'/')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -669,5 +708,32 @@ mod tests {
         assert!(is_valid_lfn_name("My Long Wi-Fi Log 2026.log"));
         assert!(!is_valid_lfn_name("bad/slash.txt"));
         assert!(!is_valid_lfn_name("bad:colon.txt"));
+    }
+
+    #[test]
+    fn copy_dst_collision_suffix_and_descendant_dir_guard() {
+        // Same-folder copy gets `_C` suffix (preserving extension, <= 8.3)
+        assert_eq!(
+            resolve_copy_dst_name("/ether/subghz", "CAP0001.SUB", "/ether/subghz/", "CAP0001.SUB", false)
+                .as_str(),
+            "CAP000_C.SUB"
+        );
+        // Move or cross-folder copy preserves name
+        assert_eq!(
+            resolve_copy_dst_name("/ether/subghz", "CAP0001.SUB", "/ether/subghz", "CAP0001.SUB", true)
+                .as_str(),
+            "CAP0001.SUB"
+        );
+        assert_eq!(
+            resolve_copy_dst_name("/ether/subghz", "CAP0001.SUB", "/ether/backup", "CAP0001.SUB", false)
+                .as_str(),
+            "CAP0001.SUB"
+        );
+
+        // Directory self/descendant guard
+        assert!(is_same_or_descendant_dir("/ether/subghz", "/ETHER/SUBGHZ"));
+        assert!(is_same_or_descendant_dir("/ether/subghz", "/ether/subghz/nested"));
+        assert!(!is_same_or_descendant_dir("/ether/subghz", "/ether/subghz2"));
+        assert!(!is_same_or_descendant_dir("/ether/subghz", "/ether/ir"));
     }
 }

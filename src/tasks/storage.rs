@@ -24,14 +24,14 @@ use crate::{
             DeviceConfig, FilePreview, FileViewerWindow, IrSignalFile, MAX_CUSTOM_MIFARE_KEYS,
             StorageError, StorageManager, SubGhzRawFile, VIEWER_WINDOW_BYTES,
             begin_sd_step_budget, build_preview_from_text, folder_for_path_and_name,
-            format_ir_raw_header,
+            format_capture_filename, format_ir_raw_header,
             format_nfc_block, format_nfc_header, format_nfc_page, format_nfc_srix_block,
             format_sub_raw_chunk, format_sub_raw_header, parse_ir_line, parse_mifare_keys_dic,
             parse_nfc_line, parse_sub_line,
         },
         sd_browser::{
-            DirPage, EtherFolder, derive_short_83_name, is_valid_dir_name, is_valid_fat_name,
-            push_path_segment,
+            DirPage, EtherFolder, derive_short_83_name, is_same_or_descendant_dir,
+            is_valid_dir_name, is_valid_fat_name, push_path_segment, resolve_copy_dst_name,
         },
     },
     sys::{
@@ -882,26 +882,8 @@ async fn copy_or_move_entry_chunked(
     scratch.clear();
 
     if !is_dir {
-        // Auto-suffix `_C` when copying a file into the same folder under the same name
-        if !is_move
-            && src_path.trim_end_matches('/') == dst_path.trim_end_matches('/')
-            && src_name.eq_ignore_ascii_case(dst_short.as_str())
-        {
-            let (base, ext) = dst_short
-                .as_str()
-                .split_once('.')
-                .unwrap_or((dst_short.as_str(), ""));
-            let mut alt: String<16> = String::new();
-            for ch in base.chars().take(6) {
-                let _ = alt.push(ch);
-            }
-            let _ = alt.push_str("_C");
-            if !ext.is_empty() {
-                let _ = alt.push('.');
-                let _ = alt.push_str(ext);
-            }
-            dst_short = alt;
-        }
+        dst_short =
+            resolve_copy_dst_name(src_path, src_name, dst_path, dst_short.as_str(), is_move);
         copy_single_file_chunked(
             storage,
             spi_bus,
@@ -933,14 +915,7 @@ async fn copy_or_move_entry_chunked(
     let _ = dst_root_dir.push_str(dst_path);
     push_path_segment(&mut dst_root_dir, dst_short.as_str());
 
-    if dst_root_dir
-        .as_str()
-        .eq_ignore_ascii_case(src_root_dir.as_str())
-        || (dst_root_dir.len() > src_root_dir.len()
-            && dst_root_dir.as_bytes()[..src_root_dir.len()]
-                .eq_ignore_ascii_case(src_root_dir.as_bytes())
-            && dst_root_dir.as_bytes()[src_root_dir.len()] == b'/')
-    {
+    if is_same_or_descendant_dir(src_root_dir.as_str(), dst_root_dir.as_str()) {
         return Err(StorageError::EndOfFile);
     }
 
@@ -1543,7 +1518,7 @@ pub async fn storage_task(dev: SdCardDevice) {
                     continue;
                 };
                 let mut fname: String<16> = String::new();
-                let _ = write!(fname, "CAP{:04X}.SUB", current_seq);
+                format_capture_filename("CAP", current_seq, ".SUB", &mut fname);
                 let saved = if let Some(dec) = decoded {
                     sd_step(spi_bus, spi_bus.profile.data_khz, || {
                         storage.save_sub_decoded(fname.as_str(), freq_hz, &dec)
@@ -1609,7 +1584,7 @@ pub async fn storage_task(dev: SdCardDevice) {
                     continue;
                 };
                 let mut fname: String<16> = String::new();
-                let _ = write!(fname, "IR{:04X}.IR", current_seq);
+                format_capture_filename("IR", current_seq, ".IR", &mut fname);
                 let saved = if let Some(f) = frame {
                     sd_step(spi_bus, spi_bus.profile.data_khz, || {
                         storage.save_ir_parsed(fname.as_str(), "Captured", &f)
@@ -1655,7 +1630,7 @@ pub async fn storage_task(dev: SdCardDevice) {
                     continue;
                 };
                 let mut fname: String<16> = String::new();
-                let _ = write!(fname, "NFC{:04X}.NFC", current_seq);
+                format_capture_filename("NFC", current_seq, ".NFC", &mut fname);
                 let saved = save_nfc_dump_chunked(&mut storage, spi_bus, fname.as_str()).await;
                 match saved {
                     Ok(()) => {

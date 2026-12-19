@@ -211,6 +211,12 @@ pub struct IrSignalFile {
     pub raw_data: Vec<i32, 256>,
 }
 
+/// Formats a sequential 8.3 capture filename (`<prefix><4-hex>.<ext>`, e.g. `CAP0001.SUB`).
+pub fn format_capture_filename(prefix: &str, seq: u16, ext: &str, out: &mut String<16>) {
+    out.clear();
+    let _ = write!(out, "{}{:04X}{}", prefix, seq, ext);
+}
+
 #[allow(dead_code)]
 pub fn format_sub_raw_header(freq_hz: u32, out: &mut String<128>) {
     out.clear();
@@ -3188,5 +3194,16 @@ A0A1A2A3A4A5
         assert!(!sd_step_budget_expired(u32::MAX - 50, 200));
         assert!(sd_step_budget_expired(200, 200));
         assert!(sd_step_budget_expired(250, 200));
+    }
+
+    #[test]
+    fn format_capture_filename_formats_hex_sequence_83() {
+        let mut name: String<16> = String::new();
+        format_capture_filename("CAP", 0x001A, ".SUB", &mut name);
+        assert_eq!(name.as_str(), "CAP001A.SUB");
+        format_capture_filename("IR", 0xFFFF, ".IR", &mut name);
+        assert_eq!(name.as_str(), "IRFFFF.IR");
+        format_capture_filename("NFC", 0x0001, ".NFC", &mut name);
+        assert_eq!(name.as_str(), "NFC0001.NFC");
     }
 }
