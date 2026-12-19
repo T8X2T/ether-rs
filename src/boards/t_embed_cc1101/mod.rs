@@ -88,7 +88,7 @@ mod xtensa_impl {
             GPIO9, GPIO10, GPIO11, GPIO12, GPIO13, GPIO14, GPIO15, GPIO16, GPIO17, GPIO18, GPIO19,
             GPIO20, GPIO21, GPIO38, GPIO39, GPIO40, GPIO41, GPIO42, GPIO43, GPIO44, GPIO45, GPIO46,
             GPIO47, GPIO48, I2C0, I2S0, LEDC, LPWR, PCNT, PSRAM, Peripherals, RMT, RNG, SENS, SPI2,
-            SW_INTERRUPT, TIMG0, TIMG1, UART1, USB0, WIFI,
+            SW_INTERRUPT, TIMG0, TIMG1, TWAI0, UART1, USB0, WIFI,
         },
         pcnt::{
             Pcnt,
@@ -288,6 +288,7 @@ mod xtensa_impl {
         pub nrf24_spi_profile: SpiFrequencyProfile,
         pub i2c: SharedI2cDevice,
         pub uart1: UART1<'static>,
+        pub twai0: TWAI0<'static>,
         pub grove_pins: GrovePinLease,
     }
 
@@ -304,6 +305,18 @@ mod xtensa_impl {
         pub unsafe fn gps_tx(&self) -> GrovePinA {
             // SAFETY: Caller holds `GROVE_PINS_LOCK` with alternate IR pins inactive.
             unsafe { GPIO43::steal() }
+        }
+
+        /// Caller must hold `GROVE_PINS_LOCK` and verify onboard IR is inactive.
+        pub unsafe fn can_tx(&self) -> GrovePinA {
+            // SAFETY: Caller holds `GROVE_PINS_LOCK` with alternate IR pins inactive.
+            unsafe { GPIO43::steal() }
+        }
+
+        /// Caller must hold `GROVE_PINS_LOCK` and verify onboard IR is inactive.
+        pub unsafe fn can_rx(&self) -> GrovePinB {
+            // SAFETY: Caller holds `GROVE_PINS_LOCK` with alternate IR pins inactive.
+            unsafe { GPIO44::steal() }
         }
 
         /// Caller must hold `GROVE_PINS_LOCK` and verify onboard IR is inactive.
@@ -401,6 +414,7 @@ mod xtensa_impl {
         pub i2s_mclk_mic_clk: GPIO39<'static>,
         pub pdm_mic_data: GPIO42<'static>,
         pub uart1: UART1<'static>,
+        pub twai0: TWAI0<'static>,
     }
 
     pub struct BoardStartup {
@@ -462,6 +476,7 @@ mod xtensa_impl {
             GPIO39,
             GPIO42,
             UART1,
+            TWAI0,
             TIMG0,
             TIMG1,
             RNG,
@@ -520,6 +535,7 @@ mod xtensa_impl {
                 i2s_mclk_mic_clk: GPIO39,
                 pdm_mic_data: GPIO42,
                 uart1: UART1,
+                twai0: TWAI0,
             },
             timg0: TIMG0,
             timg1: TIMG1,
@@ -749,6 +765,7 @@ mod xtensa_impl {
                 },
                 i2c: I2cDevice::new(i2c_mutex),
                 uart1: res.uart1,
+                twai0: res.twai0,
                 grove_pins: GrovePinLease,
             },
         }

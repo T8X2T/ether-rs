@@ -91,6 +91,7 @@ pub enum MenuAction {
     Nrf24Sniffer,
     ExtGps,
     ExtSensors,
+    ExtCan,
     ScriptsBrowse,
     ScriptRunBuiltin(u8),
     ConfigBatteryPmic,
@@ -262,7 +263,8 @@ pub fn build_menu(id: MenuId) -> OptionList<16> {
             #[cfg(feature = "has-gps")]
             list.push("GPS NMEA Tracker", MenuAction::ExtGps);
             #[cfg(feature = "has-grove-sensors")]
-            list.push("Grove I2C Sensors", MenuAction::ExtSensors);
+            list.push("Grove I2C Sensors", MenuAction::ExtSensors)
+                .push("CAN Bus (TWAI)", MenuAction::ExtCan);
         }
         MenuId::Scripts => {
             #[cfg(feature = "has-sd")]
@@ -488,11 +490,12 @@ mod tests {
         assert_eq!(usb.as_slice()[4].action, MenuAction::ConfigKeymap);
 
         let ext = build_menu(MenuId::External);
-        assert_eq!(ext.as_slice().len(), 4);
+        assert_eq!(ext.as_slice().len(), 5);
         assert_eq!(ext.as_slice()[0].action, MenuAction::Nrf24Scanner);
         assert_eq!(ext.as_slice()[1].action, MenuAction::Nrf24Sniffer);
         assert_eq!(ext.as_slice()[2].action, MenuAction::ExtGps);
         assert_eq!(ext.as_slice()[3].action, MenuAction::ExtSensors);
+        assert_eq!(ext.as_slice()[4].action, MenuAction::ExtCan);
 
         let scr = build_menu(MenuId::Scripts);
         assert_eq!(scr.as_slice().len(), 4);

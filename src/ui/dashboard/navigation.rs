@@ -60,6 +60,12 @@ impl DashboardState {
                 self.nrf24_channel = next;
                 self.dirty_body = true;
             }
+            ActiveView::ExtCan => {
+                let cap = crate::modules::ext::can::CAN_TABLE_CAPACITY as isize;
+                let next = (self.can_selected as isize + delta as isize).clamp(0, cap - 1) as usize;
+                self.can_selected = next;
+                self.dirty_body = true;
+            }
             ActiveView::FilePreview if self.file_preview.ir_signals.len() > 1 => {
                 wrap_index(
                     &mut self.ir_signal_selected,
@@ -549,6 +555,14 @@ impl DashboardState {
             MenuAction::ExtSensors => {
                 self.active_view = ActiveView::ExtSensors;
                 self.active_title = "Grove Sensors";
+                self.dirty_status = true;
+                self.dirty_body = true;
+                Some(entry.action)
+            }
+            MenuAction::ExtCan => {
+                self.active_view = ActiveView::ExtCan;
+                self.active_title = "CAN Bus (TWAI)";
+                self.can_selected = 0;
                 self.dirty_status = true;
                 self.dirty_body = true;
                 Some(entry.action)

@@ -3,7 +3,10 @@
 #[cfg(feature = "has-gps")]
 use crate::modules::ext::gps::GpsFix;
 #[cfg(feature = "has-grove-sensors")]
-use crate::modules::ext::sensors::ExtSensorSnapshot;
+use crate::modules::ext::{
+    can::{CAN_TABLE_CAPACITY, CanFrameTable},
+    sensors::ExtSensorSnapshot,
+};
 #[cfg(feature = "has-nrf24")]
 use crate::modules::nrf24::driver::{Nrf24SniffTable, Nrf24Spectrum};
 use crate::{
@@ -321,6 +324,9 @@ pub static EXT_SENSORS_STAGING: Mutex<CriticalSectionRawMutex, ExtSensorSnapshot
         grove_a_high: false,
         grove_b_high: false,
     });
+#[cfg(feature = "has-grove-sensors")]
+pub static CAN_TABLE_STAGING: Mutex<CriticalSectionRawMutex, CanFrameTable<CAN_TABLE_CAPACITY>> =
+    Mutex::new(CanFrameTable::new());
 pub static SCRIPT_SOURCE_STAGING: StagingSlot<ScriptSourceBuf> = StagingSlot::new();
 pub static SCRIPT_CANVAS_STAGING: StagingSlot<ScriptCanvas> = StagingSlot::new();
 pub static SCRIPT_VM_STAGING: StaticCell<ScriptVm> = StaticCell::new();

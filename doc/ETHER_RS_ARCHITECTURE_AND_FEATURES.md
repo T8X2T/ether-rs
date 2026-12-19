@@ -13,14 +13,14 @@
 | --- | ---: | ---: | ---: | ---: |
 | `(root)` | 1 | 17 | 0 | 0 |
 | `src/ (root)` | 1 | 441 | 0 | 0 |
-| `src/boards/` | 6 | 1,951 | 147 | 0 |
-| `src/core/` | 6 | 2,385 | 239 | 18 |
+| `src/boards/` | 6 | 1,968 | 149 | 0 |
+| `src/core/` | 6 | 2,398 | 240 | 18 |
 | `src/hal/` | 7 | 1,658 | 83 | 11 |
 | `src/storage/` | 5 | 5,428 | 194 | 27 |
-| `src/modules/` | 50 | 19,431 | 795 | 91 |
-| `src/tasks/` | 15 | 10,162 | 36 | 0 |
-| `src/ui/` | 12 | 6,552 | 128 | 17 |
-| **Total** | **103** | **48,025** | **1,622** | **164** |
+| `src/modules/` | 51 | 19,793 | 815 | 94 |
+| `src/tasks/` | 15 | 10,364 | 36 | 0 |
+| `src/ui/` | 12 | 6,657 | 128 | 17 |
+| **Total** | **104** | **48,724** | **1,645** | **167** |
 
 ---
 
@@ -66,7 +66,7 @@ ether-rs/
     │   ├── api.rs                 # BoardInfo, BoardCapabilities, DisplaySpec, Mux/Resource traits
     │   ├── common/display.rs      # Shared ST7789 strip-DMA display driver
     │   ├── minimal_esp32s3/mod.rs # Minimal ESP32-S3 board profile
-    │   └── t_embed_cc1101/        # LilyGO T-Embed CC1101 Plus pins, PCNT, I2C0 filter/recovery, LED
+    │   └── t_embed_cc1101/        # LilyGO T-Embed CC1101 Plus pins, PCNT, I2C0 filter/recovery, TWAI0, LED
     ├── core/ (crate::sys)         # IPC bus, pure bus logic, 16B-aligned .bss staging, flash USB config, power_ctl
     ├── hal/                       # Shared SPI2/I2C0 gates, PIE 128-bit StripCanvas, PCNT input, power, LED
     ├── storage/                   # Async GDMA SD SPI, FAT32 dirty-bit cleaner, Flipper FS, LFN browser
@@ -74,7 +74,7 @@ ether-rs/
     │   ├── audio/                 # WAV, RTTTL, PDM microphone
     │   ├── ble/                   # BLE HCI & advertising/scanning
     │   ├── cli.rs                 # Serial CLI command parser (status includes cores, soc_temp, sd_khz)
-    │   ├── ext/                   # GPS NMEA, Grove I2C sensors, WiGLE CSV v1.4 wardriving (wigle.rs)
+    │   ├── ext/                   # CAN 2.0B/TWAI (can.rs), GPS NMEA, Grove I2C sensors, WiGLE CSV v1.4 (wigle.rs)
     │   ├── ir/                    # RMT IR transceiver (CH4, 2 blocks, HW filter), decoders, universal/TV-B-Gone
     │   ├── nfc/                   # PN532 I2C driver, MIFARE/NTAG/SRIX4K, EMV APDU/TLV, NDEF parser/encoder (ndef.rs)
     │   ├── nrf24/                 # nRF24L01+ scanner & sniffer
@@ -92,7 +92,7 @@ ether-rs/
 ## 3. Boot & Initialization Sequence (`src/main.rs`)
 
 1. **Clock & USB PHY Restore:** Sets `CpuClock::max()` (240 MHz), runs `init_board()`, and calls `restore_usb_serial_jtag_phy()` so `USB-Serial/JTAG` is always reclaimed after a prior `USB0` OTG session.
-2. **Embassy Timebase & Board Bring-Up:** Initializes `esp_hal_embassy` on `TIMG0::timer0`, runs `initialize_board()` (latches `GPIO15` power hold, parks `GPIO44`/`GPIO43`, configures LEDC backlight, hardware-resets ST7789 on `GPIO40`, initializes SPI2 GDMA + `SPI_DIN_MODE` cache, runs boot I2C0 recovery + hardware noise filter, initializes RMT @ 80 MHz and PCNT Unit 0 4x quadrature encoder with 10 µs glitch filter).
+2. **Embassy Timebase & Board Bring-Up:** Initializes `esp_hal_embassy` on `TIMG0::timer0`, runs `initialize_board()` (latches `GPIO15` power hold, parks `GPIO44`/`GPIO43`, configures LEDC backlight, hardware-resets ST7789 on `GPIO40`, initializes SPI2 GDMA + `SPI_DIN_MODE` cache, runs boot I2C0 recovery + hardware noise filter, initializes RMT @ 80 MHz and PCNT Unit 0 4x quadrature encoder with 10 µs glitch filter, plumbs `TWAI0` into `ExtDevices`).
 3. **Boot Gate (`UsbConfig` @ Flash `0xE000` + `LPWR::store7()`):**
    - **Dedicated USB MSC Branch (`usb_msc_enabled && !skip_once`):** Spawns **only** `dedicated_usb_storage_task` (adaptive `24 -> 20 -> 16 MHz` SD clock with GP-SPI2 input timing compensation and MBR verification, FAT32 dirty-bit auto-clean, pre-OTG serial diagnostics, pure BOT 1.0 MSC). Pressing **EXIT** sets `SKIP_MSC_ONCE_MAGIC` (`0x534B4950`) in `LPWR::store7()` and calls `software_reset()`.
    - **Main Menu Dual-Core Branch:**
@@ -100,7 +100,7 @@ ether-rs/
      2. Registers internal DRAM heap (`64 KiB` reclaimed `.dram2_uninit` + `24 KiB` primary `.dram` = `88 KiB`) first so `esp-wifi`/DMA stay in internal RAM, followed by external Octal PSRAM (used on-demand by `PsramWaterfall` and the 256-slot Wi-Fi `PcapRing`).
      3. Initializes `esp-wifi` controller, RNG-seeded WebUI auth token & AP defaults.
      4. Starts **Core 0 (`PRO_CPU`) `Priority2` `InterruptExecutor`** (`HP_EXECUTOR`) and spawns `input_task` (PCNT encoder + buttons + hang-proof 3 s deep-sleep) and `rf_task` (CC1101 + RMT CH6).
-     5. Spawns **Core 0 Thread-Mode** cooperative tasks: `power_gauge_task` (or `soc_temp_task`), `rgb_led_task`, `ir_task`, `nfc_task`, `wifi_task`, `ble_task`, `usb_hid_task`, `audio_task`, `ext_task`, `cli_task`.
+     5. Spawns **Core 0 Thread-Mode** cooperative tasks: `power_gauge_task` (or `soc_temp_task`), `rgb_led_task`, `ir_task`, `nfc_task`, `wifi_task`, `ble_task`, `usb_hid_task`, `audio_task`, `ext_task` (nRF24, GPS, Grove sensors, TWAI0 CAN), `cli_task`.
      6. Stages `Core1Tasks` (`display`, 16-byte aligned `strip_buf`, `dash_state`, `sdcard`, `script_vm`) into `CORE1_HANDOFF`, initializes `APP_CORE_STACK` (`8 KiB` in `.bss`, 16-byte aligned), and boots **Core 1 (`APP_CPU`)** via `CpuControl::start_app_core` (with automatic Core 0 fallback on failure), running `ui_task`, `storage_task` (adaptive `20 -> 16 MHz` SD mount + WiGLE CSV logger), and `script_task` on `APP_CORE_EXECUTOR`.
 4. **Coordinated Shutdown & Deep Sleep:**
    - `ui_task` (Core 1) handles `InputEvent::DeepSleepRequested`: bumps `SCRIPT_CANCEL_EPOCH` and waits for `!SCRIPT_RUNNING`; stops RF, NFC, and Ext tasks; sets `SD_QUIESCING`, drains `WEBUI_SD_RPC_GATE` / `MSC_SD_RPC_GATE`, and awaits `STORAGE_SLEEP_DONE` (which also flushes any active WiGLE wardriving CSV buffer); stops `input_task` (`INPUT_STOP` -> `INPUT_STOPPED`); turns off RGB ring; sleeps ST7789; signals `SLEEP_READY`; and parks in `pending()`.
@@ -110,7 +110,7 @@ ether-rs/
 
 ## 4. Board Abstraction Layer (`src/boards/`)
 
-Defines hardware contracts (`DisplaySpec`, `AudioDisplayMuxContract`, `BoardResourceContract`), the shared ST7789 strip-DMA display driver, and board-specific initialization including PCNT Unit 0 quadrature setup and I2C0 hardware noise filtering + idle SCL pulse recovery.
+Defines hardware contracts (`DisplaySpec`, `AudioDisplayMuxContract`, `BoardResourceContract`), the shared ST7789 strip-DMA display driver, and board-specific initialization including PCNT Unit 0 quadrature setup, `TWAI0` CAN peripheral plumbing, and I2C0 hardware noise filtering + idle SCL pulse recovery.
 
 | File | Lines | `pub` | Tests | Key `pub` Symbols (with Line Numbers) |
 | --- | ---: | ---: | ---: | --- |
@@ -118,7 +118,7 @@ Defines hardware contracts (`DisplaySpec`, `AudioDisplayMuxContract`, `BoardReso
 | `src/boards/common/display.rs` | 377 | 23 | 0 | `SWRESET` (L40), `SLPIN` (L41), `SLPOUT` (L42), `NORON` (L43), `INVON` (L44), `DISPON` (L45), `CASET` (L46), `RASET` (L47), `RAMWR` (L48), `MADCTL` (L49), `COLMOD` (L50), `DisplayDevice` (L54), `St7789` (L64), `new` (L76), `set_rotation` (L89), `set_brightness` (L102), *+7 more* |
 | `src/boards/minimal_esp32s3/mod.rs` | 330 | 36 | 0 | `BOARD_NAME` (L6), `BOARD_INFO` (L7), `BOARD_CAPABILITIES` (L11), `SCREEN_WIDTH` (L13), `SCREEN_HEIGHT` (L14), `STRIP_HEIGHT` (L15), `DISPLAY_X_OFFSET` (L16), `DISPLAY_Y_OFFSET` (L17), `SPI_FREQ_DISPLAY_KHZ` (L18), `DisplayDevice` (L65), `DisplayDriver` (L66), `LedTxChannel` (L67), `IrRxChannel` (L68), `Cc1101RxChannel` (L69), `IrTxPin` (L70), `IrRxPin` (L71), *+20 more* |
 | `src/boards/mod.rs` | 55 | 3 | 0 | `api` (L1), `t_embed_cc1101` (L13), `minimal_esp32s3` (L19) |
-| `src/boards/t_embed_cc1101/mod.rs` | 919 | 66 | 0 | `BOARD_NAME` (L6), `BOARD_INFO` (L7), `BOARD_CAPABILITIES` (L12), `SCREEN_WIDTH` (L15), `SCREEN_HEIGHT` (L17), `STRIP_HEIGHT` (L19), `DISPLAY_X_OFFSET` (L21), `DISPLAY_Y_OFFSET` (L23), `LED_COUNT` (L26), `BATTERY_DESIGN_CAPACITY_MAH` (L28), `PN532_I2C_ADDR` (L31), `BQ25896_I2C_ADDR` (L33), `BQ27220_I2C_ADDR` (L35), `SPI_DMA_BUF_SIZE` (L38), `SPI_FREQ_DISPLAY_KHZ` (L40), `SPI_FREQ_SD_INIT_KHZ` (L42), *+50 more* |
+| `src/boards/t_embed_cc1101/mod.rs` | 936 | 68 | 0 | `BOARD_NAME` (L6), `BOARD_INFO` (L7), `BOARD_CAPABILITIES` (L12), `SCREEN_WIDTH` (L15), `SCREEN_HEIGHT` (L17), `STRIP_HEIGHT` (L19), `DISPLAY_X_OFFSET` (L21), `DISPLAY_Y_OFFSET` (L23), `LED_COUNT` (L26), `BATTERY_DESIGN_CAPACITY_MAH` (L28), `PN532_I2C_ADDR` (L31), `BQ25896_I2C_ADDR` (L33), `BQ27220_I2C_ADDR` (L35), `SPI_DMA_BUF_SIZE` (L38), `SPI_FREQ_DISPLAY_KHZ` (L40), `SPI_FREQ_SD_INIT_KHZ` (L42), *+52 more* |
 | `src/boards/t_embed_cc1101/xtensa_impl/led.rs` | 139 | 9 | 0 | `Ws2812Ring` (L57), `new` (L64), `release_channel` (L74), `reattach` (L81), `set_brightness` (L98), `set_status` (L103), `set_rgb` (L108), `set_color` (L113), `write_all` (L117) |
 
 ---
@@ -145,11 +145,11 @@ Houses all cross-core Embassy channels, signals, mutexes, lock-free telemetry (`
 
 | File | Lines | `pub` | Tests | Key `pub` Symbols (with Line Numbers) |
 | --- | ---: | ---: | ---: | --- |
-| `src/core/bus.rs` | 896 | 115 | 0 | `LedCommand` (L30), `RfCommand` (L41), `RfTelemetry` (L66), `IrCommand` (L84), `IrTelemetry` (L95), `NfcCommand` (L101), `WifiCommand` (L114), `WebUiSdRequest` (L146), `WebUiSdResponse` (L179), `TaggedWebUiSdRequest` (L188), `TaggedWebUiSdResponse` (L194), `DeviceTelemetrySnapshot` (L199), `new` (L210), `BleCommand` (L224), `UsbCommand` (L235), `MscSdRequest` (L249), *+99 more* |
+| `src/core/bus.rs` | 903 | 115 | 0 | `LedCommand` (L33), `RfCommand` (L44), `RfTelemetry` (L69), `IrCommand` (L87), `IrTelemetry` (L98), `NfcCommand` (L104), `WifiCommand` (L117), `WebUiSdRequest` (L149), `WebUiSdResponse` (L182), `TaggedWebUiSdRequest` (L191), `TaggedWebUiSdResponse` (L197), `DeviceTelemetrySnapshot` (L202), `new` (L213), `BleCommand` (L227), `UsbCommand` (L238), `MscSdRequest` (L252), *+99 more* |
 | `src/core/bus_logic.rs` | 809 | 49 | 13 | `bus_timeout_backoff_ms` (L5), `i2c_recovery_backoff_ticks` (L18), `match_rpc_response` (L32), `sd_rpc_allowed` (L44), `RmtBorrowState` (L50), `begin_request` (L58), `try_grant` (L63), `cancel_or_timeout` (L74), `release` (L81), `AudioDisplayMuxState` (L89), `new` (L96), `begin_speaker` (L103), `end_speaker` (L107), `can_render_display` (L112), `consume_display_reinit` (L116), `next_idle_stage` (L124), *+33 more* |
 | `src/core/mod.rs` | 8 | 5 | 0 | `bus` (L2), `bus_logic` (L3), `power_ctl` (L5), `staging` (L7), `usb_config` (L8) |
 | `src/core/power_ctl.rs` | 34 | 2 | 0 | `power_cut_immediate` (L13), `enter_deep_sleep_rtc` (L28) |
-| `src/core/staging.rs` | 326 | 51 | 0 | `DISPLAY_STRIP_BUF_BYTES` (L39), `StagingSlot` (L49), `StagingGuard` (L54), `new` (L79), `lock` (L86), `AlignedBytes` (L97), `init_zeroed_aligned_array` (L101), `init_zeroed_array` (L115), `init_zeroed_blocks` (L127), `NfcStagingSlot` (L141), `NfcStagingGuard` (L146), `as_ref` (L151), `as_mut` (L159), `is_none` (L167), `reset_in_place` (L171), `new` (L188), *+35 more* |
+| `src/core/staging.rs` | 332 | 52 | 0 | `DISPLAY_STRIP_BUF_BYTES` (L42), `StagingSlot` (L52), `StagingGuard` (L57), `new` (L82), `lock` (L89), `AlignedBytes` (L100), `init_zeroed_aligned_array` (L104), `init_zeroed_array` (L118), `init_zeroed_blocks` (L130), `NfcStagingSlot` (L144), `NfcStagingGuard` (L149), `as_ref` (L154), `as_mut` (L162), `is_none` (L170), `reset_in_place` (L174), `new` (L191), *+36 more* |
 | `src/core/usb_config.rs` | 312 | 17 | 5 | `USB_CONFIG_MAGIC` (L7), `USB_CONFIG_VERSION` (L8), `USB_CONFIG_BYTES` (L9), `SKIP_MSC_ONCE_MAGIC` (L10), `should_enter_dedicated_msc` (L17), `take_skip_msc_once_from_reg` (L22), `UsbConfig` (L32), `new` (L47), `to_bytes` (L64), `from_bytes` (L85), `set_skip_msc_once` (L124), `clear_skip_msc_once` (L133), `take_skip_msc_once_with_raw` (L142), `soft_disconnect_usb_otg` (L157), `restore_usb_serial_jtag_phy` (L166), `load_from_flash` (L183), *+1 more* |
 
 ---
@@ -199,7 +199,7 @@ Implements the pure-async continuous-CS GDMA SD SPI driver (`sd_spi.rs`), host-t
 | --- | ---: | ---: | ---: | --- |
 | `src/modules/nfc/emv.rs` | 394 | 11 | 2 | `SELECT_PPSE_APDU` (L7), `build_select_aid_apdu` (L14), `build_gpo_apdu` (L27), `build_read_record_apdu` (L40), `EmvCardInfo` (L46), `empty` (L62), `has_any_data` (L77), `brand_name` (L83), `format_pan` (L105), `format_expiry` (L134), `parse_emv_tlv` (L200) |
 | `src/modules/nfc/mod.rs` | 4 | 4 | 0 | `emv` (L1), `ndef` (L2), `pn532` (L3), `protocols` (L4) |
-| `src/modules/nfc/ndef.rs` | 501 | 11 | 3 | `MAX_NDEF_WRITE_BYTES` (L6), `NDEF_URI_PREFIXES` (L9), `NdefError` (L49), `NdefRecordKind` (L59), `short_label` (L68), `NdefSummary` (L80), `parse_ndef_tlv` (L101), `parse_ndef_record` (L152), `parse_ndef_from_ntag_pages` (L278), `encode_ndef_uri` (L341), `encode_ndef_text` (L364) |
+| `src/modules/nfc/ndef.rs` | 501 | 11 | 3 | `MAX_NDEF_WRITE_BYTES` (L6), `NDEF_URI_PREFIXES` (L9), `NdefError` (L49), `NdefRecordKind` (L59), `short_label` (L67), `NdefSummary` (L78), `parse_ndef_tlv` (L99), `parse_ndef_record` (L150), `parse_ndef_from_ntag_pages` (L276), `encode_ndef_uri` (L339), `encode_ndef_text` (L362) |
 | `src/modules/nfc/pn532.rs` | 1380 | 34 | 5 | `Pn532Error` (L41), `from_frame` (L56), `Pn532TagOps` (L67), `dump_tag_into_with` (L86), `dump_srix_into_with` (L201), `write_srix_dump_with` (L239), `write_dump_with` (L259), `Pn532` (L322), `new` (L371), `i2c_bus` (L380), `irq_is_low` (L384), `reset` (L390), `get_firmware_version` (L397), `sam_configuration` (L420), `start_passive_target_detection` (L432), `wait_irq_low_or_tick` (L440), *+18 more* |
 | `src/modules/nfc/protocols.rs` | 649 | 48 | 4 | `DEFAULT_MIFARE_KEYS` (L5), `PN532_PREAMBLE` (L23), `PN532_STARTCODE1` (L24), `PN532_STARTCODE2` (L25), `PN532_POSTAMBLE` (L26), `PN532_HOSTTOPN532` (L27), `PN532_PN532TOHOST` (L28), `PN532_I2C_READY` (L29), `PN532_ACK_FRAME` (L31), `CMD_GETFIRMWAREVERSION` (L33), `CMD_SAMCONFIGURATION` (L35), `CMD_POWERDOWN` (L37), `CMD_INDATAEXCHANGE` (L39), `CMD_INCOMMUNICATETHRU` (L41), `CMD_INLISTPASSIVETARGET` (L42), `CMD_TGINITASTARGET` (L44), *+32 more* |
 
@@ -240,7 +240,7 @@ Implements the pure-async continuous-CS GDMA SD SPI driver (`sd_spi.rs`), host-t
 
 ---
 
-## 10. Feature Modules — Audio, Ext/GPS/Wardriving, Script VM & CLI (`src/modules/`)
+## 10. Feature Modules — Audio, Ext/GPS/Wardriving/CAN, Script VM & CLI (`src/modules/`)
 
 | File | Lines | `pub` | Tests | Key `pub` Symbols (with Line Numbers) |
 | --- | ---: | ---: | ---: | --- |
@@ -250,7 +250,8 @@ Implements the pure-async continuous-CS GDMA SD SPI driver (`sd_spi.rs`), host-t
 | `src/modules/audio/mic.rs` | 114 | 7 | 1 | `MIC_PCM_RATE_HZ` (L5), `PDM_DECIMATION_BITS` (L7), `PDM_BYTES_PER_SAMPLE` (L8), `PdmDecimator` (L12), `new` (L19), `decimate` (L29), `compute_vu_pct` (L72) |
 | `src/modules/audio/rtttl.rs` | 366 | 9 | 2 | `BUILTIN_RTTTLS` (L4), `RtttlHeader` (L25), `RtttlNote` (L34), `RtttlIter` (L58), `parse` (L64), `WaveShape` (L213), `ToneSynth` (L219), `new` (L226), `render_stereo` (L236) |
 | `src/modules/audio/wav.rs` | 203 | 5 | 2 | `WavHeader` (L4), `bytes_per_frame` (L13), `parse_wav_header` (L20), `build_wav_header` (L84), `pcm_chunk_to_i2s_stereo` (L113) |
-| `src/modules/ext/mod.rs` | 3 | 3 | 0 | `gps` (L1), `sensors` (L2), `wigle` (L3) |
+| `src/modules/ext/mod.rs` | 4 | 4 | 0 | `can` (L1), `gps` (L2), `sensors` (L3), `wigle` (L4) |
+| `src/modules/ext/can.rs` | 361 | 19 | 3 | `CAN_TABLE_CAPACITY` (L8), `CanBitrate` (L11), `label` (L19), `bps` (L29), `next` (L38), `CanBusMode` (L49), `label` (L57), `toggle` (L64), `CanFrameRecord` (L73), `empty` (L83), `decode_twai_rx_buffer` (L97), `CanFrameTable` (L135), `new` (L145), `clear` (L156), `len` (L165), `is_empty` (L170), *+3 more* |
 | `src/modules/ext/gps.rs` | 257 | 12 | 1 | `GpsBaud` (L8), `bps` (L15), `label` (L23), `next` (L31), `GpsFix` (L41), `empty` (L55), `verify_nmea_checksum` (L72), `parse_nmea_line` (L116), `GPX_HEADER` (L180), `GPX_FOOTER` (L182), `format_gpx_trkpt` (L185), `format_gps_tag_comment` (L206) |
 | `src/modules/ext/sensors.rs` | 344 | 17 | 2 | `BMP_BME_ADDR_LO` (L7), `BMP_BME_ADDR_HI` (L8), `BH1750_ADDR_LO` (L9), `BH1750_ADDR_HI` (L10), `INA219_ADDR` (L11), `CHIP_ID_BMP280` (L13), `CHIP_ID_BME280` (L14), `Bme280Calib` (L18), `from_raw` (L41), `compensate_temp` (L75), `compensate_press_pa` (L85), `compensate_hum_x100` (L104), `bh1750_raw_to_lux_x10` (L125), `ina219_bus_mv` (L130), `ina219_shunt_ma_0r1` (L135), `ExtSensorSnapshot` (L140), *+1 more* |
 | `src/modules/ext/wigle.rs` | 351 | 17 | 4 | `WIGLE_HEADER_LINE1` (L13), `WIGLE_HEADER_LINE2` (L15), `WIGLE_HEADER` (L16), `WIGLE_SEEN_CAPACITY` (L19), `wigle_auth_mode_str` (L23), `format_wigle_filename` (L35), `format_wigle_timestamp` (L51), `format_wigle_wifi_row` (L122), `format_wigle_ble_row` (L148), `WigleSeenSet` (L170), `new` (L176), `clear` (L183), `len` (L188), `is_empty` (L193), `is_full` (L198), `contains` (L202), *+1 more* |
@@ -270,7 +271,7 @@ Fourteen Embassy tasks partitioned across Core 0 (`Priority2` interrupt executor
 | `src/tasks/audio.rs` | 736 | 1 | 0 | `audio_task` (L88) |
 | `src/tasks/ble.rs` | 238 | 1 | 0 | `ble_task` (L48) |
 | `src/tasks/cli.rs` | 131 | 2 | 0 | `dispatch_cli_command` (L31), `cli_task` (L107) |
-| `src/tasks/ext.rs` | 468 | 1 | 0 | `ext_task` (L430) |
+| `src/tasks/ext.rs` | 615 | 1 | 0 | `ext_task` (L571) |
 | `src/tasks/input.rs` | 288 | 1 | 0 | `input_task` (L28) |
 | `src/tasks/ir.rs` | 255 | 1 | 0 | `ir_task` (L172) |
 | `src/tasks/mod.rs` | 27 | 14 | 0 | `audio` (L2), `ble` (L4), `cli` (L5), `ext` (L11), `input` (L12), `ir` (L14), `nfc` (L16), `rf` (L18), `script` (L19), `storage` (L21), `system` (L22), `ui` (L23), `usb` (L25), `wifi` (L27) |
@@ -279,7 +280,7 @@ Fourteen Embassy tasks partitioned across Core 0 (`Priority2` interrupt executor
 | `src/tasks/script.rs` | 516 | 1 | 0 | `script_task` (L436) |
 | `src/tasks/storage.rs` | 2420 | 1 | 0 | `storage_task` (L1203) |
 | `src/tasks/system.rs` | 325 | 6 | 0 | `SocTempSensor` (L37), `new` (L42), `sample_c_x10` (L63), `soc_temp_task` (L112), `power_gauge_task` (L126), `rgb_led_task` (L252) |
-| `src/tasks/ui.rs` | 2228 | 1 | 0 | `ui_task` (L1885) |
+| `src/tasks/ui.rs` | 2283 | 1 | 0 | `ui_task` (L1940) |
 | `src/tasks/usb.rs` | 804 | 3 | 0 | `DEDICATED_MSC_SD_KHZ` (L68), `dedicated_usb_storage_task` (L193), `usb_hid_task` (L564) |
 | `src/tasks/wifi.rs` | 542 | 1 | 0 | `wifi_task` (L34) |
 
@@ -287,21 +288,21 @@ Fourteen Embassy tasks partitioned across Core 0 (`Priority2` interrupt executor
 
 ## 12. User Interface & Modular Dashboard (`src/ui/`)
 
-Responsive layout scaling (`layout.rs`), capability-filtered menu tree (`menu.rs`), on-screen QWERTY keyboard (`keyboard.rs` — including NDEF URL/Text entry), and the modular 8-file `src/ui/dashboard/` renderer and state machine (including `ActiveView::Wardriving` and NFC Inspector NDEF decoding).
+Responsive layout scaling (`layout.rs`), capability-filtered menu tree (`menu.rs`), on-screen QWERTY keyboard (`keyboard.rs` — including NDEF URL/Text entry), and the modular 8-file `src/ui/dashboard/` renderer and state machine (including `ActiveView::Wardriving`, `ActiveView::ExtCan`, and NFC Inspector NDEF decoding).
 
 | File | Lines | `pub` | Tests | Key `pub` Symbols (with Line Numbers) |
 | --- | ---: | ---: | ---: | --- |
 | `src/ui/dashboard/files.rs` | 614 | 13 | 0 | `set_dir_page` (L4), `set_file_preview` (L15), `selected_dir_entry` (L24), `navigate_selected_dir` (L28), `enter_file_browser` (L47), `available_file_actions` (L65), `open_file_actions` (L99), `open_file_actions_with_display` (L103), `open_file_viewer` (L121), `toggle_viewer_mode` (L132), `open_confirm_delete` (L138), `open_qwerty` (L146), `close_qwerty` (L162) |
-| `src/ui/dashboard/mod.rs` | 835 | 24 | 0 | `visible_window_start` (L69), `format_battery_status` (L78), `waterfall_cell_rect` (L91), `ActiveView` (L107), `CustomTxMod` (L147), `label` (L153), `next` (L160), `profile` (L167), `CustomTxProtocol` (L176), `label` (L184), `next` (L193), `step_valid_cc1101_freq` (L205), `WifiOpMode` (L241), `ClipboardEntry` (L249), `FileActionItem` (L257), `label` (L271), *+8 more* |
-| `src/ui/dashboard/navigation.rs` | 741 | 4 | 0 | `record_input` (L4), `move_selection` (L12), `select` (L152), `back` (L660) |
+| `src/ui/dashboard/mod.rs` | 849 | 24 | 0 | `visible_window_start` (L72), `format_battery_status` (L81), `waterfall_cell_rect` (L94), `ActiveView` (L110), `CustomTxMod` (L151), `label` (L157), `next` (L164), `profile` (L171), `CustomTxProtocol` (L180), `label` (L188), `next` (L197), `step_valid_cc1101_freq` (L209), `WifiOpMode` (L245), `ClipboardEntry` (L253), `FileActionItem` (L261), `label` (L275), *+8 more* |
+| `src/ui/dashboard/navigation.rs` | 755 | 4 | 0 | `record_input` (L4), `move_selection` (L12), `select` (L158), `back` (L674) |
 | `src/ui/dashboard/nfc_ir.rs` | 531 | 1 | 0 | `open_nfc_inspector` (L4) |
 | `src/ui/dashboard/rf.rs` | 614 | 8 | 0 | `open_subghz_hex_qwerty` (L4), `open_subghz_label_qwerty` (L16), `waterfall_cursor_freq_mhz` (L27), `waterfall_cycle_band` (L32), `waterfall_jump_to_rx` (L41), `custom_tx_press_select` (L54), `custom_tx_hold_select` (L86), `build_custom_tx_frame` (L108) |
-| `src/ui/dashboard/system.rs` | 907 | 2 | 0 | `enter_ducky_view` (L4), `enter_script_runner` (L17) |
+| `src/ui/dashboard/system.rs` | 981 | 2 | 0 | `enter_ducky_view` (L4), `enter_script_runner` (L17) |
 | `src/ui/dashboard/tests.rs` | 552 | 0 | 11 | *(none)* |
 | `src/ui/dashboard/wifi_ble.rs` | 465 | 5 | 0 | `open_wifi_detail` (L4), `selected_wifi_ap` (L17), `open_wifi_attack` (L30), `clear_wifi_op` (L50), `open_ble_detail` (L59) |
 | `src/ui/keyboard.rs` | 437 | 24 | 2 | `QWERTY_KEY_COUNT` (L16), `QWERTY_MAX_LEN` (L17), `KEY_SHIFT` (L19), `KEY_BKSP` (L20), `KEY_SYM` (L21), `KEY_SPACE` (L22), `KEY_OK` (L23), `KEY_CANCEL` (L24), `KeyboardPurpose` (L42), `title` (L66), `max_len` (L81), `default_shifted` (L96), `force_uppercase` (L103), `QwertyKey` (L109), `QwertyOutcome` (L120), `QwertyState` (L127), *+8 more* |
 | `src/ui/layout.rs` | 310 | 28 | 2 | `DESIGN_WIDTH` (L6), `DESIGN_HEIGHT` (L7), `FontMetrics` (L10), `Region` (L16), `right` (L24), `bottom` (L28), `inset` (L32), `Layout` (L44), `new` (L54), `active` (L101), `height` (L122), `safe_bounds` (L126), `font` (L135), `header` (L139), `body` (L143), `footer` (L147), *+12 more* |
-| `src/ui/menu.rs` | 542 | 15 | 2 | `MenuId` (L5), `title` (L21), `MenuAction` (L40), `OptionItem` (L114), `OptionList` (L121), `new` (L127), `push` (L134), `as_slice` (L143), `build_menu` (L148), `MenuNavigator` (L303), `new` (L311), `move_by` (L320), `selected_item` (L328), `enter_submenu` (L333), `pop` (L340) |
+| `src/ui/menu.rs` | 545 | 15 | 2 | `MenuId` (L5), `title` (L21), `MenuAction` (L40), `OptionItem` (L115), `OptionList` (L122), `new` (L128), `push` (L135), `as_slice` (L144), `build_menu` (L149), `MenuNavigator` (L305), `new` (L313), `move_by` (L322), `selected_item` (L330), `enter_submenu` (L335), `pop` (L342) |
 | `src/ui/mod.rs` | 4 | 4 | 0 | `dashboard` (L1), `keyboard` (L2), `layout` (L3), `menu` (L4) |
 
 ---
@@ -329,14 +330,14 @@ RMT CH4 RX (2 blk, 3.2 us filter) + CH0 TX borrow"]
 PN532 I2C0 (Poll/Dump/EMV/SRIX/WriteNdef)"]
             WIFI["wifi_task & ble_task
 esp-wifi Coex, WebUI, Evil Portal, 256-slot PSRAM PCAP"]
-            AUX["usb_hid_task / audio_task / ext_task (GPS) / cli_task"]
+            AUX["usb_hid_task / audio_task / ext_task (GPS, nRF24, TWAI0 CAN) / cli_task"]
         end
     end
 
     subgraph Core1["Core 1 (APP_CPU — APP_CORE_EXECUTOR, 8 KiB .bss Stack)"]
         UI["ui_task
 ST7789 320x170 PIE 128-bit StripCanvas (40 MHz)
-Modular Dashboard, Wardriving & Sleep Coordinator"]
+Modular Dashboard, Wardriving, CAN & Sleep Coordinator"]
         STO["storage_task
 Adaptive 20->16 MHz SD, FAT32, WiGLE CSV Logger, SD RPC"]
         SCR["script_task
@@ -353,7 +354,7 @@ GP-SPI2 DIN Timing Comp (>=20 MHz)
 HW Noise Filter (7 APB ticks = 87.5 ns)
 Idle 9-Pulse SCL Recovery -> Bit-Bang Rebuild"]
         MUX["Pin Muxes
-GROVE_PINS_LOCK (GPIO43/44) | AUDIO_DISPLAY_LOCK (GPIO40)"]
+GROVE_PINS_LOCK (GPIO43/44: GPS/nRF24/TWAI0/Alt IR) | AUDIO_DISPLAY_LOCK (GPIO40)"]
     end
 
     Core0 <--> IPC
@@ -365,7 +366,7 @@ GROVE_PINS_LOCK (GPIO43/44) | AUDIO_DISPLAY_LOCK (GPIO40)"]
 
 ### Key Hardware & Concurrency Invariants
 - **Zero `NoopRawMutex`:** Every cross-task/cross-core primitive (`Channel`, `Mutex`, `Signal`, `BlockingMutex`) uses `CriticalSectionRawMutex` (ESP32-S3 hardware spinlock + interrupt mask).
-- **Zero Heap Spill for Large Static Buffers + On-Demand PSRAM:** `DISPLAY_STRIP_BUF` (16-byte aligned 6.4 KiB), `MSC_BATCH_BUF` (8 KiB), `NfcDump` (~5.2 KiB), `APP_CORE_STACK` (8 KiB), `WardriveSession` (~2.1 KiB), `CopyMoveScratch` (~15.1 KiB), and Wi-Fi DHCP/DNS/HTTP scratch (8.5 KiB) live in `.bss`; `PsramWaterfall` (6 KiB) and Wi-Fi `PcapRing` (256 slots ≈ 84 KiB, 16-slot DRAM fallback) are allocated dynamically in Octal PSRAM only while active.
+- **Zero Heap Spill for Large Static Buffers + On-Demand PSRAM:** `DISPLAY_STRIP_BUF` (16-byte aligned 6.4 KiB), `MSC_BATCH_BUF` (8 KiB), `NfcDump` (~5.2 KiB), `APP_CORE_STACK` (8 KiB), `WardriveSession` (~2.1 KiB), `CAN_TABLE_STAGING` (~0.9 KiB), `CopyMoveScratch` (~15.1 KiB), and Wi-Fi DHCP/DNS/HTTP scratch (8.5 KiB) live in `.bss`; `PsramWaterfall` (6 KiB) and Wi-Fi `PcapRing` (256 slots ≈ 84 KiB, 16-slot DRAM fallback) are allocated dynamically in Octal PSRAM only while active.
 - **ESP32-S3 PIE 128-bit SIMD (`TRM Ch. 1`):** `fill_rgb565_slice` enables `CPENABLE` bit 3 (`cop_ai`), broadcasts 2 pixels into `q0` via `ee.movi.32.q`, and writes 16 bytes (8 RGB565 pixels) per `ee.vst.128.ip` instruction across 16-byte aligned spans.
 - **Disjoint RMT RAM Partitioning (compile-time asserted):** CH0 TX uses 4 blocks (`0..4`, borrowable by IR/RF TX from `rgb_led_task`), CH4 IR RX uses 2 blocks (`4..6`), and CH6 Sub-GHz RX uses 2 blocks (`6..8`). Both RX channels enable the 80 MHz APB hardware glitch filter (`255` ticks = `3.187 µs`).
 - **GP-SPI2 Input Timing Compensation (`TRM 30.8`):** `apply_spi2_din_timing()` enables `dinN_mode = 1`, `dinN_num = 0`, `timing_hclk_active = true` + `SPI_CMD_REG.update` at `>= 20 MHz` (40 MHz ST7789, 24/20 MHz MSC SD, 20 MHz Main Menu SD) and clears compensation below `20 MHz` (16 MHz SD fallback, 4 MHz CC1101/nRF24, 400 kHz SD init).
@@ -386,7 +387,7 @@ GROVE_PINS_LOCK (GPIO43/44) | AUDIO_DISPLAY_LOCK (GPIO40)"]
 | **Power Hold** | `BOARD_PWR_EN` | `GPIO15` | Latched HIGH at boot (`>= 20 ms` settle); LOW on power-off |
 | **Rotary & Buttons** | `ENC_A` / `ENC_B` / `KEY` / `BACK` | `GPIO4` / `GPIO5` / `GPIO0` / `GPIO6` | PCNT Unit 0 4x quadrature (`800` APB ticks = `10 µs` filter); `GPIO6` EXT0 wake |
 | **IR & RGB Ring** | `IR_TX` / `IR_RX` / `WS2812` | `GPIO2` / `GPIO1` / `GPIO14` | RMT CH4 RX (2 blocks), CH0 TX (4 blocks, 8 LEDs) |
-| **Grove Shared** | `GROVE_A` (`CE`/`TX`) / `GROVE_B` (`CS`/`RX`) | `GPIO43` / `GPIO44` | Arbitrated by `GROVE_PINS_LOCK` (nRF24 `4 MHz`, UART1 GPS, Alt IR, I2C sensors) |
+| **Grove Shared** | `GROVE_A` (`CE`/`TX`/`CAN_TX`) / `GROVE_B` (`CS`/`RX`/`CAN_RX`) | `GPIO43` / `GPIO44` | Arbitrated by `GROVE_PINS_LOCK` (nRF24 `4 MHz`, UART1 GPS, `TWAI0` CAN 125k–1M, Alt IR, I2C sensors) |
 | **Audio (I2S0)** | `BCLK` / `WS(TFT_RST)` / `DOUT` / `MCLK(MIC_CLK)` / `MIC_DATA` | `GPIO46` / `GPIO40` / `GPIO7` / `GPIO39` / `GPIO42` | DMA CH1; `AUDIO_DISPLAY_LOCK` re-inits ST7789 after speaker use |
 | **USB** | `USB0` OTG (`D+` / `D-`) / `USB-Serial/JTAG` | `GPIO20` / `GPIO19` | Full-speed OTG for Dedicated MSC & BadUSB HID; HW JTAG/Serial for CLI |
 | **On-Chip Sensors** | `SENS` TSENS | Internal | Clamped `-40.0..=125.0 °C`, polled every `2 s`, cancel-safe power-down |
@@ -396,7 +397,7 @@ GROVE_PINS_LOCK (GPIO43/44) | AUDIO_DISPLAY_LOCK (GPIO40)"]
 ## 15. Verification, Testing & Audit Findings
 
 ### Verification Status
-- **Host Unit Tests (`cargo +stable test --target aarch64-apple-darwin`):** `164` passed, `0` failed.
+- **Host Unit Tests (`cargo +stable test --target aarch64-apple-darwin`):** `167` passed, `0` failed.
 - **ESP32-S3 Release Check & Clippy (`-D warnings`):** `0` errors, `0` warnings on both `board-t-embed-cc1101` and `board-minimal-esp32s3`.
 
 ### Recent Upgrades & Audit Fixes
@@ -407,6 +408,7 @@ GROVE_PINS_LOCK (GPIO43/44) | AUDIO_DISPLAY_LOCK (GPIO40)"]
 5. **PSRAM-Backed 256-Slot Wi-Fi PCAP Ring Buffer:** Saves ~8.1 KiB internal DRAM `.bss`, expands burst capacity 10.6× in Octal PSRAM (16-slot DRAM fallback when PSRAM absent).
 6. **Wi-Fi + BLE Wardriving (WiGLE CSV v1.4):** `src/modules/ext/wigle.rs`, bounded `WigleSeenSet<256>`, `.bss` `WardriveSession` streaming to `/ether/gps/WIGLE###.CSV`, and `ActiveView::Wardriving`.
 7. **NFC NDEF Reader & Writer (NTAG21x):** `src/modules/nfc/ndef.rs` (Type 2 Tag TLV + URI/Text/MIME/SmartPoster), decoded NDEF banner in NFC Inspector, and QWERTY-driven NDEF URL/Text page-by-page writer via `NfcCommand::StartWriteNdef`.
+8. **ESP32-S3 Hardware TWAI® / CAN Bus Sniffer & Replay (TRM Ch. 31):** `src/modules/ext/can.rs` (11-bit/29-bit CAN 2.0B model, `CanFrameTable<32>`, TWAI RX FIFO decoder), `TWAI0` on Grove `TX=GPIO43 / RX=GPIO44` under `GROVE_PINS_LOCK` with Listen-Only / Normal replay modes (`125k`–`1M` bps), and `ActiveView::ExtCan`.
 
 ---
 
@@ -419,13 +421,13 @@ GROVE_PINS_LOCK (GPIO43/44) | AUDIO_DISPLAY_LOCK (GPIO40)"]
 | `src/boards/common/display.rs` | 377 | 23 | 0 |
 | `src/boards/minimal_esp32s3/mod.rs` | 330 | 36 | 0 |
 | `src/boards/mod.rs` | 55 | 3 | 0 |
-| `src/boards/t_embed_cc1101/mod.rs` | 919 | 66 | 0 |
+| `src/boards/t_embed_cc1101/mod.rs` | 936 | 68 | 0 |
 | `src/boards/t_embed_cc1101/xtensa_impl/led.rs` | 139 | 9 | 0 |
-| `src/core/bus.rs` | 896 | 115 | 0 |
+| `src/core/bus.rs` | 903 | 115 | 0 |
 | `src/core/bus_logic.rs` | 809 | 49 | 13 |
 | `src/core/mod.rs` | 8 | 5 | 0 |
 | `src/core/power_ctl.rs` | 34 | 2 | 0 |
-| `src/core/staging.rs` | 326 | 51 | 0 |
+| `src/core/staging.rs` | 332 | 52 | 0 |
 | `src/core/usb_config.rs` | 312 | 17 | 5 |
 | `src/hal/board.rs` | 4 | 0 | 0 |
 | `src/hal/bus.rs` | 195 | 14 | 0 |
@@ -443,8 +445,9 @@ GROVE_PINS_LOCK (GPIO43/44) | AUDIO_DISPLAY_LOCK (GPIO40)"]
 | `src/modules/ble/hci.rs` | 226 | 9 | 0 |
 | `src/modules/ble/mod.rs` | 3 | 2 | 0 |
 | `src/modules/cli.rs` | 197 | 6 | 4 |
+| `src/modules/ext/can.rs` | 361 | 19 | 3 |
 | `src/modules/ext/gps.rs` | 257 | 12 | 1 |
-| `src/modules/ext/mod.rs` | 3 | 3 | 0 |
+| `src/modules/ext/mod.rs` | 4 | 4 | 0 |
 | `src/modules/ext/sensors.rs` | 344 | 17 | 2 |
 | `src/modules/ext/wigle.rs` | 351 | 17 | 4 |
 | `src/modules/ir/mod.rs` | 5 | 4 | 0 |
@@ -493,7 +496,7 @@ GROVE_PINS_LOCK (GPIO43/44) | AUDIO_DISPLAY_LOCK (GPIO40)"]
 | `src/tasks/audio.rs` | 736 | 1 | 0 |
 | `src/tasks/ble.rs` | 238 | 1 | 0 |
 | `src/tasks/cli.rs` | 131 | 2 | 0 |
-| `src/tasks/ext.rs` | 468 | 1 | 0 |
+| `src/tasks/ext.rs` | 615 | 1 | 0 |
 | `src/tasks/input.rs` | 288 | 1 | 0 |
 | `src/tasks/ir.rs` | 255 | 1 | 0 |
 | `src/tasks/mod.rs` | 27 | 14 | 0 |
@@ -502,19 +505,19 @@ GROVE_PINS_LOCK (GPIO43/44) | AUDIO_DISPLAY_LOCK (GPIO40)"]
 | `src/tasks/script.rs` | 516 | 1 | 0 |
 | `src/tasks/storage.rs` | 2420 | 1 | 0 |
 | `src/tasks/system.rs` | 325 | 6 | 0 |
-| `src/tasks/ui.rs` | 2228 | 1 | 0 |
+| `src/tasks/ui.rs` | 2283 | 1 | 0 |
 | `src/tasks/usb.rs` | 804 | 3 | 0 |
 | `src/tasks/wifi.rs` | 542 | 1 | 0 |
 | `src/ui/dashboard/files.rs` | 614 | 13 | 0 |
-| `src/ui/dashboard/mod.rs` | 835 | 24 | 0 |
-| `src/ui/dashboard/navigation.rs` | 741 | 4 | 0 |
+| `src/ui/dashboard/mod.rs` | 849 | 24 | 0 |
+| `src/ui/dashboard/navigation.rs` | 755 | 4 | 0 |
 | `src/ui/dashboard/nfc_ir.rs` | 531 | 1 | 0 |
 | `src/ui/dashboard/rf.rs` | 614 | 8 | 0 |
-| `src/ui/dashboard/system.rs` | 907 | 2 | 0 |
+| `src/ui/dashboard/system.rs` | 981 | 2 | 0 |
 | `src/ui/dashboard/tests.rs` | 552 | 0 | 11 |
 | `src/ui/dashboard/wifi_ble.rs` | 465 | 5 | 0 |
 | `src/ui/keyboard.rs` | 437 | 24 | 2 |
 | `src/ui/layout.rs` | 310 | 28 | 2 |
-| `src/ui/menu.rs` | 542 | 15 | 2 |
+| `src/ui/menu.rs` | 545 | 15 | 2 |
 | `src/ui/mod.rs` | 4 | 4 | 0 |
-| **Total (103 files)** | **48,025** | **1,622** | **164** |
+| **Total (104 files)** | **48,724** | **1,645** | **167** |

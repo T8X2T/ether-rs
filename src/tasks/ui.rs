@@ -543,6 +543,39 @@ async fn handle_input_event(
                 ActiveView::ExtGps => {
                     let _ = EXT_COMMANDS.try_send(ExtCommand::ToggleGpsLog);
                 }
+                ActiveView::ExtCan => {
+                    if dash.can_mode == crate::modules::ext::can::CanBusMode::Normal {
+                        #[cfg(feature = "has-grove-sensors")]
+                        let frame_opt = {
+                            let tbl = crate::sys::staging::CAN_TABLE_STAGING.lock().await;
+                            let frames = tbl.as_slice();
+                            if frames.is_empty() {
+                                None
+                            } else {
+                                Some(frames[dash.can_selected.min(frames.len() - 1)])
+                            }
+                        };
+                        #[cfg(not(feature = "has-grove-sensors"))]
+                        let frame_opt: Option<crate::modules::ext::can::CanFrameRecord> = None;
+                        if let Some(rec) = frame_opt {
+                            let _ = EXT_COMMANDS.try_send(ExtCommand::ReplayCanFrame(rec));
+                        } else {
+                            dash.can_bitrate = dash.can_bitrate.next();
+                            dash.dirty_body = true;
+                            let _ = EXT_COMMANDS.try_send(ExtCommand::StartCan {
+                                bitrate: dash.can_bitrate,
+                                mode: dash.can_mode,
+                            });
+                        }
+                    } else {
+                        dash.can_bitrate = dash.can_bitrate.next();
+                        dash.dirty_body = true;
+                        let _ = EXT_COMMANDS.try_send(ExtCommand::StartCan {
+                            bitrate: dash.can_bitrate,
+                            mode: dash.can_mode,
+                        });
+                    }
+                }
                 ActiveView::ScriptRunner => {
                     let _ = SCRIPT_INPUT.try_send(ScriptInput::Select);
                 }
@@ -1239,6 +1272,12 @@ async fn handle_input_event(
                             MenuAction::ExtSensors => {
                                 let _ = EXT_COMMANDS.try_send(ExtCommand::StartSensors);
                             }
+                            MenuAction::ExtCan => {
+                                let _ = EXT_COMMANDS.try_send(ExtCommand::StartCan {
+                                    bitrate: dash.can_bitrate,
+                                    mode: dash.can_mode,
+                                });
+                            }
                             MenuAction::FilesSdInfo => {
                                 let _ = STORAGE_COMMANDS.try_send(StorageCommand::MountRefresh);
                             }
@@ -1294,6 +1333,14 @@ async fn handle_input_event(
                         baud: dash.gps_baud,
                     });
                     let _ = APP_EVENTS.try_send(AppEvent::SavedFile(dash.gps_baud.label()));
+                }
+                ActiveView::ExtCan => {
+                    dash.can_mode = dash.can_mode.toggle();
+                    dash.dirty_body = true;
+                    let _ = EXT_COMMANDS.try_send(ExtCommand::StartCan {
+                        bitrate: dash.can_bitrate,
+                        mode: dash.can_mode,
+                    });
                 }
                 ActiveView::NfcLive => {
                     let _ = STORAGE_COMMANDS.try_send(StorageCommand::SaveNfcCapture);
@@ -1445,6 +1492,9 @@ async fn handle_input_event(
                 ActiveView::ExtGps | ActiveView::ExtSensors => {
                     dash.gps_logging = false;
                     let _ = EXT_COMMANDS.try_send(ExtCommand::Stop);
+                }
+                ActiveView::ExtCan => {
+                    let _ = EXT_COMMANDS.try_send(ExtCommand::StopCan);
                 }
                 ActiveView::ScriptRunner => {
                     let still_running = {
@@ -1870,6 +1920,11 @@ async fn handle_app_event(
         }
         AppEvent::ExtSensorsReady => {
             if dash.active_view == ActiveView::ExtSensors {
+                dash.dirty_body = true;
+            }
+        }
+        AppEvent::CanUpdated => {
+            if dash.active_view == ActiveView::ExtCan {
                 dash.dirty_body = true;
             }
         }

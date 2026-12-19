@@ -19,7 +19,10 @@ use crate::modules::rf::protocols::somfy_cmd_name;
 use crate::modules::{
     audio::rtttl::BUILTIN_RTTTLS,
     ble::advert::BleScanTable,
-    ext::gps::GpsBaud,
+    ext::{
+        can::{CanBitrate, CanBusMode},
+        gps::GpsBaud,
+    },
     ir::{protocols::IrFrame, types::IrPinMode, universal::IrUniversalCategory},
     nfc::protocols::NfcDeviceType,
     nrf24::driver::Nrf24DataRate,
@@ -131,6 +134,7 @@ pub enum ActiveView {
     Nrf24Sniffer,
     ExtGps,
     ExtSensors,
+    ExtCan,
     ScriptRunner,
     FileBrowser(EtherFolder),
     FilePreview,
@@ -395,6 +399,9 @@ pub struct DashboardState {
     pub wardrive_ble_logged: u32,
     pub wardrive_rows_written: u32,
     pub wardrive_filename: String<16>,
+    pub can_bitrate: CanBitrate,
+    pub can_mode: CanBusMode,
+    pub can_selected: usize,
     pub ir_signal_selected: usize,
     pub analyzer_rssi: [i16; 7],
     pub analyzer_peak_idx: usize,
@@ -607,6 +614,9 @@ impl DashboardState {
             wardrive_ble_logged: 0,
             wardrive_rows_written: 0,
             wardrive_filename: String::new(),
+            can_bitrate: CanBitrate::Kbps500,
+            can_mode: CanBusMode::ListenOnly,
+            can_selected: 0,
             ir_signal_selected: 0,
             analyzer_rssi: [-120; 7],
             analyzer_peak_idx: 4,
@@ -741,6 +751,7 @@ impl DashboardState {
                     | ActiveView::ExtGps
                     | ActiveView::Wardriving
                     | ActiveView::ExtSensors
+                    | ActiveView::ExtCan
                     | ActiveView::ScriptRunner
             ) {
                 self.draw_ext_frame(display, &layout, y).await;
@@ -809,6 +820,7 @@ impl DashboardState {
             | ActiveView::ExtGps
             | ActiveView::Wardriving
             | ActiveView::ExtSensors
+            | ActiveView::ExtCan
             | ActiveView::ScriptRunner => {}
         }
     }
@@ -828,6 +840,8 @@ impl DashboardState {
             ActiveView::Wardriving => self.draw_wardriving(display, layout, &p).await,
             #[cfg(feature = "has-grove-sensors")]
             ActiveView::ExtSensors => self.draw_ext_sensors(display, layout, &p).await,
+            #[cfg(feature = "has-grove-sensors")]
+            ActiveView::ExtCan => self.draw_ext_can(display, layout, &p).await,
             ActiveView::ScriptRunner => self.draw_script_runner(display, layout, &p).await,
             _ => {}
         }

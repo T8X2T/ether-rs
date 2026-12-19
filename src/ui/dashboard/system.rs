@@ -843,6 +843,80 @@ impl DashboardState {
         .draw(display);
     }
 
+    #[cfg(all(target_arch = "xtensa", feature = "has-grove-sensors"))]
+    pub(super) async fn draw_ext_can(
+        &self,
+        display: &mut impl DisplayPort,
+        layout: &Layout,
+        p: &DrawPalette,
+    ) {
+        let (pri, text_pri, text_sec, text_sel, text_warn, text_chg) = (
+            p.pri,
+            p.text_pri,
+            p.text_sec,
+            p.text_sel,
+            p.text_warn,
+            p.text_chg,
+        );
+        let tbl = crate::sys::staging::CAN_TABLE_STAGING.lock().await;
+        let mut hdr: String<56> = String::new();
+        let _ = write!(
+            hdr,
+            "CAN {} [{}] RX:{} E:{}/{}{}",
+            self.can_bitrate.label(),
+            self.can_mode.label(),
+            tbl.total_rx,
+            tbl.rx_errors,
+            tbl.tx_errors,
+            if tbl.bus_off { " BUSOFF" } else { "" }
+        );
+        let hdr_style = if tbl.bus_off {
+            text_warn
+        } else if self.can_mode == crate::modules::ext::can::CanBusMode::Normal {
+            text_chg
+        } else {
+            text_pri
+        };
+        let _ = Text::new(&hdr, layout.point(6, 35), hdr_style).draw(display);
+
+        let frames = tbl.as_slice();
+        if frames.is_empty() {
+            let _ = Text::new(
+                "Listening on Grove TX=43 RX=44...",
+                layout.point(8, 66),
+                text_sec,
+            )
+            .draw(display);
+        } else {
+            let rows = layout.visible_rows(52, 18, 16, true);
+            let sel = self.can_selected.min(frames.len().saturating_sub(1));
+            let start = if sel >= rows { sel + 1 - rows } else { 0 };
+            for (idx, rec) in frames.iter().enumerate().skip(start).take(rows) {
+                let y = 52 + ((idx - start) as i32) * 18;
+                let st = if idx == sel {
+                    let rect = Rectangle::new(layout.point(6, y - 12), layout.panel_size(6, 6, 16));
+                    let _ = rect.into_styled(PrimitiveStyle::with_fill(pri)).draw(display);
+                    text_sel
+                } else {
+                    text_sec
+                };
+                let mut line: String<64> = String::new();
+                crate::modules::ext::can::format_can_frame_line(rec, &mut line);
+                let mut trunc: String<50> = String::new();
+                for ch in line.as_str().chars().take(50) {
+                    let _ = trunc.push(ch);
+                }
+                let _ = Text::new(&trunc, layout.point(10, y), st).draw(display);
+            }
+        }
+        let _ = Text::new(
+            "[SEL:TX/Rate  HOLD:Mode  BACK:Exit]",
+            layout.footer_point(6, 0),
+            text_sec,
+        )
+        .draw(display);
+    }
+
     #[cfg(target_arch = "xtensa")]
     pub(super) async fn draw_script_runner(
         &self,

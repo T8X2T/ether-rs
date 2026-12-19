@@ -8,7 +8,10 @@ use crate::{
     },
     modules::{
         ble::advert::BleScanRecord,
-        ext::gps::GpsBaud,
+        ext::{
+            can::{CanBitrate, CanBusMode, CanFrameRecord},
+            gps::GpsBaud,
+        },
         ir::{protocols::IrFrame, types::IrPinMode, universal::IrUniversalCategory},
         nfc::protocols::NfcDeviceType,
         nrf24::driver::Nrf24DataRate,
@@ -284,6 +287,9 @@ pub enum ExtCommand {
     StartGps { baud: GpsBaud },
     ToggleGpsLog,
     StartSensors,
+    StartCan { bitrate: CanBitrate, mode: CanBusMode },
+    ReplayCanFrame(CanFrameRecord),
+    StopCan,
     Stop,
     Quiesce { generation: u32 },
 }
@@ -489,6 +495,7 @@ pub enum AppEvent {
         filename: String<16>,
     },
     ExtSensorsReady,
+    CanUpdated,
     ScriptUpdated,
 }
 
