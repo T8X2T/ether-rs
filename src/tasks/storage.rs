@@ -23,7 +23,8 @@ use crate::{
         flipper_fs::{
             DeviceConfig, FilePreview, FileViewerWindow, IrSignalFile, MAX_CUSTOM_MIFARE_KEYS,
             StorageError, StorageManager, SubGhzRawFile, VIEWER_WINDOW_BYTES,
-            build_preview_from_text, folder_for_path_and_name, format_ir_raw_header,
+            begin_sd_step_budget, build_preview_from_text, folder_for_path_and_name,
+            format_ir_raw_header,
             format_nfc_block, format_nfc_header, format_nfc_page, format_nfc_srix_block,
             format_sub_raw_chunk, format_sub_raw_header, parse_ir_line, parse_mifare_keys_dic,
             parse_nfc_line, parse_sub_line,
@@ -42,7 +43,7 @@ use crate::{
             TELEMETRY_SNAPSHOT, TaggedMscSdRequest, TaggedMscSdResponse, TaggedWebUiSdRequest,
             TaggedWebUiSdResponse, UI_CONFIG_READY,
             USB_COMMANDS, USB_MSC_ACTIVE, UsbCommand, WEBUI_SD_REQ, WEBUI_SD_RESP, WebUiSdRequest,
-            WebUiSdResponse, active_keymap,
+            WebUiSdResponse, active_keymap, request_wdt_feed,
         },
         staging::{
             DEVICE_CONFIG_STAGING, DIR_PAGE_STAGING, FILE_PREVIEW_STAGING, FILE_VIEWER_STAGING,
@@ -107,21 +108,37 @@ struct SdSpiBus {
     profile: SdSpiProfile,
 }
 
+const SD_STEP_GATE_TIMEOUT_MS: u64 = 300;
+const SD_STEP_BUDGET_MS: u32 = 400;
+
 async fn sd_step<T>(
     spi_bus: SdSpiBus,
     freq_khz: u32,
     f: impl FnOnce() -> Result<T, crate::storage::flipper_fs::StorageError>,
 ) -> Result<T, crate::storage::flipper_fs::StorageError> {
     let res = {
-        let _gate = SPI_TRANSACTION_GATE.lock().await;
+        let Ok(_gate) = embassy_time::with_timeout(
+            Duration::from_millis(SD_STEP_GATE_TIMEOUT_MS),
+            SPI_TRANSACTION_GATE.lock(),
+        )
+        .await
+        else {
+            request_wdt_feed();
+            yield_now().await;
+            return Err(embedded_sdmmc::Error::DeviceError(
+                embedded_sdmmc::SdCardError::Transport,
+            ));
+        };
         if set_spi_freq_khz(spi_bus.bus, freq_khz).await.is_err() {
             Err(embedded_sdmmc::Error::DeviceError(
                 embedded_sdmmc::SdCardError::Transport,
             ))
         } else {
+            let _budget = begin_sd_step_budget(SD_STEP_BUDGET_MS);
             f()
         }
     };
+    request_wdt_feed();
     yield_now().await;
     res
 }
@@ -950,6 +967,8 @@ async fn copy_or_move_entry_chunked(
     }
 
     while let Some((cur_src, cur_dst)) = scratch.work.pop() {
+        request_wdt_feed();
+        yield_now().await;
         let mut skip = 0usize;
         loop {
             scratch.children.clear();
@@ -1020,6 +1039,7 @@ async fn copy_or_move_entry_chunked(
     if is_move {
         // Delete source directories bottom-up
         while let Some((parent_path, dir_name)) = scratch.dirs_to_delete.pop() {
+            request_wdt_feed();
             sd_step(spi_bus, spi_bus.profile.data_khz, || {
                 storage.delete_entry(parent_path.as_str(), dir_name.as_str())
             })

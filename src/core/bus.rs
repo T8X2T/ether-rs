@@ -727,6 +727,14 @@ pub static LED_CONFIG_READY: Signal<CriticalSectionRawMutex, (LedColor, LedBrigh
     Signal::new();
 pub static UI_CONFIG_READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
+/// Cooperative watchdog feed request signaled by long-running tasks (e.g. SD copy/move)
+/// so `power_gauge_task` feeds `TIMG0` WDT0 immediately on the next executor poll.
+pub static WDT_FEED_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+pub fn request_wdt_feed() {
+    WDT_FEED_SIGNAL.signal(());
+}
+
 /// Borrows RMT `CH0` from `rgb_led_task` with a 200 ms timeout and race-free cancellation.
 pub async fn acquire_led_ch0() -> Option<crate::boards::board::LedTxChannel> {
     let _op = RMT_BORROW_OP_LOCK.lock().await;

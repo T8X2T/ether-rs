@@ -4,7 +4,9 @@
 use crate::{
     boards::board::PowerGaugeDevices,
     hal::{board::recover_i2c0_runtime, power::BatteryMonitor},
-    sys::bus::{BATTERY_TELEMETRY, POWER_COMMANDS, PowerCommand, TELEMETRY_SNAPSHOT},
+    sys::bus::{
+        BATTERY_TELEMETRY, POWER_COMMANDS, PowerCommand, TELEMETRY_SNAPSHOT, WDT_FEED_SIGNAL,
+    },
 };
 #[cfg(feature = "has-led")]
 use crate::{
@@ -16,7 +18,7 @@ use crate::{
     },
 };
 #[cfg(feature = "has-battery-gauge")]
-use embassy_futures::select::{Either, select};
+use embassy_futures::select::{Either3, select3};
 #[cfg(feature = "has-battery-gauge")]
 use embassy_time::{Duration, Timer};
 #[cfg(feature = "has-battery-gauge")]
@@ -53,13 +55,14 @@ pub async fn power_gauge_task(devs: PowerGaugeDevices, mut wdt: Wdt<TIMG0<'stati
 
     loop {
         wdt.feed();
-        match select(
+        match select3(
             Timer::after(Duration::from_secs(2)),
             POWER_COMMANDS.receive(),
+            WDT_FEED_SIGNAL.wait(),
         )
         .await
         {
-            Either::First(()) => match embassy_time::with_timeout(
+            Either3::First(()) => match embassy_time::with_timeout(
                 Duration::from_secs(2),
                 mon.read_telemetry(),
             )
@@ -88,7 +91,7 @@ pub async fn power_gauge_task(devs: PowerGaugeDevices, mut wdt: Wdt<TIMG0<'stati
                     }
                 }
             },
-            Either::Second(PowerCommand::SetOtg(enable)) => {
+            Either3::Second(PowerCommand::SetOtg(enable)) => {
                 if embassy_time::with_timeout(Duration::from_secs(2), mon.set_otg_boost(enable))
                     .await
                     .is_ok_and(|r| r.is_ok())
@@ -105,6 +108,9 @@ pub async fn power_gauge_task(devs: PowerGaugeDevices, mut wdt: Wdt<TIMG0<'stati
                         consecutive_i2c_errs = 0;
                     }
                 }
+            }
+            Either3::Third(()) => {
+                wdt.feed();
             }
         }
     }
