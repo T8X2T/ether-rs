@@ -363,6 +363,54 @@ pub const fn next_fallback_sd_freq_khz(current_khz: u32) -> Option<u32> {
     }
 }
 
+/// Core 1 (`APP_CPU`) thread-mode executor stack size in bytes (16-byte aligned; async tasks live
+/// in the shared Embassy arena, so 8 KiB is ample for polling frames without shrinking DRAM heap).
+pub const CORE1_STACK_BYTES: usize = 8192;
+const _: () = assert!(CORE1_STACK_BYTES.is_multiple_of(16));
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoreAffinity {
+    Core0Pro,
+    Core1App,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirmwareTask {
+    Input,
+    Rf,
+    Wifi,
+    Ble,
+    PowerGauge,
+    RgbLed,
+    Ir,
+    Nfc,
+    UsbHid,
+    Audio,
+    Ext,
+    Cli,
+    Ui,
+    Storage,
+    Script,
+}
+
+/// Returns the target ESP32-S3 core for each Main Menu firmware task.
+#[cfg(test)]
+#[inline]
+pub const fn task_core_affinity(task: FirmwareTask) -> CoreAffinity {
+    match task {
+        FirmwareTask::Ui | FirmwareTask::Storage | FirmwareTask::Script => CoreAffinity::Core1App,
+        _ => CoreAffinity::Core0Pro,
+    }
+}
+
+/// Returns active CPU core count (`2` when Core 1 is running, `1` when Core 0 fallback is active).
+#[inline]
+pub const fn active_core_count(app_core_running: bool) -> u8 {
+    if app_core_running { 2 } else { 1 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -642,5 +690,41 @@ mod tests {
         assert_eq!(next_fallback_sd_freq_khz(20_000), Some(16_000));
         assert_eq!(next_fallback_sd_freq_khz(16_000), None);
         assert_eq!(next_fallback_sd_freq_khz(12_000), None);
+    }
+
+    #[test]
+    fn dual_core_affinity_and_active_core_count() {
+        assert_eq!(CORE1_STACK_BYTES % 16, 0);
+        assert_eq!(active_core_count(false), 1);
+        assert_eq!(active_core_count(true), 2);
+
+        // UI, Storage, and Script run on Core 1 (APP_CPU)
+        assert_eq!(task_core_affinity(FirmwareTask::Ui), CoreAffinity::Core1App);
+        assert_eq!(
+            task_core_affinity(FirmwareTask::Storage),
+            CoreAffinity::Core1App
+        );
+        assert_eq!(
+            task_core_affinity(FirmwareTask::Script),
+            CoreAffinity::Core1App
+        );
+
+        // Radio, Priority-2 input/RF, WDT0 power gauge, and peripherals stay on Core 0 (PRO_CPU)
+        for task in [
+            FirmwareTask::Input,
+            FirmwareTask::Rf,
+            FirmwareTask::Wifi,
+            FirmwareTask::Ble,
+            FirmwareTask::PowerGauge,
+            FirmwareTask::RgbLed,
+            FirmwareTask::Ir,
+            FirmwareTask::Nfc,
+            FirmwareTask::UsbHid,
+            FirmwareTask::Audio,
+            FirmwareTask::Ext,
+            FirmwareTask::Cli,
+        ] {
+            assert_eq!(task_core_affinity(task), CoreAffinity::Core0Pro);
+        }
     }
 }

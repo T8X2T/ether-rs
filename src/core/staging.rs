@@ -21,6 +21,7 @@ use crate::{
         flipper_fs::{DeviceConfig, FilePreview, FileViewerWindow, MAX_CUSTOM_MIFARE_KEYS},
         sd_browser::DirPage,
     },
+    sys::bus_logic::CORE1_STACK_BYTES,
     ui::dashboard::DashboardState,
 };
 use core::ops::{Deref, DerefMut};
@@ -28,7 +29,8 @@ use embassy_sync::{
     blocking_mutex::raw::CriticalSectionRawMutex,
     mutex::{Mutex, MutexGuard},
 };
-use esp_hal_embassy::InterruptExecutor;
+use esp_hal::system::Stack;
+use esp_hal_embassy::{Executor, InterruptExecutor};
 #[cfg(any(feature = "has-wifi", feature = "has-ble"))]
 use esp_wifi::EspWifiController;
 use heapless::Vec;
@@ -229,7 +231,22 @@ impl<const N: usize> ByteScratchSlot<N> {
     }
 }
 
+/// Initializes the Core 1 (`APP_CPU`) `Stack<CORE1_STACK_BYTES>` directly in `.bss`
+/// without creating an 8 KiB stack temporary on Core 0.
+#[allow(clippy::mut_from_ref)]
+pub fn init_app_core_stack(
+    cell: &'static StaticCell<Stack<CORE1_STACK_BYTES>>,
+) -> &'static mut Stack<CORE1_STACK_BYTES> {
+    let slot = cell.uninit();
+    // SAFETY: `Stack<N>` is a transparent wrapper around `MaybeUninit<[u8; N]>` with 16-byte
+    // alignment, so uninitialized bytes are valid and `StaticCell::uninit()` guarantees one-time
+    // exclusive mutable access.
+    unsafe { slot.assume_init_mut() }
+}
+
 pub static HP_EXECUTOR: StaticCell<InterruptExecutor<0>> = StaticCell::new();
+pub static APP_CORE_EXECUTOR: StaticCell<Executor> = StaticCell::new();
+pub static APP_CORE_STACK: StaticCell<Stack<CORE1_STACK_BYTES>> = StaticCell::new();
 #[cfg(any(feature = "has-wifi", feature = "has-ble"))]
 pub static ESP_WIFI_CTRL: StaticCell<EspWifiController<'static>> = StaticCell::new();
 pub static DISPLAY_STRIP_BUF: StaticCell<[u8; DISPLAY_STRIP_BUF_BYTES]> = StaticCell::new();

@@ -745,6 +745,9 @@ pub async fn webui_sd_rpc_read(req: WebUiSdRequest, out: &mut [u8]) -> Option<(u
 pub static TELEMETRY_SNAPSHOT: Mutex<CriticalSectionRawMutex, DeviceTelemetrySnapshot> =
     Mutex::new(DeviceTelemetrySnapshot::new());
 
+/// Set to `true` once Core 1 (`APP_CPU`) starts its Embassy executor for UI/Storage/Script tasks.
+pub static APP_CORE_RUNNING: AtomicBool = AtomicBool::new(false);
+
 const SOC_TEMP_UNAVAILABLE: i16 = i16::MIN;
 static SOC_TEMP_C_X10: AtomicI16 = AtomicI16::new(SOC_TEMP_UNAVAILABLE);
 

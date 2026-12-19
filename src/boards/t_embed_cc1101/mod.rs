@@ -83,7 +83,8 @@ mod xtensa_impl {
             timer::{self as ledc_timer, TimerIFace as _},
         },
         peripherals::{
-            BT, DMA_CH0, DMA_CH1, GPIO0, GPIO1, GPIO2, GPIO3, GPIO4, GPIO5, GPIO6, GPIO7, GPIO8,
+            BT, CPU_CTRL, DMA_CH0, DMA_CH1, GPIO0, GPIO1, GPIO2, GPIO3, GPIO4, GPIO5, GPIO6, GPIO7,
+            GPIO8,
             GPIO9, GPIO10, GPIO11, GPIO12, GPIO13, GPIO14, GPIO15, GPIO16, GPIO17, GPIO18, GPIO19,
             GPIO20, GPIO21, GPIO38, GPIO39, GPIO40, GPIO41, GPIO42, GPIO43, GPIO44, GPIO45, GPIO46,
             GPIO47, GPIO48, I2C0, I2S0, LEDC, LPWR, PCNT, PSRAM, Peripherals, RMT, RNG, SENS, SPI2,
@@ -413,6 +414,7 @@ mod xtensa_impl {
         pub psram: PSRAM<'static>,
         pub lpwr: LPWR<'static>,
         pub sens: SENS<'static>,
+        pub cpu_ctrl: CPU_CTRL<'static>,
     }
 
     pub fn init(peripherals: Peripherals) -> BoardStartup {
@@ -469,6 +471,7 @@ mod xtensa_impl {
             PSRAM,
             LPWR,
             SENS,
+            CPU_CTRL,
             ..
         } = peripherals;
 
@@ -527,6 +530,7 @@ mod xtensa_impl {
             psram: PSRAM,
             lpwr: LPWR,
             sens: SENS,
+            cpu_ctrl: CPU_CTRL,
         }
     }
 

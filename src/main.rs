@@ -35,24 +35,31 @@ use {
         boards::board::{BOARD_INFO, BoardStartup, init as init_board, initialize_board},
         modules::script::vm::ScriptVm,
         sys::{
-            bus::SLEEP_READY,
+            bus::{APP_CORE_RUNNING, SLEEP_READY},
             power_ctl::enter_deep_sleep_rtc,
             staging::{
-                DASHBOARD_STATE, DISPLAY_STRIP_BUF, HP_EXECUTOR, SCRIPT_VM_STAGING,
+                APP_CORE_EXECUTOR, APP_CORE_STACK, DASHBOARD_STATE, DISPLAY_STRIP_BUF,
+                HP_EXECUTOR, SCRIPT_VM_STAGING, init_app_core_stack,
             },
         },
         tasks::{cli::cli_task, input::input_task, script::script_task, system, ui::ui_task},
         ui::dashboard::DashboardState,
     },
+    core::{
+        cell::RefCell,
+        sync::atomic::Ordering,
+    },
     embassy_executor::Spawner,
+    embassy_sync::blocking_mutex::{Mutex as BlockingMutex, raw::CriticalSectionRawMutex},
     embassy_time::{Duration, Timer},
     esp_backtrace as _,
     esp_hal::{
         clock::CpuClock,
         interrupt::{Priority, software::SoftwareInterruptControl},
+        system::CpuControl,
         timer::timg::TimerGroup,
     },
-    esp_hal_embassy::InterruptExecutor,
+    esp_hal_embassy::{Executor, InterruptExecutor},
     esp_println::println,
 };
 
@@ -130,6 +137,44 @@ use esp_wifi::EspWifiController;
 esp_bootloader_esp_idf::esp_app_desc!();
 
 #[cfg(all(target_arch = "xtensa", has_board_feature))]
+struct Core1Tasks {
+    display: crate::boards::board::DisplayDevice,
+    strip_buf: &'static mut [u8],
+    dash_state: &'static mut DashboardState,
+    #[cfg(feature = "has-sd")]
+    sdcard: crate::boards::board::SdCardDevice,
+    script_vm: &'static mut ScriptVm,
+}
+
+// SAFETY: `Core1Tasks` is transferred once at boot into Core 1 (or recovered on Core 0 if
+// `start_app_core` fails). `DisplayDevice` and `SdCardDevice` hold `&'static SharedSpiBus`
+// (`Mutex<CriticalSectionRawMutex, SpiDmaBus<'static, Async>>`), where `esp_hal::Async` is
+// `!Send` only due to `PhantomData<*const ()>`; all SPI2 access is strictly serialized across
+// cores by `SPI_TRANSACTION_GATE` and `SPI_BUS` (`CriticalSectionRawMutex` hardware spinlock),
+// and all other pins/buffers are exclusively owned by Core 1 tasks.
+#[cfg(all(target_arch = "xtensa", has_board_feature))]
+unsafe impl Send for Core1Tasks {}
+
+#[cfg(all(target_arch = "xtensa", has_board_feature))]
+static CORE1_HANDOFF: BlockingMutex<CriticalSectionRawMutex, RefCell<Option<Core1Tasks>>> =
+    BlockingMutex::new(RefCell::new(None));
+
+#[cfg(all(target_arch = "xtensa", has_board_feature))]
+fn spawn_core1_tasks(spawner: Spawner, tasks: Core1Tasks) {
+    #[cfg(feature = "has-sd")]
+    if let Err(e) = spawner.spawn(storage_task(tasks.sdcard)) {
+        println!("[boot] spawn storage_task failed: {:?}", e);
+    }
+    if let Err(e) = spawner.spawn(script_task(tasks.script_vm)) {
+        println!("[boot] spawn script_task failed: {:?}", e);
+    }
+    if let Err(e) = spawner.spawn(ui_task(tasks.display, tasks.strip_buf, tasks.dash_state)) {
+        println!("[boot] spawn ui_task failed: {:?}", e);
+        esp_hal::system::software_reset();
+    }
+}
+
+#[cfg(all(target_arch = "xtensa", has_board_feature))]
 #[esp_hal_embassy::main]
 async fn main(spawner: Spawner) {
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
@@ -152,6 +197,7 @@ async fn main(spawner: Spawner) {
         psram,
         lpwr,
         sens,
+        cpu_ctrl,
         ..
     } = startup;
 
@@ -294,10 +340,6 @@ async fn main(spawner: Spawner) {
     if let Err(e) = spawner.spawn(system::rgb_led_task(rgb_led_pin, shared_tx)) {
         println!("[boot] spawn rgb_led_task failed: {:?}", e);
     }
-    #[cfg(feature = "has-sd")]
-    if let Err(e) = spawner.spawn(storage_task(board.sdcard)) {
-        println!("[boot] spawn storage_task failed: {:?}", e);
-    }
     #[cfg(feature = "has-ir")]
     if let Err(e) = spawner.spawn(ir_task(ir_txrx)) {
         println!("[boot] spawn ir_task failed: {:?}", e);
@@ -330,9 +372,6 @@ async fn main(spawner: Spawner) {
     if let Err(e) = spawner.spawn(ext_task(board.ext)) {
         println!("[boot] spawn ext_task failed: {:?}", e);
     }
-    if let Err(e) = spawner.spawn(script_task(SCRIPT_VM_STAGING.init(ScriptVm::new()))) {
-        println!("[boot] spawn script_task failed: {:?}", e);
-    }
     if usb_cfg.serial_cli_enabled {
         // SAFETY: `USB_DEVICE` (USB-Serial/JTAG) is not moved into `BoardStartup` and is owned
         // exclusively by `cli_task` for the lifetime of Main Menu mode.
@@ -342,14 +381,51 @@ async fn main(spawner: Spawner) {
         }
     }
 
+    // Offload UI, Storage, and Script tasks to Core 1 (APP_CPU) with Core 0 fallback.
     let strip_buf = crate::sys::staging::init_zeroed_array(&DISPLAY_STRIP_BUF);
     let dash_state = DASHBOARD_STATE.init(DashboardState::new());
-    if let Err(e) = spawner.spawn(ui_task(board.display, strip_buf, dash_state)) {
-        println!("[boot] spawn ui_task failed: {:?}", e);
-        esp_hal::system::software_reset();
-    }
+    let script_vm = SCRIPT_VM_STAGING.init(ScriptVm::new());
+    CORE1_HANDOFF.lock(|cell| {
+        *cell.borrow_mut() = Some(Core1Tasks {
+            display: board.display,
+            strip_buf,
+            dash_state,
+            #[cfg(feature = "has-sd")]
+            sdcard: board.sdcard,
+            script_vm,
+        });
+    });
+
+    let mut cpu_control = CpuControl::new(cpu_ctrl);
+    let app_core_stack = init_app_core_stack(&APP_CORE_STACK);
+    let app_core_guard = match cpu_control.start_app_core(app_core_stack, || {
+        APP_CORE_RUNNING.store(true, Ordering::Release);
+        let exec = APP_CORE_EXECUTOR.init(Executor::new());
+        exec.run(|core1_spawner| {
+            if let Some(tasks) = CORE1_HANDOFF.lock(|cell| cell.borrow_mut().take()) {
+                spawn_core1_tasks(core1_spawner, tasks);
+            }
+        });
+    }) {
+        Ok(guard) => {
+            println!("[boot] Core 1 (APP_CPU) started: ui, storage, script");
+            Some(guard)
+        }
+        Err(e) => {
+            println!(
+                "[boot] Core 1 start failed ({:?}); falling back to Core 0",
+                e
+            );
+            if let Some(tasks) = CORE1_HANDOFF.lock(|cell| cell.borrow_mut().take()) {
+                spawn_core1_tasks(spawner, tasks);
+            }
+            None
+        }
+    };
 
     SLEEP_READY.wait().await;
+    drop(app_core_guard);
+    APP_CORE_RUNNING.store(false, Ordering::Release);
     #[cfg(feature = "has-power-hold")]
     keep_power.power_off();
     #[cfg(feature = "has-power-hold")]
