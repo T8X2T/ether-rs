@@ -110,6 +110,117 @@ impl DisplayBrightness {
     }
 }
 
+/// Scalar 2-byte RGB565 fill over complete pixel pairs (`[hi, lo]`).
+#[inline]
+fn fill_rgb565_scalar(dst: &mut [u8], hi: u8, lo: u8) {
+    for px in dst.chunks_exact_mut(2) {
+        px[0] = hi;
+        px[1] = lo;
+    }
+}
+
+/// Fast 16-byte aligned middle-span fill: writes `blocks * 16` bytes (`blocks * 8` RGB565 pixels)
+/// starting at `ptr`.
+///
+/// # Safety
+/// - `ptr` must be 16-byte aligned and valid for writes of `blocks * 16` bytes.
+/// - `blocks` must be `> 0`.
+/// - The memory range `[ptr, ptr + blocks * 16)` must not alias any other live reference.
+#[cfg(target_arch = "xtensa")]
+#[inline]
+unsafe fn fill_rgb565_aligned16_blocks(ptr: *mut u8, blocks: usize, hi: u8, lo: u8) {
+    // Little-endian Xtensa LX7: `[hi, lo, hi, lo]` in memory corresponds to `from_le_bytes`.
+    let word: u32 = u32::from_le_bytes([hi, lo, hi, lo]);
+    // SAFETY:
+    // - Caller guarantees `ptr` is 16-byte aligned, exclusively owned, and valid for `blocks * 16`
+    //   bytes with `blocks > 0`.
+    // - Bit 3 (`0x08`) of `CPENABLE` enables ESP32-S3 Coprocessor 3 (PIE / `cop_ai`), preserved
+    //   across interrupts by `xtensa-lx-rt`.
+    // - `ee.movi.32.q` broadcasts `word` across all four 32-bit lanes of `q0`, and each
+    //   `ee.vst.128.ip q0, {ptr}, 16` writes 16 bytes and advances `ptr` by 16.
+    // - Only `q0` (PIE scratch, unused by Rust/LLVM codegen and ISRs) plus declared `inout(reg)`
+    //   operands `{ptr}`, `{blocks}`, `{tmp}`, `{tmp2}` are modified.
+    unsafe {
+        core::arch::asm!(
+            "rsr.cpenable {tmp}",
+            "movi.n {tmp2}, 8",
+            "or {tmp}, {tmp}, {tmp2}",
+            "wsr.cpenable {tmp}",
+            "rsync",
+            "ee.movi.32.q q0, {word}, 0",
+            "ee.movi.32.q q0, {word}, 1",
+            "ee.movi.32.q q0, {word}, 2",
+            "ee.movi.32.q q0, {word}, 3",
+            "2:",
+            "ee.vst.128.ip q0, {ptr}, 16",
+            "addi {blocks}, {blocks}, -1",
+            "bnez {blocks}, 2b",
+            ptr = inout(reg) ptr => _,
+            blocks = inout(reg) blocks => _,
+            word = in(reg) word,
+            tmp = out(reg) _,
+            tmp2 = out(reg) _,
+            options(nostack),
+        );
+    }
+}
+
+/// Portable 64-bit word-fill for 16-byte aligned spans on non-Xtensa targets (host tests).
+///
+/// # Safety
+/// - `ptr` must be 16-byte aligned (therefore 8-byte aligned) and valid for writes of `blocks * 16`
+///   bytes with `blocks > 0`.
+/// - The memory range must not alias any other live reference.
+#[cfg(not(target_arch = "xtensa"))]
+#[inline]
+unsafe fn fill_rgb565_aligned16_blocks(ptr: *mut u8, blocks: usize, hi: u8, lo: u8) {
+    let word64 = u64::from_ne_bytes([hi, lo, hi, lo, hi, lo, hi, lo]);
+    let mut dst64 = ptr.cast::<u64>();
+    for _ in 0..blocks {
+        // SAFETY: `ptr` is 16-byte aligned and valid for `blocks * 2` `u64` writes.
+        unsafe {
+            dst64.write(word64);
+            dst64.add(1).write(word64);
+            dst64 = dst64.add(2);
+        }
+    }
+}
+
+/// Fills complete big-endian RGB565 pixel pairs (`[hi, lo]`) across `dst`.
+///
+/// Splits `dst` into an unaligned head (`< 16` B), a 16-byte aligned middle span accelerated
+/// with ESP32-S3 PIE 128-bit stores (`ee.vst.128.ip`, 8 pixels/instruction) on Xtensa, and a
+/// trailing tail (`< 16` B). Odd-aligned pointers or odd trailing bytes are handled safely.
+pub fn fill_rgb565_slice(dst: &mut [u8], hi: u8, lo: u8) {
+    let even_len = dst.len() & !1;
+    if even_len == 0 {
+        return;
+    }
+    let slice = &mut dst[..even_len];
+    let align_off = slice.as_mut_ptr().align_offset(16);
+    if align_off >= even_len || (align_off & 1) != 0 {
+        fill_rgb565_scalar(slice, hi, lo);
+        return;
+    }
+
+    let (head, rest) = slice.split_at_mut(align_off);
+    fill_rgb565_scalar(head, hi, lo);
+
+    let mid_bytes = rest.len() & !15;
+    let blocks = mid_bytes / 16;
+    if blocks > 0 {
+        let (mid, tail) = rest.split_at_mut(mid_bytes);
+        // SAFETY: `mid.as_mut_ptr()` was advanced by `align_offset(16)` so it is 16-byte aligned,
+        // `mid.len() == blocks * 16` with `blocks > 0`, and `&mut [u8]` guarantees exclusive access.
+        unsafe {
+            fill_rgb565_aligned16_blocks(mid.as_mut_ptr(), blocks, hi, lo);
+        }
+        fill_rgb565_scalar(tail, hi, lo);
+    } else {
+        fill_rgb565_scalar(rest, hi, lo);
+    }
+}
+
 pub struct StripCanvas {
     y: u16,
     buffer: &'static mut [u8],
@@ -122,20 +233,8 @@ impl StripCanvas {
 
     pub fn begin_strip(&mut self, y: u16, bg: Rgb565) {
         self.y = y;
-        let raw_u16 = RawU16::from(bg).into_inner();
-        if raw_u16 == 0 {
-            self.buffer.fill(0);
-        } else {
-            let raw = raw_u16.to_be_bytes();
-            if raw[0] == raw[1] {
-                self.buffer.fill(raw[0]);
-            } else {
-                for px in self.buffer.chunks_exact_mut(2) {
-                    px[0] = raw[0];
-                    px[1] = raw[1];
-                }
-            }
-        }
+        let [hi, lo] = RawU16::from(bg).into_inner().to_be_bytes();
+        fill_rgb565_slice(self.buffer, hi, lo);
     }
 
     pub fn y(&self) -> u16 {
@@ -192,21 +291,14 @@ impl DrawTarget for StripCanvas {
         if x0 >= x1 || y0 >= y1 {
             return Ok(());
         }
-        let raw = RawU16::from(color).into_inner().to_be_bytes();
+        let [hi, lo] = RawU16::from(color).into_inner().to_be_bytes();
         let stride = SCREEN_WIDTH as usize * 2;
         let col_start = x0 as usize * 2;
         let col_end = x1 as usize * 2;
         for py in y0..y1 {
             let row_off = (py - y_min) as usize * stride;
             let row_slice = &mut self.buffer[row_off + col_start..row_off + col_end];
-            if raw[0] == raw[1] {
-                row_slice.fill(raw[0]);
-            } else {
-                for px in row_slice.chunks_exact_mut(2) {
-                    px[0] = raw[0];
-                    px[1] = raw[1];
-                }
-            }
+            fill_rgb565_slice(row_slice, hi, lo);
         }
         Ok(())
     }
@@ -234,6 +326,60 @@ pub trait DisplayPort:
 mod tests {
     use super::*;
     use embedded_graphics_core::geometry::Point;
+
+    #[test]
+    fn fill_rgb565_slice_matches_reference_across_lengths_and_alignments() {
+        #[repr(C, align(16))]
+        struct AlignedBacking([u8; 256]);
+
+        const SENTINEL: u8 = 0x5A;
+        let lengths = [0usize, 2, 4, 14, 16, 18, 30, 32, 34, 64, 128];
+        let offsets = [0usize, 2, 4, 6, 8, 10, 12, 14];
+        let colors = [(0x00u8, 0x00u8), (0xFF, 0xFF), (0xF8, 0x00), (0x12, 0x34)];
+
+        for &(hi, lo) in &colors {
+            for &off in &offsets {
+                for &len in &lengths {
+                    let mut actual = AlignedBacking([SENTINEL; 256]);
+                    let mut expected = AlignedBacking([SENTINEL; 256]);
+
+                    fill_rgb565_slice(&mut actual.0[off..off + len], hi, lo);
+                    for px in expected.0[off..off + len].chunks_exact_mut(2) {
+                        px[0] = hi;
+                        px[1] = lo;
+                    }
+                    assert_eq!(
+                        actual.0, expected.0,
+                        "mismatch for color=({hi:#04x},{lo:#04x}) off={off} len={len}"
+                    );
+                }
+            }
+        }
+
+        // Odd-aligned start and odd length: fills complete pairs and leaves trailing byte untouched.
+        let mut odd_buf = AlignedBacking([SENTINEL; 256]);
+        fill_rgb565_slice(&mut odd_buf.0[1..36], 0xAB, 0xCD);
+        assert_eq!(odd_buf.0[0], SENTINEL);
+        for i in (1..35).step_by(2) {
+            assert_eq!(odd_buf.0[i], 0xAB);
+            assert_eq!(odd_buf.0[i + 1], 0xCD);
+        }
+        assert_eq!(odd_buf.0[35], SENTINEL);
+    }
+
+    #[test]
+    fn strip_canvas_begin_strip_fills_entire_buffer_with_rgb565() {
+        let buf = Box::leak(Box::new([0u8; SCREEN_WIDTH as usize * STRIP_HEIGHT as usize * 2]));
+        let mut canvas = StripCanvas::new(buf);
+        let bg = Rgb565::new(5, 21, 19);
+        let bg_bytes = RawU16::from(bg).into_inner().to_be_bytes();
+
+        canvas.begin_strip(40, bg);
+        assert_eq!(canvas.y(), 40);
+        for px in canvas.bytes().chunks_exact(2) {
+            assert_eq!(px, &bg_bytes);
+        }
+    }
 
     #[test]
     fn strip_canvas_fill_solid_clips_to_active_strip() {

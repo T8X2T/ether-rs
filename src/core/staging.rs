@@ -92,6 +92,24 @@ impl<T: 'static> StagingSlot<T> {
     }
 }
 
+/// 16-byte aligned `.bss` byte buffer (suitable for ESP32-S3 PIE 128-bit `ee.vst.128.ip` stores).
+#[repr(C, align(16))]
+pub struct AlignedBytes<const N: usize>(pub [u8; N]);
+
+/// Initializes a `StaticCell<AlignedBytes<N>>` directly in `.bss` with zeroes (no stack temporary).
+#[allow(clippy::mut_from_ref)]
+pub fn init_zeroed_aligned_array<const N: usize>(
+    cell: &'static StaticCell<AlignedBytes<N>>,
+) -> &'static mut [u8; N] {
+    let slot = cell.uninit();
+    // SAFETY: `StaticCell::uninit()` enforces one-time exclusive initialization via an atomic
+    // flag, and all-zero bytes are a valid bit pattern for `AlignedBytes<N>`.
+    unsafe {
+        core::ptr::write_bytes(slot.as_mut_ptr(), 0, 1);
+        &mut slot.assume_init_mut().0
+    }
+}
+
 /// Initializes a `StaticCell<[u8; N]>` directly in `.bss` with zeroes (no stack temporary).
 #[allow(clippy::mut_from_ref)]
 pub fn init_zeroed_array<const N: usize>(cell: &'static StaticCell<[u8; N]>) -> &'static mut [u8; N] {
@@ -249,7 +267,7 @@ pub static APP_CORE_EXECUTOR: StaticCell<Executor> = StaticCell::new();
 pub static APP_CORE_STACK: StaticCell<Stack<CORE1_STACK_BYTES>> = StaticCell::new();
 #[cfg(any(feature = "has-wifi", feature = "has-ble"))]
 pub static ESP_WIFI_CTRL: StaticCell<EspWifiController<'static>> = StaticCell::new();
-pub static DISPLAY_STRIP_BUF: StaticCell<[u8; DISPLAY_STRIP_BUF_BYTES]> = StaticCell::new();
+pub static DISPLAY_STRIP_BUF: StaticCell<AlignedBytes<DISPLAY_STRIP_BUF_BYTES>> = StaticCell::new();
 pub static DASHBOARD_STATE: StaticCell<DashboardState> = StaticCell::new();
 
 pub static DIR_PAGE_STAGING: StagingSlot<DirPage> = StagingSlot::new();

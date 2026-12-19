@@ -1,5 +1,6 @@
 #![cfg_attr(not(test), no_std)]
 #![cfg_attr(not(test), no_main)]
+#![cfg_attr(target_arch = "xtensa", feature(asm_experimental_arch))]
 
 #[cfg(all(target_arch = "xtensa", has_board_feature))]
 extern crate alloc;
@@ -222,7 +223,7 @@ async fn main(spawner: Spawner) {
     );
     #[cfg(all(feature = "has-usb", feature = "has-sd"))]
     if crate::sys::usb_config::should_enter_dedicated_msc(usb_cfg, skip_msc) {
-        let strip_buf = crate::sys::staging::init_zeroed_array(&DISPLAY_STRIP_BUF);
+        let strip_buf = crate::sys::staging::init_zeroed_aligned_array(&DISPLAY_STRIP_BUF);
         if let Err(e) = spawner.spawn(dedicated_usb_storage_task(
             board.display,
             strip_buf,
@@ -382,7 +383,7 @@ async fn main(spawner: Spawner) {
     }
 
     // Offload UI, Storage, and Script tasks to Core 1 (APP_CPU) with Core 0 fallback.
-    let strip_buf = crate::sys::staging::init_zeroed_array(&DISPLAY_STRIP_BUF);
+    let strip_buf = crate::sys::staging::init_zeroed_aligned_array(&DISPLAY_STRIP_BUF);
     let dash_state = DASHBOARD_STATE.init(DashboardState::new());
     let script_vm = SCRIPT_VM_STAGING.init(ScriptVm::new());
     CORE1_HANDOFF.lock(|cell| {
