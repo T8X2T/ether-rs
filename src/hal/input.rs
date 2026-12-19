@@ -258,13 +258,15 @@ impl PcntDetentTracker {
         let delta = raw_count.wrapping_sub(self.last_raw) as i32;
         self.last_raw = raw_count;
 
-        if delta == 0 {
+        if sel_locked {
+            self.accum = 0;
+            if delta != 0 {
+                self.last_edge_ms = now_ms;
+            }
             return None;
         }
 
-        if sel_locked {
-            self.accum = 0;
-            self.last_edge_ms = now_ms;
+        if delta == 0 {
             return None;
         }
 
@@ -464,5 +466,11 @@ mod tests {
         // Once sel_locked clears, no stale burst fires; next full detent starts fresh from 4
         assert_eq!(tracker.update(5, 250, false), None);
         assert_eq!(tracker.update(6, 255, false), Some(InputEvent::Down));
+
+        // Partial sub-detent (+1) followed by sel_locked with delta == 0 flushes partial accum
+        assert_eq!(tracker.update(7, 300, false), None);
+        assert_eq!(tracker.update(7, 305, true), None);
+        assert_eq!(tracker.update(8, 310, false), None); // +1 after flush -> still sub-detent
+        assert_eq!(tracker.update(9, 315, false), Some(InputEvent::Down));
     }
 }

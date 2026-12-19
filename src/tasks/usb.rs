@@ -254,6 +254,17 @@ pub async fn dedicated_usb_storage_task(
                     elapsed_ms = t0.elapsed().as_millis();
                     match read_err {
                         None => {
+                            if let Some(next_khz) =
+                                crate::sys::bus_logic::should_step_down_sd_freq(
+                                    true,
+                                    mbr_ok,
+                                    candidate_khz,
+                                )
+                            {
+                                let _ = write!(err_detail, "MbrMismatch");
+                                candidate_khz = next_khz;
+                                continue;
+                            }
                             sd_ok = true;
                             let _ = write!(err_detail, "none");
                             let _ = write!(

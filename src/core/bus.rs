@@ -509,6 +509,7 @@ pub static EXT_COMMANDS: Channel<CriticalSectionRawMutex, ExtCommand, 4> = Chann
 pub static SCRIPT_COMMANDS: Channel<CriticalSectionRawMutex, ScriptCommand, 4> = Channel::new();
 pub static SCRIPT_INPUT: Channel<CriticalSectionRawMutex, ScriptInput, 4> = Channel::new();
 pub static SCRIPT_CANCEL_EPOCH: AtomicU32 = AtomicU32::new(0);
+pub static SCRIPT_RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// Arbitrates board-provided alternate pins shared by IR, nRF24, GPS, and sensors.
 pub static GROVE_PINS_LOCK: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());

@@ -28,7 +28,7 @@ use crate::{
             APP_EVENTS, AUDIO_COMMANDS, AppEvent, AudioCommand, DUCKY_ABORT, DUCKY_STREAM,
             DuckyStreamMsg, IR_COMMANDS, IrCommand, LED_COMMANDS, LedCommand, NFC_COMMANDS,
             NfcCommand, RF_COMMANDS, RfCommand, SCRIPT_CANCEL_EPOCH, SCRIPT_COMMANDS, SCRIPT_INPUT,
-            ScriptCommand, USB_COMMANDS, UsbCommand, WIFI_COMMANDS, WebUiSdRequest,
+            SCRIPT_RUNNING, ScriptCommand, USB_COMMANDS, UsbCommand, WIFI_COMMANDS, WebUiSdRequest,
             WebUiSdResponse, WifiCommand, active_keymap, webui_sd_rpc_read, webui_sd_rpc_write,
         },
         staging::{NFC_SAVE_STAGING, SCRIPT_CANVAS_STAGING, SCRIPT_SOURCE_STAGING},
@@ -470,6 +470,14 @@ async fn run_loaded_script(vm: &mut ScriptVm, src_buf: &ScriptSourceBuf, cancel_
     if SCRIPT_CANCEL_EPOCH.load(Ordering::Acquire) != cancel_epoch {
         return;
     }
+    struct ScriptRunningGuard;
+    impl Drop for ScriptRunningGuard {
+        fn drop(&mut self) {
+            SCRIPT_RUNNING.store(false, Ordering::Release);
+        }
+    }
+    SCRIPT_RUNNING.store(true, Ordering::Release);
+    let _running_guard = ScriptRunningGuard;
     while SCRIPT_INPUT.try_receive().is_ok() {}
 
     {

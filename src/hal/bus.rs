@@ -161,7 +161,7 @@ fn apply_spi2_din_timing(khz: u32) {
 
 pub fn init_spi_freq_cache(khz: u32) {
     apply_spi2_din_timing(khz);
-    CURRENT_SPI_KHZ.store(khz, Ordering::Relaxed);
+    CURRENT_SPI_KHZ.store(khz, Ordering::Release);
 }
 
 /// Reconfigure the shared SPI2 clock while the caller holds `SPI_TRANSACTION_GATE`.
@@ -170,7 +170,7 @@ pub async fn set_spi_freq_khz(
     bus_mutex: &'static SharedSpiBus,
     khz: u32,
 ) -> Result<(), SpiConfigError> {
-    if CURRENT_SPI_KHZ.load(Ordering::Relaxed) == khz {
+    if CURRENT_SPI_KHZ.load(Ordering::Acquire) == khz {
         return Ok(());
     }
     let mut bus = bus_mutex.lock().await;
@@ -179,7 +179,7 @@ pub async fn set_spi_freq_khz(
         .with_mode(SpiMode::_0);
     bus.apply_config(&cfg)?;
     apply_spi2_din_timing(khz);
-    CURRENT_SPI_KHZ.store(khz, Ordering::Relaxed);
+    CURRENT_SPI_KHZ.store(khz, Ordering::Release);
     Ok(())
 }
 

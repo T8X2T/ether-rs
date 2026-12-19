@@ -424,6 +424,9 @@ async fn main(spawner: Spawner) {
     };
 
     SLEEP_READY.wait().await;
+    // Allow Core 1's executor to finish returning `ui_task` to `Pending` and enter WFI
+    // with no critical-section spinlocks held before stalling APP_CPU.
+    Timer::after(Duration::from_millis(20)).await;
     drop(app_core_guard);
     APP_CORE_RUNNING.store(false, Ordering::Release);
     #[cfg(feature = "has-power-hold")]

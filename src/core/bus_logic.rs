@@ -363,6 +363,19 @@ pub const fn next_fallback_sd_freq_khz(current_khz: u32) -> Option<u32> {
     }
 }
 
+/// Decides whether Dedicated USB MSC should step down to a slower SD clock after a self-test pass.
+/// Steps down on any read failure, or on an invalid MBR signature (`!mbr_ok`) while a slower
+/// fallback frequency remains (catching MISO bit-shift corruption at 24/20 MHz while still allowing
+/// genuinely unformatted cards to mount at the 16 MHz floor).
+#[inline]
+pub const fn should_step_down_sd_freq(read_ok: bool, mbr_ok: bool, current_khz: u32) -> Option<u32> {
+    if read_ok && mbr_ok {
+        None
+    } else {
+        next_fallback_sd_freq_khz(current_khz)
+    }
+}
+
 /// Core 1 (`APP_CPU`) thread-mode executor stack size in bytes (16-byte aligned; async tasks live
 /// in the shared Embassy arena, so 8 KiB is ample for polling frames without shrinking DRAM heap).
 pub const CORE1_STACK_BYTES: usize = 8192;
@@ -690,6 +703,15 @@ mod tests {
         assert_eq!(next_fallback_sd_freq_khz(20_000), Some(16_000));
         assert_eq!(next_fallback_sd_freq_khz(16_000), None);
         assert_eq!(next_fallback_sd_freq_khz(12_000), None);
+
+        // Self-test step-down policy: healthy MBR stays at 24 MHz; invalid MBR steps down to 20->16 MHz,
+        // then accepts genuinely unformatted cards at the 16 MHz floor.
+        assert_eq!(should_step_down_sd_freq(true, true, 24_000), None);
+        assert_eq!(should_step_down_sd_freq(true, false, 24_000), Some(20_000));
+        assert_eq!(should_step_down_sd_freq(true, false, 20_000), Some(16_000));
+        assert_eq!(should_step_down_sd_freq(true, false, 16_000), None);
+        assert_eq!(should_step_down_sd_freq(false, false, 24_000), Some(20_000));
+        assert_eq!(should_step_down_sd_freq(false, false, 16_000), None);
     }
 
     #[test]

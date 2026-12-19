@@ -33,7 +33,8 @@ use crate::{
             IR_TELEMETRY, IrCommand, LED_COMMANDS, LedCommand, MSC_SD_RPC_GATE, NFC_COMMANDS,
             NFC_SLEEP_DONE, NRF24_COMMANDS, NfcCommand, Nrf24Command, POWER_COMMANDS, PowerCommand,
             RF_COMMANDS, RF_SLEEP_DONE, RF_TELEMETRY, RfCommand, RfTelemetry, SCRIPT_CANCEL_EPOCH,
-            SCRIPT_COMMANDS, SCRIPT_INPUT, SD_QUIESCING, SD_STATUS, SLEEP_QUIESCE_SEQ, SLEEP_READY,
+            SCRIPT_COMMANDS, SCRIPT_INPUT, SCRIPT_RUNNING, SD_QUIESCING, SD_STATUS,
+            SLEEP_QUIESCE_SEQ, SLEEP_READY,
             STORAGE_COMMANDS, STORAGE_SLEEP_DONE, ScriptCommand, StorageCommand, UI_CONFIG_READY,
             UI_FIRST_FRAME_EXT, UI_FIRST_FRAME_USB, USB_COMMANDS, USB_JIGGLER_ACTIVE,
             USB_MSC_ACTIVE, USB_MSC_READ_SECTORS, USB_MSC_WRITE_SECTORS, UsbCommand,
@@ -1424,6 +1425,8 @@ async fn handle_input_event(
         }
         InputEvent::DeepSleepRequested => {
             let generation = SLEEP_QUIESCE_SEQ.fetch_add(1, Ordering::AcqRel);
+            // Cancel any running Core 1 script before quiescing storage or halting Core 1.
+            SCRIPT_CANCEL_EPOCH.fetch_add(1, Ordering::AcqRel);
             INPUT_STOPPED.reset();
             #[cfg(feature = "has-cc1101")]
             RF_SLEEP_DONE.reset();
@@ -1480,7 +1483,14 @@ async fn handle_input_event(
                 feature = "has-grove-sensors"
             )))]
             let ext_stopped = true;
-            if !rf_stopped || !nfc_stopped || !ext_stopped {
+            let script_stopped = embassy_time::with_timeout(Duration::from_secs(2), async {
+                while SCRIPT_RUNNING.load(Ordering::Acquire) {
+                    Timer::after(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .is_ok();
+            if !rf_stopped || !nfc_stopped || !ext_stopped || !script_stopped {
                 show_shutdown_error(dash, toast_deadline, "SLEEP STOP ERR");
                 return;
             }

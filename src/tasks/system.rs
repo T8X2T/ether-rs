@@ -61,9 +61,25 @@ impl<'d> SocTempSensor<'d> {
     }
 
     pub async fn sample_c_x10(&mut self) -> Option<i16> {
+        struct TsensPowerGuard;
+        impl Drop for TsensPowerGuard {
+            fn drop(&mut self) {
+                let regs = SENS::regs();
+                regs.sar_tsens_ctrl().modify(|_, w| {
+                    w.sar_tsens_dump_out()
+                        .clear_bit()
+                        .sar_tsens_power_up()
+                        .clear_bit()
+                });
+                regs.sar_peri_clk_gate_conf()
+                    .modify(|_, w| w.tsens_clk_en().clear_bit());
+            }
+        }
+
         let regs = SENS::regs();
         regs.sar_peri_clk_gate_conf()
             .modify(|_, w| w.tsens_clk_en().set_bit());
+        let _power_guard = TsensPowerGuard;
         regs.sar_tsens_ctrl().modify(|_, w| {
             w.sar_tsens_power_up_force()
                 .set_bit()
@@ -86,15 +102,7 @@ impl<'d> SocTempSensor<'d> {
             Timer::after(Duration::from_micros(50)).await;
         }
 
-        regs.sar_tsens_ctrl().modify(|_, w| {
-            w.sar_tsens_dump_out()
-                .clear_bit()
-                .sar_tsens_power_up()
-                .clear_bit()
-        });
-        regs.sar_peri_clk_gate_conf()
-            .modify(|_, w| w.tsens_clk_en().clear_bit());
-
+        drop(_power_guard);
         raw.and_then(|v| celsius_to_decidegrees(tsens_raw_to_celsius(v)))
     }
 }
