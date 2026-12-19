@@ -1,5 +1,6 @@
 /// Quadrature transition table for `TWO03` latch mode (1 step per physical detent).
 /// Index is `(old_state << 2) | new_state` where state is `(B << 1) | A`.
+#[cfg_attr(feature = "board-t-embed-cc1101", allow(dead_code))]
 const KNOB_DIR: [i8; 16] = [
     0, -1, 1, 0, // old = 0
     1, 0, 0, -1, // old = 1
@@ -35,16 +36,19 @@ pub enum NavigationDirection {
     Right,
 }
 
+#[cfg_attr(feature = "board-t-embed-cc1101", allow(dead_code))]
 pub trait BoardInput {
     fn navigation_event(&mut self, a_high: bool, b_high: bool, now_ms: u64) -> Option<InputEvent>;
 
     fn selection_locked(&self, now_ms: u64) -> bool;
 }
 
+#[cfg_attr(feature = "board-t-embed-cc1101", allow(dead_code))]
 pub struct RotaryBoardInput {
     decoder: QuadratureDecoder,
 }
 
+#[cfg_attr(feature = "board-t-embed-cc1101", allow(dead_code))]
 impl RotaryBoardInput {
     pub const fn new(a_high: bool, b_high: bool) -> Self {
         Self {
@@ -116,6 +120,7 @@ impl RapidPressTracker {
     }
 }
 
+#[cfg_attr(feature = "board-t-embed-cc1101", allow(dead_code))]
 pub struct QuadratureDecoder {
     old_state: u8,
     pos_internal: i32,
@@ -124,6 +129,7 @@ pub struct QuadratureDecoder {
     has_rotated: bool,
 }
 
+#[cfg_attr(feature = "board-t-embed-cc1101", allow(dead_code))]
 impl QuadratureDecoder {
     pub const fn new(a_high: bool, b_high: bool) -> Self {
         let state = (a_high as u8) | ((b_high as u8) << 1);
@@ -153,7 +159,7 @@ impl QuadratureDecoder {
             return 0;
         }
 
-        // Flush stale partial transitions (>= 30 ms idle) matching Bruce encoder.cpp.
+        // Flush stale partial transitions (>= 30 ms idle).
         if self.pos_internal != 0 && now_ms.saturating_sub(self.last_edge_ms) >= 30 {
             self.pos_internal = 0;
         }
@@ -187,6 +193,121 @@ impl QuadratureDecoder {
             }
         }
         0
+    }
+}
+
+/// Hardware PCNT quadrature detent tracker.
+///
+/// Converts signed 16-bit hardware PCNT counter samples (with full `i16` wraparound)
+/// into discrete `InputEvent` navigation steps matching `QuadratureDecoder`'s polarity,
+/// velocity acceleration, stale partial-step flush, and 150 ms accidental-click lockout.
+#[cfg_attr(
+    not(all(target_arch = "xtensa", feature = "board-t-embed-cc1101")),
+    allow(dead_code)
+)]
+pub struct PcntDetentTracker {
+    last_raw: i16,
+    accum: i32,
+    counts_per_detent: i32,
+    last_edge_ms: u64,
+    last_detent_ms: u64,
+    has_rotated: bool,
+}
+
+#[cfg_attr(
+    not(all(target_arch = "xtensa", feature = "board-t-embed-cc1101")),
+    allow(dead_code)
+)]
+impl PcntDetentTracker {
+    /// Default PCNT edge count per physical detent on the LilyGO T-Embed CC1101 rotary encoder
+    /// (4x quadrature channels, 2 edges per detent: `00 -> 01 -> 11` and `11 -> 10 -> 00`).
+    pub const DEFAULT_COUNTS_PER_DETENT: i32 = 2;
+
+    pub const fn new(initial_raw: i16) -> Self {
+        Self::with_counts_per_detent(initial_raw, Self::DEFAULT_COUNTS_PER_DETENT)
+    }
+
+    pub const fn with_counts_per_detent(initial_raw: i16, counts_per_detent: i32) -> Self {
+        let cpd = if counts_per_detent > 0 {
+            counts_per_detent
+        } else {
+            1
+        };
+        Self {
+            last_raw: initial_raw,
+            accum: 0,
+            counts_per_detent: cpd,
+            last_edge_ms: 0,
+            last_detent_ms: 0,
+            has_rotated: false,
+        }
+    }
+
+    /// Returns `true` during the 150 ms accidental-click lockout window after any encoder detent.
+    pub const fn is_sel_locked(&self, now_ms: u64) -> bool {
+        self.has_rotated && now_ms.saturating_sub(self.last_detent_ms) < 150
+    }
+
+    /// Feeds the current raw hardware PCNT counter value and timestamp in milliseconds.
+    ///
+    /// Positive deltas correspond to CW rotation (`InputEvent::Down`), negative deltas to CCW
+    /// (`InputEvent::Up`). When `sel_locked` is `true` (e.g., button-held suppression), the raw
+    /// counter baseline is still advanced so no stale burst fires upon release, while no
+    /// navigation event is emitted.
+    pub fn update(&mut self, raw_count: i16, now_ms: u64, sel_locked: bool) -> Option<InputEvent> {
+        let delta = raw_count.wrapping_sub(self.last_raw) as i32;
+        self.last_raw = raw_count;
+
+        if delta == 0 {
+            return None;
+        }
+
+        if sel_locked {
+            self.accum = 0;
+            self.last_edge_ms = now_ms;
+            return None;
+        }
+
+        // Flush stale partial sub-detent noise after >= 30 ms idle.
+        if self.accum != 0 && now_ms.saturating_sub(self.last_edge_ms) >= 30 {
+            self.accum = 0;
+        }
+        self.last_edge_ms = now_ms;
+
+        self.accum = self.accum.saturating_add(delta);
+        let detents = self.accum / self.counts_per_detent;
+        if detents == 0 {
+            return None;
+        }
+        self.accum %= self.counts_per_detent;
+
+        let was_rotated = self.has_rotated;
+        let dt = now_ms.saturating_sub(self.last_detent_ms);
+        self.last_detent_ms = now_ms;
+        self.has_rotated = true;
+
+        let mult: i32 = if !was_rotated {
+            1
+        } else if dt < 18 {
+            3
+        } else if dt < 35 {
+            2
+        } else {
+            1
+        };
+
+        let steps = detents.saturating_mul(mult);
+        let (direction, single_event) = if steps > 0 {
+            (NavigationDirection::Down, InputEvent::Down)
+        } else {
+            (NavigationDirection::Up, InputEvent::Up)
+        };
+        let count = steps.unsigned_abs().min(u8::MAX as u32) as u8;
+        if count == 1 {
+            Some(single_event)
+        } else {
+            Some(InputEvent::Repeat { direction, count })
+        }
     }
 }
 
@@ -273,5 +394,75 @@ mod tests {
         assert!(!tracker.record_press(4400)); // 3
         assert!(!tracker.record_press(4600)); // 4
         assert!(tracker.record_press(4800)); // 5
+    }
+
+    #[test]
+    fn pcnt_detent_cw_ccw_and_sub_detent_noise() {
+        let mut tracker = PcntDetentTracker::new(0);
+        assert!(!tracker.is_sel_locked(10));
+
+        // Partial sub-detent edge (+1) emits nothing
+        assert_eq!(tracker.update(1, 100, false), None);
+        // Completing the CW detent (+2 total) emits Down and arms 150 ms sel_locked window
+        assert_eq!(tracker.update(2, 110, false), Some(InputEvent::Down));
+        assert!(tracker.is_sel_locked(200));
+        assert!(!tracker.is_sel_locked(260));
+
+        // Sub-detent noise (+1) followed by >= 30 ms idle flushes cleanly without phantom detent
+        assert_eq!(tracker.update(3, 300, false), None);
+        assert_eq!(tracker.update(4, 340, false), None); // +1 after flush -> still sub-detent
+        assert_eq!(tracker.update(5, 345, false), Some(InputEvent::Down)); // completes detent
+
+        // CCW detent (-2) emits Up
+        assert_eq!(tracker.update(3, 450, false), Some(InputEvent::Up));
+
+        // Fast consecutive CCW detents trigger 2x (<35ms) and 3x (<18ms) acceleration
+        assert_eq!(
+            tracker.update(1, 475, false),
+            Some(InputEvent::Repeat {
+                direction: NavigationDirection::Up,
+                count: 2,
+            })
+        );
+        assert_eq!(
+            tracker.update(-1, 487, false),
+            Some(InputEvent::Repeat {
+                direction: NavigationDirection::Up,
+                count: 3,
+            })
+        );
+    }
+
+    #[test]
+    fn pcnt_detent_i16_wraparound_positive_and_negative() {
+        // Positive wraparound: 32766 -> 32767 -> -32768 (delta = +2)
+        let mut pos = PcntDetentTracker::new(i16::MAX - 1);
+        assert_eq!(pos.update(i16::MAX, 100, false), None);
+        assert_eq!(pos.update(i16::MIN, 110, false), Some(InputEvent::Down));
+        // Direct jump across boundary: -32768 -> -32766 (delta = +2)
+        assert_eq!(pos.update(i16::MIN + 2, 200, false), Some(InputEvent::Down));
+
+        // Negative wraparound: -32767 -> -32768 -> 32767 (delta = -2)
+        let mut neg = PcntDetentTracker::new(i16::MIN + 1);
+        assert_eq!(neg.update(i16::MIN, 100, false), None);
+        assert_eq!(neg.update(i16::MAX, 110, false), Some(InputEvent::Up));
+        // Direct jump across boundary: 32767 -> 32765 (delta = -2)
+        assert_eq!(neg.update(i16::MAX - 2, 200, false), Some(InputEvent::Up));
+    }
+
+    #[test]
+    fn pcnt_detent_direction_reversal_and_sel_locked_suppression() {
+        let mut tracker = PcntDetentTracker::new(0);
+
+        // Partial CW (+1), then reverse (-1) cancels back to 0, then (-2) emits Up
+        assert_eq!(tracker.update(1, 100, false), None);
+        assert_eq!(tracker.update(0, 105, false), None);
+        assert_eq!(tracker.update(-2, 110, false), Some(InputEvent::Up));
+
+        // While sel_locked is true, encoder movement is suppressed and baseline advances
+        assert_eq!(tracker.update(4, 200, true), None);
+        // Once sel_locked clears, no stale burst fires; next full detent starts fresh from 4
+        assert_eq!(tracker.update(5, 250, false), None);
+        assert_eq!(tracker.update(6, 255, false), Some(InputEvent::Down));
     }
 }

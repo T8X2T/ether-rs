@@ -82,8 +82,13 @@ mod xtensa_impl {
             BT, DMA_CH0, DMA_CH1, GPIO0, GPIO1, GPIO2, GPIO3, GPIO4, GPIO5, GPIO6, GPIO7, GPIO8,
             GPIO9, GPIO10, GPIO11, GPIO12, GPIO13, GPIO14, GPIO15, GPIO16, GPIO17, GPIO18, GPIO19,
             GPIO20, GPIO21, GPIO38, GPIO39, GPIO40, GPIO41, GPIO42, GPIO43, GPIO44, GPIO45, GPIO46,
-            GPIO47, GPIO48, I2C0, I2S0, LEDC, LPWR, PSRAM, Peripherals, RMT, RNG, SPI2,
+            GPIO47, GPIO48, I2C0, I2S0, LEDC, LPWR, PCNT, PSRAM, Peripherals, RMT, RNG, SPI2,
             SW_INTERRUPT, TIMG0, TIMG1, UART1, USB0, WIFI,
+        },
+        pcnt::{
+            Pcnt,
+            channel::{CtrlMode, EdgeMode},
+            unit::Unit as PcntUnit,
         },
         rmt::{ChannelCreator, Rmt},
         spi::{
@@ -156,8 +161,10 @@ mod xtensa_impl {
     pub struct AuxPins;
 
     pub struct EncoderInputs {
-        pub ina: Input<'static>,
-        pub inb: Input<'static>,
+        pub pcnt_unit: PcntUnit<'static, 0>,
+        /// Keeps `GPIO4`/`GPIO5` pull-up input configurations owned for the lifetime of PCNT.
+        pub _ina: Input<'static>,
+        pub _inb: Input<'static>,
         pub key: Input<'static>,
         pub back: Input<'static>,
     }
@@ -372,6 +379,7 @@ mod xtensa_impl {
         pub enc_b: GPIO5<'static>,
         pub enc_key: GPIO0<'static>,
         pub back_btn: GPIO6<'static>,
+        pub pcnt: PCNT<'static>,
         pub power_on: GPIO15<'static>,
         pub rmt: RMT<'static>,
         pub ir_tx: GPIO2<'static>,
@@ -430,6 +438,7 @@ mod xtensa_impl {
             GPIO5,
             GPIO0,
             GPIO6,
+            PCNT,
             GPIO15,
             RMT,
             GPIO2,
@@ -485,6 +494,7 @@ mod xtensa_impl {
                 enc_b: GPIO5,
                 enc_key: GPIO0,
                 back_btn: GPIO6,
+                pcnt: PCNT,
                 power_on: GPIO15,
                 rmt: RMT,
                 ir_tx: GPIO2,
@@ -600,6 +610,45 @@ mod xtensa_impl {
             .expect("RMT init")
             .into_async();
 
+        let enc_pull_up = InputConfig::default().with_pull(Pull::Up);
+        let enc_ina = Input::new(res.enc_a, enc_pull_up);
+        let enc_inb = Input::new(res.enc_b, enc_pull_up);
+
+        let pcnt = Pcnt::new(res.pcnt);
+        let pcnt_unit = pcnt.unit0;
+        pcnt_unit.pause();
+        pcnt_unit.set_low_limit(None).expect("PCNT low limit");
+        pcnt_unit.set_high_limit(None).expect("PCNT high limit");
+        // ~10 us hardware glitch filter at 80 MHz APB clock (<= 1023 max).
+        pcnt_unit.set_filter(Some(800)).expect("PCNT glitch filter");
+
+        let input_a = enc_ina.peripheral_input();
+        let input_b = enc_inb.peripheral_input();
+        pcnt_unit
+            .channel0
+            .set_edge_signal(input_a.clone())
+            .set_ctrl_signal(input_b.clone());
+        pcnt_unit
+            .channel0
+            .set_ctrl_mode(CtrlMode::Keep, CtrlMode::Reverse);
+        pcnt_unit
+            .channel0
+            .set_input_mode(EdgeMode::Decrement, EdgeMode::Increment);
+
+        pcnt_unit
+            .channel1
+            .set_edge_signal(input_b)
+            .set_ctrl_signal(input_a);
+        pcnt_unit
+            .channel1
+            .set_ctrl_mode(CtrlMode::Keep, CtrlMode::Reverse);
+        pcnt_unit
+            .channel1
+            .set_input_mode(EdgeMode::Increment, EdgeMode::Decrement);
+
+        pcnt_unit.clear();
+        pcnt_unit.resume();
+
         BoardPeripherals {
             power: PowerHold { power_on },
             aux_pins: AuxPins,
@@ -649,10 +698,11 @@ mod xtensa_impl {
                 },
             },
             encoder: EncoderInputs {
-                ina: Input::new(res.enc_a, InputConfig::default().with_pull(Pull::Up)),
-                inb: Input::new(res.enc_b, InputConfig::default().with_pull(Pull::Up)),
-                key: Input::new(res.enc_key, InputConfig::default().with_pull(Pull::Up)),
-                back: Input::new(res.back_btn, InputConfig::default().with_pull(Pull::Up)),
+                pcnt_unit,
+                _ina: enc_ina,
+                _inb: enc_inb,
+                key: Input::new(res.enc_key, enc_pull_up),
+                back: Input::new(res.back_btn, enc_pull_up),
             },
             rmt: RmtChannels {
                 shared_tx: rmt.channel0,

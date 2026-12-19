@@ -1,15 +1,22 @@
 //! Priority-2 input task: rotary quadrature encoder, 5x+ rapid press reset, and 3s deep sleep.
 
+#[cfg(feature = "board-t-embed-cc1101")]
+use crate::hal::input::PcntDetentTracker;
+#[cfg(not(feature = "board-t-embed-cc1101"))]
+use crate::hal::input::{BoardInput, RotaryBoardInput};
 use crate::{
     hal::{
         board::EncoderInputs,
-        input::{BoardInput, InputEvent, RapidPressTracker, RotaryBoardInput},
+        input::{InputEvent, RapidPressTracker},
     },
     sys::{
         bus::{INPUT_EVENTS, INPUT_STOP, INPUT_STOPPED},
         power_ctl::{enter_deep_sleep_rtc, power_cut_immediate},
     },
 };
+#[cfg(feature = "board-t-embed-cc1101")]
+use embassy_futures::select::{Either, Either3, Either4, select, select3, select4};
+#[cfg(not(feature = "board-t-embed-cc1101"))]
 use embassy_futures::select::{
     Either, Either3, Either5, Either6, select, select3, select5, select6,
 };
@@ -38,6 +45,9 @@ pub async fn input_task(mut enc: EncoderInputs) {
         let _ = select(Timer::after(Duration::from_millis(20)), INPUT_STOP.wait()).await;
     }
 
+    #[cfg(feature = "board-t-embed-cc1101")]
+    let mut pcnt_tracker = PcntDetentTracker::new(enc.pcnt_unit.value());
+    #[cfg(not(feature = "board-t-embed-cc1101"))]
     let mut board_input = RotaryBoardInput::new(enc.ina.is_high(), enc.inb.is_high());
     let mut reset_tracker = RapidPressTracker::new(5, 1200);
     let mut sel_down_ms: Option<u64> = None;
@@ -145,9 +155,67 @@ pub async fn input_task(mut enc: EncoderInputs) {
                     let _ = INPUT_EVENTS.try_send(InputEvent::Back);
                 }
             }
+            #[cfg(feature = "board-t-embed-cc1101")]
+            {
+                // Discard any accidental encoder movement while Back was held.
+                let _ = pcnt_tracker.update(
+                    enc.pcnt_unit.value(),
+                    Instant::now().as_millis(),
+                    true,
+                );
+            }
             continue;
         }
 
+        #[cfg(feature = "board-t-embed-cc1101")]
+        {
+            // Hardware PCNT counts quadrature edges in silicon with a 10 us glitch filter;
+            // poll the hardware counter at a lightweight 10 ms cadence while awaiting buttons.
+            let ev = select4(
+                enc.key.wait_for_any_edge(),
+                enc.back.wait_for_low(),
+                Timer::after(Duration::from_millis(10)),
+                INPUT_STOP.wait(),
+            )
+            .await;
+            if matches!(ev, Either4::Fourth(())) {
+                INPUT_STOPPED.signal(());
+                return;
+            }
+
+            let now_ms = Instant::now().as_millis();
+            let key_low = enc.key.is_low();
+            if let Some(event) = pcnt_tracker.update(enc.pcnt_unit.value(), now_ms, key_low) {
+                let _ = INPUT_EVENTS.try_send(event);
+            }
+
+            if key_low {
+                if sel_down_ms.is_none() {
+                    sel_suppressed = pcnt_tracker.is_sel_locked(now_ms);
+                    sel_down_ms = Some(now_ms);
+                    sel_long_sent = false;
+                } else if let Some(down) = sel_down_ms
+                    && !sel_suppressed
+                    && !sel_long_sent
+                    && now_ms.saturating_sub(down) >= 600
+                    && INPUT_EVENTS.try_send(InputEvent::SelectLong).is_ok()
+                {
+                    sel_long_sent = true;
+                }
+            } else if let Some(down) = sel_down_ms {
+                let sent_or_ignored = sel_suppressed
+                    || sel_long_sent
+                    || now_ms.saturating_sub(down) < 12
+                    || INPUT_EVENTS.try_send(InputEvent::Select).is_ok();
+                if sent_or_ignored {
+                    sel_down_ms = None;
+                    sel_long_sent = false;
+                    sel_suppressed = false;
+                }
+            }
+        }
+
+        #[cfg(not(feature = "board-t-embed-cc1101"))]
         if enc.key.is_high() {
             let ev = select5(
                 enc.ina.wait_for_any_edge(),
