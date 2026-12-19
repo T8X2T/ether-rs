@@ -87,11 +87,13 @@ impl IrTransceiver {
     }
 
     /// Cleanly re-attaches RMT RX and TX routing after changing the selected pin mode.
-    pub fn set_pin_mode(&mut self, mode: IrPinMode) {
+    /// Returns the actual active `IrPinMode` (which falls back to `Onboard` if Grove attach fails).
+    pub fn set_pin_mode(&mut self, mode: IrPinMode) -> IrPinMode {
         if self.pin_mode == mode && self.rx.is_some() {
-            return;
+            return self.pin_mode;
         }
         self.reattach_rx(mode);
+        self.pin_mode
     }
 
     /// Drops and re-attaches RMT RX on the active pin mode after a cancelled receive.

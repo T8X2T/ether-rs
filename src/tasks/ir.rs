@@ -232,9 +232,12 @@ pub async fn ir_task(mut ir: IrTransceiver) {
                 pending_cmd = run_universal_sweep(&mut ir, category).await;
             }
             IrCommand::SetPinMode(pin_mode) => {
-                let _grove_lock = GROVE_PINS_LOCK.lock().await;
-                ir.set_pin_mode(pin_mode);
-                IR_ALT_PINS_ACTIVE.store(pin_mode != IrPinMode::Onboard, Ordering::Release);
+                if let Ok(_grove_lock) = GROVE_PINS_LOCK.try_lock() {
+                    let actual = ir.set_pin_mode(pin_mode);
+                    IR_ALT_PINS_ACTIVE.store(actual != IrPinMode::Onboard, Ordering::Release);
+                } else {
+                    let _ = APP_EVENTS.try_send(AppEvent::SavedFile("GROVE PINS BUSY"));
+                }
             }
             IrCommand::SendFrame(frame) => {
                 let encoded = encode_ir(&frame);

@@ -398,14 +398,19 @@ async fn run_gps_reader(dev: &mut ExtDevices, baud: GpsBaud) -> Option<AnyCmd> {
 #[cfg(feature = "has-grove-sensors")]
 async fn run_sensors_monitor(dev: &mut ExtDevices) -> Option<AnyCmd> {
     loop {
-        let can_sample_gpio = !IR_ALT_PINS_ACTIVE.load(Ordering::Acquire);
-        let snap = if can_sample_gpio {
-            let _grove_lock = GROVE_PINS_LOCK.lock().await;
-            let ok_gpio = !IR_ALT_PINS_ACTIVE.load(Ordering::Acquire);
-            probe_and_read_sensors(&mut dev.i2c, ok_gpio.then_some(&dev.grove_pins)).await
-        } else {
-            probe_and_read_sensors(&mut dev.i2c, None).await
-        };
+        // Probe I2C sensors without holding GROVE_PINS_LOCK across the ~137 ms conversion sleeps.
+        let mut snap = probe_and_read_sensors(&mut dev.i2c, None).await;
+        if !IR_ALT_PINS_ACTIVE.load(Ordering::Acquire) {
+            if let Ok(_grove_lock) = GROVE_PINS_LOCK.try_lock() {
+                if !IR_ALT_PINS_ACTIVE.load(Ordering::Acquire) {
+                    // SAFETY: Grove pin lock is held and alternate IR pins are inactive.
+                    let (a_high, b_high) = unsafe { dev.grove_pins.sample_levels() };
+                    snap.grove_gpio_valid = true;
+                    snap.grove_a_high = a_high;
+                    snap.grove_b_high = b_high;
+                }
+            }
+        }
         {
             let mut slot = EXT_SENSORS_STAGING.lock().await;
             *slot = snap;
