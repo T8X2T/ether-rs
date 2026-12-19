@@ -1252,6 +1252,9 @@ async fn handle_input_event(
                             MenuAction::AudioMicRecorder => {
                                 let _ = AUDIO_COMMANDS.try_send(AudioCommand::StartMicRec);
                             }
+                            MenuAction::AudioSpectrum => {
+                                let _ = AUDIO_COMMANDS.try_send(AudioCommand::StartSpectrum);
+                            }
                             MenuAction::Nrf24Scanner => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                                 let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
@@ -1429,7 +1432,7 @@ async fn handle_input_event(
                 }
             }
             match dash.active_view {
-                ActiveView::AudioPlayer | ActiveView::AudioMic => {
+                ActiveView::AudioPlayer | ActiveView::AudioMic | ActiveView::AudioSpectrum => {
                     let _ = AUDIO_COMMANDS.try_send(AudioCommand::Stop);
                 }
                 ActiveView::SubGhzLive | ActiveView::SubGhzAnalyzer => {
@@ -1740,6 +1743,11 @@ async fn handle_app_event(
             dash.last_input_label = lbl;
             dash.show_toast(lbl);
             *toast_deadline = Some(Instant::now() + Duration::from_millis(1500));
+        }
+        AppEvent::AudioSpectrumUpdated => {
+            if dash.active_view == ActiveView::AudioSpectrum {
+                dash.dirty_body = true;
+            }
         }
         AppEvent::WifiOpError(lbl) => {
             dash.last_input_label = lbl;

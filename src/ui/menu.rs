@@ -88,6 +88,7 @@ pub enum MenuAction {
     FilesSdInfo,
     AudioRtttlPlayer,
     AudioMicRecorder,
+    AudioSpectrum,
     Nrf24Scanner,
     Nrf24Sniffer,
     ExtGps,
@@ -254,7 +255,8 @@ pub fn build_menu(id: MenuId) -> OptionList<16> {
         MenuId::Audio => {
             #[cfg(feature = "has-audio")]
             list.push("RTTTL Synth Player", MenuAction::AudioRtttlPlayer)
-                .push("PDM Mic Recorder", MenuAction::AudioMicRecorder);
+                .push("PDM Mic Recorder", MenuAction::AudioMicRecorder)
+                .push("Mic Spectrum (FFT)", MenuAction::AudioSpectrum);
             #[cfg(all(feature = "has-audio", feature = "has-sd"))]
             list.push("Saved /ether/audio", MenuAction::FilesAudio);
         }
@@ -432,10 +434,11 @@ mod tests {
         assert_eq!(files.as_slice()[6].action, MenuAction::FilesSdInfo);
 
         let audio = build_menu(MenuId::Audio);
-        assert_eq!(audio.as_slice().len(), 3);
+        assert_eq!(audio.as_slice().len(), 4);
         assert_eq!(audio.as_slice()[0].action, MenuAction::AudioRtttlPlayer);
         assert_eq!(audio.as_slice()[1].action, MenuAction::AudioMicRecorder);
-        assert_eq!(audio.as_slice()[2].action, MenuAction::FilesAudio);
+        assert_eq!(audio.as_slice()[2].action, MenuAction::AudioSpectrum);
+        assert_eq!(audio.as_slice()[3].action, MenuAction::FilesAudio);
 
         let rf = build_menu(MenuId::SubGhz);
         assert_eq!(rf.as_slice().len(), 6);

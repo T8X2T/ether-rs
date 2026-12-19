@@ -14,13 +14,13 @@
 | `(root)` | 1 | 17 | 0 | 0 |
 | `src/ (root)` | 1 | 441 | 0 | 0 |
 | `src/boards/` | 6 | 1,968 | 149 | 0 |
-| `src/core/` | 6 | 2,405 | 241 | 18 |
+| `src/core/` | 6 | 2,412 | 242 | 18 |
 | `src/hal/` | 7 | 1,658 | 83 | 11 |
 | `src/storage/` | 5 | 5,428 | 194 | 27 |
-| `src/modules/` | 52 | 20,042 | 830 | 97 |
-| `src/tasks/` | 15 | 10,457 | 36 | 0 |
-| `src/ui/` | 12 | 6,763 | 128 | 17 |
-| **Total** | **105** | **49,179** | **1,661** | **170** |
+| `src/modules/` | 53 | 20,337 | 840 | 100 |
+| `src/tasks/` | 15 | 10,600 | 36 | 0 |
+| `src/ui/` | 12 | 6,855 | 128 | 17 |
+| **Total** | **106** | **49,716** | **1,672** | **173** |
 
 ---
 
@@ -71,7 +71,7 @@ ether-rs/
     ├── hal/                       # Shared SPI2/I2C0 gates, PIE 128-bit StripCanvas, PCNT input, power, LED
     ├── storage/                   # Async GDMA SD SPI, FAT32 dirty-bit cleaner, Flipper FS, LFN browser
     ├── modules/                   # Protocol & feature engines
-    │   ├── audio/                 # WAV, RTTTL, PDM microphone
+    │   ├── audio/                 # WAV, RTTTL, PDM microphone, fixed-point 64pt FFT spectrum (fft.rs)
     │   ├── ble/                   # BLE HCI & advertising/scanning
     │   ├── cli.rs                 # Serial CLI command parser (status includes cores, soc_temp, sd_khz)
     │   ├── ext/                   # CAN 2.0B/TWAI (can.rs), GPS NMEA, Grove I2C sensors, WiGLE CSV v1.4 (wigle.rs)
@@ -145,11 +145,11 @@ Houses all cross-core Embassy channels, signals, mutexes, lock-free telemetry (`
 
 | File | Lines | `pub` | Tests | Key `pub` Symbols (with Line Numbers) |
 | --- | ---: | ---: | ---: | --- |
-| `src/core/bus.rs` | 905 | 115 | 0 | `LedCommand` (L33), `RfCommand` (L44), `RfTelemetry` (L69), `IrCommand` (L87), `IrTelemetry` (L98), `NfcCommand` (L104), `WifiCommand` (L117), `WebUiSdRequest` (L150), `WebUiSdResponse` (L183), `TaggedWebUiSdRequest` (L192), `TaggedWebUiSdResponse` (L198), `DeviceTelemetrySnapshot` (L203), `new` (L214), `BleCommand` (L228), `UsbCommand` (L239), `MscSdRequest` (L253), *+99 more* |
+| `src/core/bus.rs` | 907 | 115 | 0 | `LedCommand` (L33), `RfCommand` (L44), `RfTelemetry` (L69), `IrCommand` (L87), `IrTelemetry` (L98), `NfcCommand` (L104), `WifiCommand` (L117), `WebUiSdRequest` (L150), `WebUiSdResponse` (L183), `TaggedWebUiSdRequest` (L192), `TaggedWebUiSdResponse` (L198), `DeviceTelemetrySnapshot` (L203), `new` (L214), `BleCommand` (L228), `UsbCommand` (L239), `MscSdRequest` (L253), *+99 more* |
 | `src/core/bus_logic.rs` | 809 | 49 | 13 | `bus_timeout_backoff_ms` (L5), `i2c_recovery_backoff_ticks` (L18), `match_rpc_response` (L32), `sd_rpc_allowed` (L44), `RmtBorrowState` (L50), `begin_request` (L58), `try_grant` (L63), `cancel_or_timeout` (L74), `release` (L81), `AudioDisplayMuxState` (L89), `new` (L96), `begin_speaker` (L103), `end_speaker` (L107), `can_render_display` (L112), `consume_display_reinit` (L116), `next_idle_stage` (L124), *+33 more* |
 | `src/core/mod.rs` | 8 | 5 | 0 | `bus` (L2), `bus_logic` (L3), `power_ctl` (L5), `staging` (L7), `usb_config` (L8) |
 | `src/core/power_ctl.rs` | 34 | 2 | 0 | `power_cut_immediate` (L13), `enter_deep_sleep_rtc` (L28) |
-| `src/core/staging.rs` | 337 | 53 | 0 | `DISPLAY_STRIP_BUF_BYTES` (L44), `StagingSlot` (L54), `StagingGuard` (L59), `new` (L84), `lock` (L91), `AlignedBytes` (L102), `init_zeroed_aligned_array` (L106), `init_zeroed_array` (L120), `init_zeroed_blocks` (L132), `NfcStagingSlot` (L146), `NfcStagingGuard` (L151), `as_ref` (L156), `as_mut` (L164), `is_none` (L172), `reset_in_place` (L176), `new` (L193), *+37 more* |
+| `src/core/staging.rs` | 342 | 54 | 0 | `DISPLAY_STRIP_BUF_BYTES` (L44), `StagingSlot` (L54), `StagingGuard` (L59), `new` (L84), `lock` (L91), `AlignedBytes` (L102), `init_zeroed_aligned_array` (L106), `init_zeroed_array` (L120), `init_zeroed_blocks` (L132), `NfcStagingSlot` (L146), `NfcStagingGuard` (L151), `as_ref` (L156), `as_mut` (L164), `is_none` (L172), `reset_in_place` (L176), `new` (L193), *+38 more* |
 | `src/core/usb_config.rs` | 312 | 17 | 5 | `USB_CONFIG_MAGIC` (L7), `USB_CONFIG_VERSION` (L8), `USB_CONFIG_BYTES` (L9), `SKIP_MSC_ONCE_MAGIC` (L10), `should_enter_dedicated_msc` (L17), `take_skip_msc_once_from_reg` (L22), `UsbConfig` (L32), `new` (L47), `to_bytes` (L64), `from_bytes` (L85), `set_skip_msc_once` (L124), `clear_skip_msc_once` (L133), `take_skip_msc_once_with_raw` (L142), `soft_disconnect_usb_otg` (L157), `restore_usb_serial_jtag_phy` (L166), `load_from_flash` (L183), *+1 more* |
 
 ---
@@ -247,7 +247,8 @@ Implements the pure-async continuous-CS GDMA SD SPI driver (`sd_spi.rs`), host-t
 | --- | ---: | ---: | ---: | --- |
 | `src/modules/mod.rs` | 26 | 11 | 0 | `audio` (L1), `ble` (L2), `cli` (L3), `ext` (L4), `ir` (L5), `nfc` (L6), `nrf24` (L7), `rf` (L8), `script` (L9), `usb` (L10), `wifi` (L11) |
 | `src/modules/cli.rs` | 197 | 6 | 4 | `CLI_HELP_TEXT` (L1), `CliCommand` (L15), `parse_cli_line` (L28), `LineBuffer` (L82), `new` (L88), `push_byte` (L95) |
-| `src/modules/audio/mod.rs` | 4 | 3 | 0 | `mic` (L2), `rtttl` (L3), `wav` (L4) |
+| `src/modules/audio/mod.rs` | 5 | 4 | 0 | `fft` (L2), `mic` (L3), `rtttl` (L4), `wav` (L5) |
+| `src/modules/audio/fft.rs` | 294 | 9 | 3 | `FFT_SIZE` (L5), `SPECTRUM_BARS` (L7), `fft_radix2_64` (L45), `AudioSpectrumSnapshot` (L108), `new` (L116), `reset` (L125), `process_pcm_frame` (L133), `bar_height` (L209), `peak_height` (L218) |
 | `src/modules/audio/mic.rs` | 114 | 7 | 1 | `MIC_PCM_RATE_HZ` (L5), `PDM_DECIMATION_BITS` (L7), `PDM_BYTES_PER_SAMPLE` (L8), `PdmDecimator` (L12), `new` (L19), `decimate` (L29), `compute_vu_pct` (L72) |
 | `src/modules/audio/rtttl.rs` | 366 | 9 | 2 | `BUILTIN_RTTTLS` (L4), `RtttlHeader` (L25), `RtttlNote` (L34), `RtttlIter` (L58), `parse` (L64), `WaveShape` (L213), `ToneSynth` (L219), `new` (L226), `render_stereo` (L236) |
 | `src/modules/audio/wav.rs` | 203 | 5 | 2 | `WavHeader` (L4), `bytes_per_frame` (L13), `parse_wav_header` (L20), `build_wav_header` (L84), `pcm_chunk_to_i2s_stereo` (L113) |
@@ -269,7 +270,7 @@ Fourteen Embassy tasks partitioned across Core 0 (`Priority2` interrupt executor
 
 | File | Lines | `pub` | Tests | Key `pub` Symbols (with Line Numbers) |
 | --- | ---: | ---: | ---: | --- |
-| `src/tasks/audio.rs` | 736 | 1 | 0 | `audio_task` (L88) |
+| `src/tasks/audio.rs` | 871 | 1 | 0 | `audio_task` (L91) |
 | `src/tasks/ble.rs` | 238 | 1 | 0 | `ble_task` (L48) |
 | `src/tasks/cli.rs` | 131 | 2 | 0 | `dispatch_cli_command` (L31), `cli_task` (L107) |
 | `src/tasks/ext.rs` | 615 | 1 | 0 | `ext_task` (L571) |
@@ -281,7 +282,7 @@ Fourteen Embassy tasks partitioned across Core 0 (`Priority2` interrupt executor
 | `src/tasks/script.rs` | 516 | 1 | 0 | `script_task` (L436) |
 | `src/tasks/storage.rs` | 2420 | 1 | 0 | `storage_task` (L1203) |
 | `src/tasks/system.rs` | 325 | 6 | 0 | `SocTempSensor` (L37), `new` (L42), `sample_c_x10` (L63), `soc_temp_task` (L112), `power_gauge_task` (L126), `rgb_led_task` (L252) |
-| `src/tasks/ui.rs` | 2295 | 1 | 0 | `ui_task` (L1952) |
+| `src/tasks/ui.rs` | 2303 | 1 | 0 | `ui_task` (L1960) |
 | `src/tasks/usb.rs` | 804 | 3 | 0 | `DEDICATED_MSC_SD_KHZ` (L68), `dedicated_usb_storage_task` (L193), `usb_hid_task` (L564) |
 | `src/tasks/wifi.rs` | 623 | 1 | 0 | `wifi_task` (L34) |
 
@@ -289,21 +290,21 @@ Fourteen Embassy tasks partitioned across Core 0 (`Priority2` interrupt executor
 
 ## 12. User Interface & Modular Dashboard (`src/ui/`)
 
-Responsive layout scaling (`layout.rs`), capability-filtered menu tree (`menu.rs`), on-screen QWERTY keyboard (`keyboard.rs` — including NDEF URL/Text entry), and the modular 8-file `src/ui/dashboard/` renderer and state machine (including `ActiveView::Wardriving`, `ActiveView::ExtCan`, and NFC Inspector NDEF decoding).
+Responsive layout scaling (`layout.rs`), capability-filtered menu tree (`menu.rs`), on-screen QWERTY keyboard (`keyboard.rs` — including NDEF URL/Text entry), and the modular 8-file `src/ui/dashboard/` renderer and state machine (including `ActiveView::Wardriving`, `ActiveView::WifiMonitor`, `ActiveView::AudioSpectrum`, `ActiveView::ExtCan`, and NFC Inspector NDEF decoding).
 
 | File | Lines | `pub` | Tests | Key `pub` Symbols (with Line Numbers) |
 | --- | ---: | ---: | ---: | --- |
 | `src/ui/dashboard/files.rs` | 614 | 13 | 0 | `set_dir_page` (L4), `set_file_preview` (L15), `selected_dir_entry` (L24), `navigate_selected_dir` (L28), `enter_file_browser` (L47), `available_file_actions` (L65), `open_file_actions` (L99), `open_file_actions_with_display` (L103), `open_file_viewer` (L121), `toggle_viewer_mode` (L132), `open_confirm_delete` (L138), `open_qwerty` (L146), `close_qwerty` (L162) |
-| `src/ui/dashboard/mod.rs` | 854 | 24 | 0 | `visible_window_start` (L72), `format_battery_status` (L81), `waterfall_cell_rect` (L94), `ActiveView` (L110), `CustomTxMod` (L152), `label` (L158), `next` (L165), `profile` (L172), `CustomTxProtocol` (L181), `label` (L189), `next` (L198), `step_valid_cc1101_freq` (L210), `WifiOpMode` (L246), `ClipboardEntry` (L254), `FileActionItem` (L262), `label` (L276), *+8 more* |
-| `src/ui/dashboard/navigation.rs` | 762 | 4 | 0 | `record_input` (L4), `move_selection` (L12), `select` (L158), `back` (L681) |
+| `src/ui/dashboard/mod.rs` | 859 | 24 | 0 | `visible_window_start` (L72), `format_battery_status` (L81), `waterfall_cell_rect` (L94), `ActiveView` (L110), `CustomTxMod` (L153), `label` (L159), `next` (L166), `profile` (L173), `CustomTxProtocol` (L182), `label` (L190), `next` (L199), `step_valid_cc1101_freq` (L211), `WifiOpMode` (L247), `ClipboardEntry` (L255), `FileActionItem` (L263), `label` (L277), *+8 more* |
+| `src/ui/dashboard/navigation.rs` | 770 | 4 | 0 | `record_input` (L4), `move_selection` (L12), `select` (L158), `back` (L689) |
 | `src/ui/dashboard/nfc_ir.rs` | 531 | 1 | 0 | `open_nfc_inspector` (L4) |
 | `src/ui/dashboard/rf.rs` | 614 | 8 | 0 | `open_subghz_hex_qwerty` (L4), `open_subghz_label_qwerty` (L16), `waterfall_cursor_freq_mhz` (L27), `waterfall_cycle_band` (L32), `waterfall_jump_to_rx` (L41), `custom_tx_press_select` (L54), `custom_tx_hold_select` (L86), `build_custom_tx_frame` (L108) |
-| `src/ui/dashboard/system.rs` | 981 | 2 | 0 | `enter_ducky_view` (L4), `enter_script_runner` (L17) |
+| `src/ui/dashboard/system.rs` | 1057 | 2 | 0 | `enter_ducky_view` (L4), `enter_script_runner` (L17) |
 | `src/ui/dashboard/tests.rs` | 552 | 0 | 11 | *(none)* |
 | `src/ui/dashboard/wifi_ble.rs` | 556 | 5 | 0 | `open_wifi_detail` (L4), `selected_wifi_ap` (L17), `open_wifi_attack` (L30), `clear_wifi_op` (L50), `open_ble_detail` (L59) |
 | `src/ui/keyboard.rs` | 437 | 24 | 2 | `QWERTY_KEY_COUNT` (L16), `QWERTY_MAX_LEN` (L17), `KEY_SHIFT` (L19), `KEY_BKSP` (L20), `KEY_SYM` (L21), `KEY_SPACE` (L22), `KEY_OK` (L23), `KEY_CANCEL` (L24), `KeyboardPurpose` (L42), `title` (L66), `max_len` (L81), `default_shifted` (L96), `force_uppercase` (L103), `QwertyKey` (L109), `QwertyOutcome` (L120), `QwertyState` (L127), *+8 more* |
 | `src/ui/layout.rs` | 310 | 28 | 2 | `DESIGN_WIDTH` (L6), `DESIGN_HEIGHT` (L7), `FontMetrics` (L10), `Region` (L16), `right` (L24), `bottom` (L28), `inset` (L32), `Layout` (L44), `new` (L54), `active` (L101), `height` (L122), `safe_bounds` (L126), `font` (L135), `header` (L139), `body` (L143), `footer` (L147), *+12 more* |
-| `src/ui/menu.rs` | 548 | 15 | 2 | `MenuId` (L5), `title` (L21), `MenuAction` (L40), `OptionItem` (L116), `OptionList` (L123), `new` (L129), `push` (L136), `as_slice` (L145), `build_menu` (L150), `MenuNavigator` (L307), `new` (L315), `move_by` (L324), `selected_item` (L332), `enter_submenu` (L337), `pop` (L344) |
+| `src/ui/menu.rs` | 551 | 15 | 2 | `MenuId` (L5), `title` (L21), `MenuAction` (L40), `OptionItem` (L117), `OptionList` (L124), `new` (L130), `push` (L137), `as_slice` (L146), `build_menu` (L151), `MenuNavigator` (L309), `new` (L317), `move_by` (L326), `selected_item` (L334), `enter_submenu` (L339), `pop` (L346) |
 | `src/ui/mod.rs` | 4 | 4 | 0 | `dashboard` (L1), `keyboard` (L2), `layout` (L3), `menu` (L4) |
 
 ---
@@ -398,7 +399,7 @@ GROVE_PINS_LOCK (GPIO43/44: GPS/nRF24/TWAI0/Alt IR) | AUDIO_DISPLAY_LOCK (GPIO40
 ## 15. Verification, Testing & Audit Findings
 
 ### Verification Status
-- **Host Unit Tests (`cargo +stable test --target aarch64-apple-darwin`):** `170` passed, `0` failed.
+- **Host Unit Tests (`cargo +stable test --target aarch64-apple-darwin`):** `173` passed, `0` failed.
 - **ESP32-S3 Release Check & Clippy (`-D warnings`):** `0` errors, `0` warnings on both `board-t-embed-cc1101` and `board-minimal-esp32s3`.
 
 ### Recent Upgrades & Audit Fixes
@@ -411,6 +412,7 @@ GROVE_PINS_LOCK (GPIO43/44: GPS/nRF24/TWAI0/Alt IR) | AUDIO_DISPLAY_LOCK (GPIO40
 7. **NFC NDEF Reader & Writer (NTAG21x):** `src/modules/nfc/ndef.rs` (Type 2 Tag TLV + URI/Text/MIME/SmartPoster), decoded NDEF banner in NFC Inspector, and QWERTY-driven NDEF URL/Text page-by-page writer via `NfcCommand::StartWriteNdef`.
 8. **ESP32-S3 Hardware TWAI® / CAN Bus Sniffer & Replay (TRM Ch. 31):** `src/modules/ext/can.rs` (11-bit/29-bit CAN 2.0B model, `CanFrameTable<32>`, TWAI RX FIFO decoder), `TWAI0` on Grove `TX=GPIO43 / RX=GPIO44` under `GROVE_PINS_LOCK` with Listen-Only / Normal replay modes (`125k`–`1M` bps), and `ActiveView::ExtCan`.
 9. **2.4 GHz Wi-Fi Channel Utilization & Deauth/Jam Detector:** `src/modules/wifi/monitor.rs` (lock-free promiscuous RX frame & Deauth/Disassoc counters, peak-hold decay, `DEAUTH_ALERT_THRESHOLD_PER_SEC = 5`), `.bss` `WIFI_MONITOR_STAGING`, red LED alert feedback, and 13-channel bar chart in `ActiveView::WifiMonitor`.
+10. **Live PDM Microphone Fixed-Point FFT Spectrum Analyzer:** `src/modules/audio/fft.rs` (zero-heap Q15 64-point Radix-2 DIT FFT with Hann window, 16 frequency bands, decaying peak-hold caps, dominant frequency & VU meter), input-only I2S0 PDM RX on `GPIO39`/`GPIO42` (zero display mux contention), `.bss` `AUDIO_SPECTRUM_STAGING`, and `ActiveView::AudioSpectrum`.
 
 ---
 
@@ -425,11 +427,11 @@ GROVE_PINS_LOCK (GPIO43/44: GPS/nRF24/TWAI0/Alt IR) | AUDIO_DISPLAY_LOCK (GPIO40
 | `src/boards/mod.rs` | 55 | 3 | 0 |
 | `src/boards/t_embed_cc1101/mod.rs` | 936 | 68 | 0 |
 | `src/boards/t_embed_cc1101/xtensa_impl/led.rs` | 139 | 9 | 0 |
-| `src/core/bus.rs` | 905 | 115 | 0 |
+| `src/core/bus.rs` | 907 | 115 | 0 |
 | `src/core/bus_logic.rs` | 809 | 49 | 13 |
 | `src/core/mod.rs` | 8 | 5 | 0 |
 | `src/core/power_ctl.rs` | 34 | 2 | 0 |
-| `src/core/staging.rs` | 337 | 53 | 0 |
+| `src/core/staging.rs` | 342 | 54 | 0 |
 | `src/core/usb_config.rs` | 312 | 17 | 5 |
 | `src/hal/board.rs` | 4 | 0 | 0 |
 | `src/hal/bus.rs` | 195 | 14 | 0 |
@@ -439,8 +441,9 @@ GROVE_PINS_LOCK (GPIO43/44: GPS/nRF24/TWAI0/Alt IR) | AUDIO_DISPLAY_LOCK (GPIO40
 | `src/hal/mod.rs` | 9 | 6 | 0 |
 | `src/hal/power.rs` | 273 | 9 | 0 |
 | `src/main.rs` | 441 | 0 | 0 |
+| `src/modules/audio/fft.rs` | 294 | 9 | 3 |
 | `src/modules/audio/mic.rs` | 114 | 7 | 1 |
-| `src/modules/audio/mod.rs` | 4 | 3 | 0 |
+| `src/modules/audio/mod.rs` | 5 | 4 | 0 |
 | `src/modules/audio/rtttl.rs` | 366 | 9 | 2 |
 | `src/modules/audio/wav.rs` | 203 | 5 | 2 |
 | `src/modules/ble/advert.rs` | 733 | 66 | 4 |
@@ -496,7 +499,7 @@ GROVE_PINS_LOCK (GPIO43/44: GPS/nRF24/TWAI0/Alt IR) | AUDIO_DISPLAY_LOCK (GPIO40
 | `src/storage/mod.rs` | 4 | 4 | 0 |
 | `src/storage/sd_browser.rs` | 746 | 38 | 6 |
 | `src/storage/sd_spi.rs` | 1110 | 20 | 3 |
-| `src/tasks/audio.rs` | 736 | 1 | 0 |
+| `src/tasks/audio.rs` | 871 | 1 | 0 |
 | `src/tasks/ble.rs` | 238 | 1 | 0 |
 | `src/tasks/cli.rs` | 131 | 2 | 0 |
 | `src/tasks/ext.rs` | 615 | 1 | 0 |
@@ -508,19 +511,19 @@ GROVE_PINS_LOCK (GPIO43/44: GPS/nRF24/TWAI0/Alt IR) | AUDIO_DISPLAY_LOCK (GPIO40
 | `src/tasks/script.rs` | 516 | 1 | 0 |
 | `src/tasks/storage.rs` | 2420 | 1 | 0 |
 | `src/tasks/system.rs` | 325 | 6 | 0 |
-| `src/tasks/ui.rs` | 2295 | 1 | 0 |
+| `src/tasks/ui.rs` | 2303 | 1 | 0 |
 | `src/tasks/usb.rs` | 804 | 3 | 0 |
 | `src/tasks/wifi.rs` | 623 | 1 | 0 |
 | `src/ui/dashboard/files.rs` | 614 | 13 | 0 |
-| `src/ui/dashboard/mod.rs` | 854 | 24 | 0 |
-| `src/ui/dashboard/navigation.rs` | 762 | 4 | 0 |
+| `src/ui/dashboard/mod.rs` | 859 | 24 | 0 |
+| `src/ui/dashboard/navigation.rs` | 770 | 4 | 0 |
 | `src/ui/dashboard/nfc_ir.rs` | 531 | 1 | 0 |
 | `src/ui/dashboard/rf.rs` | 614 | 8 | 0 |
-| `src/ui/dashboard/system.rs` | 981 | 2 | 0 |
+| `src/ui/dashboard/system.rs` | 1057 | 2 | 0 |
 | `src/ui/dashboard/tests.rs` | 552 | 0 | 11 |
 | `src/ui/dashboard/wifi_ble.rs` | 556 | 5 | 0 |
 | `src/ui/keyboard.rs` | 437 | 24 | 2 |
 | `src/ui/layout.rs` | 310 | 28 | 2 |
-| `src/ui/menu.rs` | 548 | 15 | 2 |
+| `src/ui/menu.rs` | 551 | 15 | 2 |
 | `src/ui/mod.rs` | 4 | 4 | 0 |
-| **Total (105 files)** | **49,179** | **1,661** | **170** |
+| **Total (106 files)** | **49,716** | **1,672** | **173** |

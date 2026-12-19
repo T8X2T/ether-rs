@@ -8,22 +8,26 @@ use crate::{
     hal::bus::SPI_TRANSACTION_GATE,
     modules::{
         audio::{
+            fft::FFT_SIZE,
             rtttl::{BUILTIN_RTTTLS, RtttlIter, ToneSynth, WaveShape},
             wav::{build_wav_header, parse_wav_header, pcm_chunk_to_i2s_stereo},
         },
         audio_mic::{MIC_PCM_RATE_HZ, PDM_BYTES_PER_SAMPLE, PdmDecimator, compute_vu_pct},
     },
-    sys::bus::{
-        APP_EVENTS, AUDIO_BUSY, AUDIO_COMMANDS, AUDIO_REC_SECS, AUDIO_VU_PCT, AppEvent,
-        AudioCommand, WebUiSdRequest, WebUiSdResponse, webui_sd_rpc, webui_sd_rpc_read,
-        webui_sd_rpc_write,
+    sys::{
+        bus::{
+            APP_EVENTS, AUDIO_BUSY, AUDIO_COMMANDS, AUDIO_REC_SECS, AUDIO_VU_PCT, AppEvent,
+            AudioCommand, WebUiSdRequest, WebUiSdResponse, webui_sd_rpc, webui_sd_rpc_read,
+            webui_sd_rpc_write,
+        },
+        staging::AUDIO_SPECTRUM_STAGING,
     },
 };
 use core::{
     fmt::Write as _,
     sync::atomic::{AtomicU8, Ordering},
 };
-use embassy_time::{Duration, Timer};
+use embassy_time::{Duration, Instant, Timer};
 use esp_hal::{
     dma::DmaDescriptor,
     i2s::master::{DataFormat, I2s, Standard},
@@ -176,6 +180,9 @@ pub async fn audio_task(mut audio: AudioResources) {
             }
             AudioCommand::StartMicRec => {
                 deferred_cmd = record_pdm_mic_wav(&mut audio, scratch).await;
+            }
+            AudioCommand::StartSpectrum => {
+                deferred_cmd = run_mic_spectrum(&mut audio, scratch).await;
             }
         }
     }
@@ -733,4 +740,132 @@ async fn flush_pcm_sector(
         AUDIO_REC_SECS.store(*total_pcm_bytes / (MIC_PCM_RATE_HZ * 2), Ordering::Relaxed);
     }
     ok
+}
+
+async fn run_mic_spectrum(
+    audio: &mut AudioResources,
+    scratch: &mut AudioScratch,
+) -> Option<AudioCommand> {
+    {
+        let mut snap = AUDIO_SPECTRUM_STAGING.lock().await;
+        snap.reset();
+    }
+    AUDIO_VU_PCT.store(0, Ordering::Release);
+    AUDIO_BUSY.store(true, Ordering::Release);
+    let _ = APP_EVENTS.try_send(AppEvent::AudioSpectrumUpdated);
+
+    let mut deferred: Option<AudioCommand> = None;
+
+    {
+        scratch.dma_buf.fill(0xAA);
+        // Input-only I2S0 PDM RX on GPIO39 (CLK) / GPIO42 (DIN); never drives GPIO40 (TFT_RST),
+        // so ST7789 display updates on Core 1 run concurrently without mux contention.
+        let i2s = I2s::new(
+            audio.i2s0.reborrow(),
+            Standard::Philips,
+            DataFormat::Data16Channel16,
+            Rate::from_hz(PDM_I2S_FRAME_RATE_HZ),
+            audio.dma_ch1.reborrow(),
+        )
+        .into_async();
+
+        let i2s_rx = i2s
+            .i2s_rx
+            .with_bclk(audio.mclk_mic_clk.reborrow())
+            .with_din(audio.mic_data.reborrow())
+            // SAFETY: `audio_task` is the sole owner of `I2S0`/`DMA_CH1` RX descriptors, and no
+            // concurrent I2S RX transfer is active while building this channel.
+            .build(unsafe { rx_descriptors_exclusive() });
+
+        if let Ok(mut transfer) = i2s_rx.read_dma_circular_async(&mut scratch.dma_buf) {
+            let mut decimator = PdmDecimator::new();
+            let mut rem_len = 0usize;
+            let mut pcm_fill = 0usize;
+            // Discard initial ~20 ms PDM mic power-up settling clocks.
+            let mut warmup_bytes_left: usize = 2560;
+            let mut last_ui_update = Instant::now();
+            const UI_UPDATE_INTERVAL: Duration = Duration::from_millis(55);
+
+            'spec: loop {
+                if let Some(next_cmd) = poll_interrupt_cmd() {
+                    deferred = next_cmd;
+                    break 'spec;
+                }
+
+                let popped = match transfer.pop(&mut scratch.pdm_pop_buf).await {
+                    Ok(n) if n > 0 => n,
+                    Ok(_) => {
+                        Timer::after(Duration::from_millis(1)).await;
+                        continue;
+                    }
+                    Err(_) => break 'spec,
+                };
+
+                if warmup_bytes_left > 0 {
+                    warmup_bytes_left = warmup_bytes_left.saturating_sub(popped);
+                    continue;
+                }
+
+                let mut pos = 0usize;
+                if rem_len > 0 {
+                    let need = PDM_BYTES_PER_SAMPLE - rem_len;
+                    if popped < need {
+                        scratch.pdm_rem_buf[rem_len..rem_len + popped]
+                            .copy_from_slice(&scratch.pdm_pop_buf[..popped]);
+                        rem_len += popped;
+                        continue;
+                    }
+                    scratch.pdm_rem_buf[rem_len..PDM_BYTES_PER_SAMPLE]
+                        .copy_from_slice(&scratch.pdm_pop_buf[..need]);
+                    pos = need;
+                    rem_len = 0;
+
+                    let mut one = [0i16; 1];
+                    let _ = decimator.decimate(&scratch.pdm_rem_buf, &mut one);
+                    scratch.mono_pcm[pcm_fill] = one[0];
+                    pcm_fill += 1;
+                }
+
+                while pos < popped {
+                    if pcm_fill >= FFT_SIZE {
+                        if last_ui_update.elapsed() >= UI_UPDATE_INTERVAL {
+                            let vu = {
+                                let mut snap = AUDIO_SPECTRUM_STAGING.lock().await;
+                                snap.process_pcm_frame(
+                                    &scratch.mono_pcm[..FFT_SIZE],
+                                    MIC_PCM_RATE_HZ,
+                                );
+                                snap.vu_pct
+                            };
+                            AUDIO_VU_PCT.store(vu, Ordering::Relaxed);
+                            last_ui_update = Instant::now();
+                            let _ = APP_EVENTS.try_send(AppEvent::AudioSpectrumUpdated);
+                        }
+                        pcm_fill = 0;
+                    }
+
+                    let avail_bytes = popped - pos;
+                    if avail_bytes < PDM_BYTES_PER_SAMPLE {
+                        scratch.pdm_rem_buf[..avail_bytes]
+                            .copy_from_slice(&scratch.pdm_pop_buf[pos..popped]);
+                        rem_len = avail_bytes;
+                        break;
+                    }
+
+                    let room = FFT_SIZE - pcm_fill;
+                    let (used, written) = decimator.decimate(
+                        &scratch.pdm_pop_buf[pos..popped],
+                        &mut scratch.mono_pcm[pcm_fill..pcm_fill + room],
+                    );
+                    pos += used;
+                    pcm_fill += written;
+                }
+            }
+        }
+    }
+
+    audio.restore_display_idle();
+    AUDIO_VU_PCT.store(0, Ordering::Release);
+    AUDIO_BUSY.store(false, Ordering::Release);
+    deferred
 }

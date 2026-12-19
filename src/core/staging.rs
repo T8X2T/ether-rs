@@ -1,5 +1,7 @@
 //! Static resource cells and cross-task staging buffers (zero heap allocation).
 
+#[cfg(feature = "has-audio")]
+use crate::modules::audio::fft::AudioSpectrumSnapshot;
 #[cfg(feature = "has-wifi")]
 use crate::modules::wifi::monitor::WifiMonitorSnapshot;
 #[cfg(feature = "has-gps")]
@@ -299,6 +301,9 @@ pub static WIFI_DHCP_SCRATCH: ByteScratchSlot<2304> = ByteScratchSlot::new();
 pub static WIFI_DNS_SCRATCH: ByteScratchSlot<2048> = ByteScratchSlot::new();
 #[cfg(feature = "has-wifi")]
 pub static WIFI_HTTP_SCRATCH: ByteScratchSlot<4096> = ByteScratchSlot::new();
+#[cfg(feature = "has-audio")]
+pub static AUDIO_SPECTRUM_STAGING: Mutex<CriticalSectionRawMutex, AudioSpectrumSnapshot> =
+    Mutex::new(AudioSpectrumSnapshot::new());
 #[cfg(feature = "has-wifi")]
 pub static WIFI_MONITOR_STAGING: Mutex<CriticalSectionRawMutex, WifiMonitorSnapshot> =
     Mutex::new(WifiMonitorSnapshot::new());

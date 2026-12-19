@@ -462,6 +462,82 @@ impl DashboardState {
         .draw(display);
     }
 
+    #[cfg(all(target_arch = "xtensa", feature = "has-audio"))]
+    pub(super) async fn draw_audio_spectrum(
+        &self,
+        display: &mut impl DisplayPort,
+        layout: &Layout,
+        p: &DrawPalette,
+    ) {
+        let (pri, dim, warn, chg, text_pri, text_sec, text_chg) = (
+            p.pri, p.dim, p.warn, p.chg, p.text_pri, p.text_sec, p.text_chg,
+        );
+        let snap = *crate::sys::staging::AUDIO_SPECTRUM_STAGING.lock().await;
+
+        let mut hdr: String<40> = String::new();
+        if snap.peak_freq_hz > 0 {
+            let _ = write!(hdr, "Peak:{:>4}Hz  VU:{:>3}%", snap.peak_freq_hz, snap.vu_pct);
+        } else {
+            let _ = write!(hdr, "Peak:----Hz  VU:{:>3}%", snap.vu_pct);
+        }
+        let _ = Text::new(&hdr, layout.point(8, 34), text_pri).draw(display);
+
+        // Compact VU meter bar on the right side of the header row.
+        let _ = Rectangle::new(layout.point(228, 25), layout.size(84, 10))
+            .into_styled(PrimitiveStyle::with_stroke(dim, 1))
+            .draw(display);
+        let vu_w = ((snap.vu_pct.min(100) as u32) * 80) / 100;
+        if vu_w > 0 {
+            let vu_col = if snap.vu_pct >= 80 { warn } else { pri };
+            let _ = Rectangle::new(layout.point(230, 27), layout.size(vu_w, 6))
+                .into_styled(PrimitiveStyle::with_fill(vu_col))
+                .draw(display);
+        }
+
+        // 16-band FFT spectrum bar chart with decaying peak-hold caps.
+        let chart_top: i32 = 46;
+        let chart_bottom: i32 = 132;
+        let max_h = (chart_bottom - chart_top) as u16;
+        let _ = Rectangle::new(
+            layout.point(6, chart_top - 2),
+            layout.panel_size(6, 6, (max_h + 4) as u32),
+        )
+        .into_styled(PrimitiveStyle::with_stroke(dim, 1))
+        .draw(display);
+
+        for i in 0..crate::modules::audio::fft::SPECTRUM_BARS {
+            let x = 14 + (i as i32) * 18;
+            let bar_h = snap.bar_height(i, max_h);
+            let peak_h = snap.peak_height(i, max_h);
+            if bar_h > 0 {
+                let y_top = chart_bottom - bar_h as i32;
+                let fill = if snap.bars[i] >= 85 { warn } else { pri };
+                let _ = Rectangle::new(layout.point(x, y_top), layout.size(14, bar_h as u32))
+                    .into_styled(PrimitiveStyle::with_fill(fill))
+                    .draw(display);
+            }
+            if peak_h > 0 {
+                let y_peak = (chart_bottom - peak_h as i32).max(chart_top);
+                let _ = Rectangle::new(layout.point(x, y_peak), layout.size(14, 2))
+                    .into_styled(PrimitiveStyle::with_fill(chg))
+                    .draw(display);
+            }
+        }
+
+        let _ = Text::new("0.25k", layout.point(10, 144), text_sec).draw(display);
+        let _ = Text::new("2k", layout.point(86, 144), text_sec).draw(display);
+        let _ = Text::new("4k", layout.point(156, 144), text_sec).draw(display);
+        let _ = Text::new("6k", layout.point(228, 144), text_sec).draw(display);
+        let _ = Text::new("8kHz", layout.point(284, 144), text_sec).draw(display);
+
+        let _ = Text::new(
+            "[PDM 16kHz 64pt FFT   BACK: Stop]",
+            layout.footer_point(6, 0),
+            text_chg,
+        )
+        .draw(display);
+    }
+
     #[cfg(target_arch = "xtensa")]
     pub(super) fn draw_sd_info(
         &self,

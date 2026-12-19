@@ -131,6 +131,7 @@ pub enum ActiveView {
     UsbMsc,
     AudioPlayer,
     AudioMic,
+    AudioSpectrum,
     Nrf24Scanner,
     Nrf24Sniffer,
     ExtGps,
@@ -752,6 +753,7 @@ impl DashboardState {
                     | ActiveView::ExtGps
                     | ActiveView::Wardriving
                     | ActiveView::WifiMonitor
+                    | ActiveView::AudioSpectrum
                     | ActiveView::ExtSensors
                     | ActiveView::ExtCan
                     | ActiveView::ScriptRunner
@@ -822,6 +824,7 @@ impl DashboardState {
             | ActiveView::ExtGps
             | ActiveView::Wardriving
             | ActiveView::WifiMonitor
+            | ActiveView::AudioSpectrum
             | ActiveView::ExtSensors
             | ActiveView::ExtCan
             | ActiveView::ScriptRunner => {}
@@ -843,6 +846,8 @@ impl DashboardState {
             ActiveView::Wardriving => self.draw_wardriving(display, layout, &p).await,
             #[cfg(feature = "has-wifi")]
             ActiveView::WifiMonitor => self.draw_wifi_monitor(display, layout, &p).await,
+            #[cfg(feature = "has-audio")]
+            ActiveView::AudioSpectrum => self.draw_audio_spectrum(display, layout, &p).await,
             #[cfg(feature = "has-grove-sensors")]
             ActiveView::ExtSensors => self.draw_ext_sensors(display, layout, &p).await,
             #[cfg(feature = "has-grove-sensors")]

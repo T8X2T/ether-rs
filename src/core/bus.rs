@@ -325,6 +325,7 @@ pub enum AudioCommand {
         filename: String<64>,
     },
     StartMicRec,
+    StartSpectrum,
     SetVolume(u8),
     Stop,
 }
@@ -480,6 +481,7 @@ pub enum AppEvent {
         running: bool,
     },
     AudioStatus(&'static str),
+    AudioSpectrumUpdated,
     Nrf24Status {
         detected: bool,
     },

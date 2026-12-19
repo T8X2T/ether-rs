@@ -534,6 +534,14 @@ impl DashboardState {
                 self.dirty_body = true;
                 Some(entry.action)
             }
+            MenuAction::AudioSpectrum => {
+                self.active_view = ActiveView::AudioSpectrum;
+                self.active_title = "Mic Spectrum FFT";
+                self.audio_vu_pct = 0;
+                self.dirty_status = true;
+                self.dirty_body = true;
+                Some(entry.action)
+            }
             MenuAction::Nrf24Scanner => {
                 self.active_view = ActiveView::Nrf24Scanner;
                 self.active_title = "nRF24 2.4G Scan";
