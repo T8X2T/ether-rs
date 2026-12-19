@@ -552,6 +552,35 @@ pub fn active_keymap() -> KeymapLayout {
 pub static MSC_SD_RPC_GATE: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
 pub static SD_QUIESCING: AtomicBool = AtomicBool::new(false);
 
+pub static MSC_SD_CONSECUTIVE_TIMEOUTS: AtomicU8 = AtomicU8::new(0);
+pub static WEBUI_SD_CONSECUTIVE_TIMEOUTS: AtomicU8 = AtomicU8::new(0);
+
+/// Bounded backoff (ms) applied after consecutive SPI2/SD RPC timeouts so a
+/// stalled or removed card cannot cause tight retry livelock on the executor.
+pub const fn bus_timeout_backoff_ms(consecutive_timeouts: u8) -> u64 {
+    match consecutive_timeouts {
+        0 => 0,
+        1 => 10,
+        2 => 25,
+        3 => 50,
+        _ => 100,
+    }
+}
+
+/// Bounded backoff (in 2-second WDT ticks) applied after repeated I2C0 bus
+/// recovery cycles (`2s -> 4s -> 8s -> 16s -> 30s` cap) while still keeping
+/// `wdt0` fed every 2 seconds.
+pub const fn i2c_recovery_backoff_ticks(consecutive_recoveries: u8) -> u8 {
+    match consecutive_recoveries {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        3 => 4,
+        4 => 8,
+        _ => 15,
+    }
+}
+
 async fn msc_sd_rpc_locked(req: MscSdRequest) -> Option<MscSdResponse> {
     if SD_QUIESCING.load(Ordering::Acquire) {
         return None;
@@ -559,23 +588,47 @@ async fn msc_sd_rpc_locked(req: MscSdRequest) -> Option<MscSdResponse> {
     let req_id = MSC_SD_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
     while MSC_SD_REQ.try_receive().is_ok() {}
     MSC_SD_RESP.reset();
-    with_timeout(
+    if with_timeout(
         Duration::from_secs(2),
         MSC_SD_REQ.send(TaggedMscSdRequest { req_id, req }),
     )
     .await
-    .ok()?;
+    .is_err()
+    {
+        while MSC_SD_REQ.try_receive().is_ok() {}
+        MSC_SD_RESP.reset();
+        let n = MSC_SD_CONSECUTIVE_TIMEOUTS
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        embassy_time::Timer::after(Duration::from_millis(bus_timeout_backoff_ms(n))).await;
+        return None;
+    }
 
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         let now = Instant::now();
         if now >= deadline {
+            while MSC_SD_REQ.try_receive().is_ok() {}
+            MSC_SD_RESP.reset();
+            let n = MSC_SD_CONSECUTIVE_TIMEOUTS
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
+            embassy_time::Timer::after(Duration::from_millis(bus_timeout_backoff_ms(n))).await;
             return None;
         }
-        let msg = with_timeout(deadline - now, MSC_SD_RESP.wait()).await.ok()?;
+        let Ok(msg) = with_timeout(deadline - now, MSC_SD_RESP.wait()).await else {
+            while MSC_SD_REQ.try_receive().is_ok() {}
+            MSC_SD_RESP.reset();
+            let n = MSC_SD_CONSECUTIVE_TIMEOUTS
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
+            embassy_time::Timer::after(Duration::from_millis(bus_timeout_backoff_ms(n))).await;
+            return None;
+        };
         if let Some(resp) =
             crate::modules::usb::msc::match_msc_rpc_response(req_id, msg.req_id, msg.resp)
         {
+            MSC_SD_CONSECUTIVE_TIMEOUTS.store(0, Ordering::Relaxed);
             return Some(resp);
         }
     }
@@ -628,23 +681,45 @@ async fn webui_sd_rpc_locked(req: WebUiSdRequest) -> Option<WebUiSdResponse> {
     let req_id = WEBUI_SD_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
     while WEBUI_SD_REQ.try_receive().is_ok() {}
     WEBUI_SD_RESP.reset();
-    with_timeout(
+    if with_timeout(
         Duration::from_secs(5),
         WEBUI_SD_REQ.send(TaggedWebUiSdRequest { req_id, req }),
     )
     .await
-    .ok()?;
+    .is_err()
+    {
+        while WEBUI_SD_REQ.try_receive().is_ok() {}
+        WEBUI_SD_RESP.reset();
+        let n = WEBUI_SD_CONSECUTIVE_TIMEOUTS
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        embassy_time::Timer::after(Duration::from_millis(bus_timeout_backoff_ms(n))).await;
+        return None;
+    }
 
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let now = Instant::now();
         if now >= deadline {
+            while WEBUI_SD_REQ.try_receive().is_ok() {}
+            WEBUI_SD_RESP.reset();
+            let n = WEBUI_SD_CONSECUTIVE_TIMEOUTS
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
+            embassy_time::Timer::after(Duration::from_millis(bus_timeout_backoff_ms(n))).await;
             return None;
         }
-        let msg = with_timeout(deadline - now, WEBUI_SD_RESP.wait())
-            .await
-            .ok()?;
+        let Ok(msg) = with_timeout(deadline - now, WEBUI_SD_RESP.wait()).await else {
+            while WEBUI_SD_REQ.try_receive().is_ok() {}
+            WEBUI_SD_RESP.reset();
+            let n = WEBUI_SD_CONSECUTIVE_TIMEOUTS
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
+            embassy_time::Timer::after(Duration::from_millis(bus_timeout_backoff_ms(n))).await;
+            return None;
+        };
         if msg.req_id == req_id {
+            WEBUI_SD_CONSECUTIVE_TIMEOUTS.store(0, Ordering::Relaxed);
             return Some(msg.resp);
         }
     }

@@ -6,6 +6,7 @@ use crate::{
     hal::{board::recover_i2c0_runtime, power::BatteryMonitor},
     sys::bus::{
         BATTERY_TELEMETRY, POWER_COMMANDS, PowerCommand, TELEMETRY_SNAPSHOT, WDT_FEED_SIGNAL,
+        i2c_recovery_backoff_ticks,
     },
 };
 #[cfg(feature = "has-led")]
@@ -52,6 +53,8 @@ pub async fn power_gauge_task(devs: PowerGaugeDevices, mut wdt: Wdt<TIMG0<'stati
     }
 
     let mut consecutive_i2c_errs: u8 = 0;
+    let mut consecutive_recoveries: u8 = 0;
+    let mut backoff_ticks_remaining: u8 = 0;
 
     loop {
         wdt.feed();
@@ -62,50 +65,63 @@ pub async fn power_gauge_task(devs: PowerGaugeDevices, mut wdt: Wdt<TIMG0<'stati
         )
         .await
         {
-            Either3::First(()) => match embassy_time::with_timeout(
-                Duration::from_secs(2),
-                mon.read_telemetry(),
-            )
-            .await
-            {
-                Ok(Ok(telem)) => {
-                    consecutive_i2c_errs = 0;
-                    {
-                        let mut snap = TELEMETRY_SNAPSHOT.lock().await;
-                        snap.voltage_mv = telem.voltage_mv;
-                        snap.current_ma = telem.current_ma;
-                        snap.soc_pct = telem.soc_pct;
-                        snap.charge_state = telem.charge_state;
-                    }
-                    let _ = BATTERY_TELEMETRY.try_send(telem);
+            Either3::First(()) => {
+                if backoff_ticks_remaining > 0 {
+                    backoff_ticks_remaining -= 1;
+                    continue;
                 }
-                Ok(Err(())) | Err(_) => {
-                    consecutive_i2c_errs = consecutive_i2c_errs.saturating_add(1);
-                    if consecutive_i2c_errs >= 3 {
-                        wdt.feed();
-                        recover_i2c0_runtime(mon.i2c_bus()).await;
-                        wdt.feed();
-                        let _ = mon.init().await;
-                        wdt.feed();
+                match embassy_time::with_timeout(Duration::from_secs(2), mon.read_telemetry()).await
+                {
+                    Ok(Ok(telem)) => {
                         consecutive_i2c_errs = 0;
+                        consecutive_recoveries = 0;
+                        {
+                            let mut snap = TELEMETRY_SNAPSHOT.lock().await;
+                            snap.voltage_mv = telem.voltage_mv;
+                            snap.current_ma = telem.current_ma;
+                            snap.soc_pct = telem.soc_pct;
+                            snap.charge_state = telem.charge_state;
+                        }
+                        let _ = BATTERY_TELEMETRY.try_send(telem);
+                    }
+                    Ok(Err(())) | Err(_) => {
+                        consecutive_i2c_errs = consecutive_i2c_errs.saturating_add(1);
+                        if consecutive_i2c_errs >= 3 {
+                            wdt.feed();
+                            recover_i2c0_runtime(mon.i2c_bus()).await;
+                            wdt.feed();
+                            let _ = embassy_time::with_timeout(Duration::from_secs(2), mon.init())
+                                .await;
+                            wdt.feed();
+                            consecutive_i2c_errs = 0;
+                            consecutive_recoveries = consecutive_recoveries.saturating_add(1);
+                            backoff_ticks_remaining =
+                                i2c_recovery_backoff_ticks(consecutive_recoveries);
+                        }
                     }
                 }
-            },
+            }
             Either3::Second(PowerCommand::SetOtg(enable)) => {
                 if embassy_time::with_timeout(Duration::from_secs(2), mon.set_otg_boost(enable))
                     .await
                     .is_ok_and(|r| r.is_ok())
                 {
                     consecutive_i2c_errs = 0;
+                    consecutive_recoveries = 0;
+                    backoff_ticks_remaining = 0;
                 } else {
                     consecutive_i2c_errs = consecutive_i2c_errs.saturating_add(1);
                     if consecutive_i2c_errs >= 3 {
                         wdt.feed();
                         recover_i2c0_runtime(mon.i2c_bus()).await;
                         wdt.feed();
-                        let _ = mon.init().await;
+                        let _ = embassy_time::with_timeout(Duration::from_secs(2), mon.init())
+                            .await;
                         wdt.feed();
                         consecutive_i2c_errs = 0;
+                        consecutive_recoveries = consecutive_recoveries.saturating_add(1);
+                        backoff_ticks_remaining =
+                            i2c_recovery_backoff_ticks(consecutive_recoveries);
                     }
                 }
             }

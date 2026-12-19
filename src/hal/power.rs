@@ -162,36 +162,41 @@ impl BatteryMonitor {
 
         let op_status = self.read_gauge_u16(0x3A).await?;
         let was_sealed = ((op_status >> 1) & 0x03) == 0b11;
-        if was_sealed {
-            self.write_gauge_u16(0x00, 0x0414).await?;
-            Timer::after(Duration::from_millis(2)).await;
-            self.write_gauge_u16(0x00, 0x3672).await?;
-            Timer::after(Duration::from_millis(2)).await;
-        }
-
-        // Full-access + enter CFGUPDATE (matching Bruce `bq27220.cpp::setDesignCap`)
-        self.write_gauge_u16(0x00, 0xFFFF).await?;
-        Timer::after(Duration::from_millis(2)).await;
-        self.write_gauge_u16(0x00, 0xFFFF).await?;
-        Timer::after(Duration::from_millis(2)).await;
-        self.write_gauge_u16(0x00, 0x0090).await?;
-        Timer::after(Duration::from_millis(2)).await;
-
-        let mut entered = false;
-        for _ in 0..10 {
-            if let Ok(st) = self.read_gauge_u16(0x3A).await
-                && ((st >> 10) & 1) != 0
-            {
-                entered = true;
-                break;
-            }
-            Timer::after(Duration::from_millis(50)).await;
-        }
-        if !entered {
-            return Err(());
-        }
+        let mut unsealed = false;
+        let mut cfgupdate_requested = false;
 
         let update_res: Result<(), ()> = async {
+            if was_sealed {
+                self.write_gauge_u16(0x00, 0x0414).await?;
+                Timer::after(Duration::from_millis(2)).await;
+                self.write_gauge_u16(0x00, 0x3672).await?;
+                Timer::after(Duration::from_millis(2)).await;
+                unsealed = true;
+            }
+
+            // Full-access + enter CFGUPDATE
+            self.write_gauge_u16(0x00, 0xFFFF).await?;
+            Timer::after(Duration::from_millis(2)).await;
+            self.write_gauge_u16(0x00, 0xFFFF).await?;
+            Timer::after(Duration::from_millis(2)).await;
+            self.write_gauge_u16(0x00, 0x0090).await?;
+            cfgupdate_requested = true;
+            Timer::after(Duration::from_millis(2)).await;
+
+            let mut entered = false;
+            for _ in 0..10 {
+                if let Ok(st) = self.read_gauge_u16(0x3A).await
+                    && ((st >> 10) & 1) != 0
+                {
+                    entered = true;
+                    break;
+                }
+                Timer::after(Duration::from_millis(50)).await;
+            }
+            if !entered {
+                return Err(());
+            }
+
             for ram_addr in [0x929Fu16, 0x929Du16] {
                 self.write_gauge_u16(0x3E, ram_addr).await?;
                 Timer::after(Duration::from_millis(2)).await;
@@ -212,19 +217,25 @@ impl BatteryMonitor {
         }
         .await;
 
-        // Always attempt EXIT_CFG_UPDATE_REINIT (0x0091) so BQ27220 is never left halted in CFGUPDATE.
-        let exit_res = self.write_gauge_u16(0x00, 0x0091).await;
-        Timer::after(Duration::from_millis(2)).await;
-        for _ in 0..10 {
-            if let Ok(st) = self.read_gauge_u16(0x3A).await
-                && ((st >> 10) & 1) == 0
-            {
-                break;
+        // Always unwind CFGUPDATE (0x0091) and restore SEALED (0x0030) on error so
+        // BQ27220 is never left halted or unsealed after transient I2C failures.
+        let exit_res = if cfgupdate_requested {
+            let res = self.write_gauge_u16(0x00, 0x0091).await;
+            Timer::after(Duration::from_millis(2)).await;
+            for _ in 0..10 {
+                if let Ok(st) = self.read_gauge_u16(0x3A).await
+                    && ((st >> 10) & 1) == 0
+                {
+                    break;
+                }
+                Timer::after(Duration::from_millis(50)).await;
             }
-            Timer::after(Duration::from_millis(50)).await;
-        }
+            res
+        } else {
+            Ok(())
+        };
 
-        if was_sealed {
+        if was_sealed && unsealed {
             let _ = self.write_gauge_u16(0x00, 0x0030).await;
         }
         update_res?;
