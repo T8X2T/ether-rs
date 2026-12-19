@@ -1,0 +1,847 @@
+use super::*;
+
+impl DashboardState {
+    pub fn enter_ducky_view(&mut self, script_name: &str) {
+        self.active_view = ActiveView::UsbDucky;
+        self.active_title = "USB Ducky";
+        self.ducky_script_name.clear();
+        let _ = self.ducky_script_name.push_str(script_name);
+        self.ducky_reports_sent = 0;
+        self.ducky_lines = 0;
+        self.ducky_running = true;
+        self.dirty_status = true;
+        self.dirty_body = true;
+    }
+
+
+    pub fn enter_script_runner(&mut self) {
+        self.active_view = ActiveView::ScriptRunner;
+        self.active_title = "Script VM";
+        self.dirty_status = true;
+        self.dirty_body = true;
+    }
+
+
+    #[cfg(target_arch = "xtensa")]
+    pub(super) fn draw_header(
+        &self,
+        display: &mut impl DisplayPort,
+        layout: &Layout,
+        strip_y: u16,
+        p: &DrawPalette,
+    ) {
+        let (pri, dim, warn, text_pri, text_sec, text_sel, text_warn, text_chg) = (
+            p.pri, p.dim, p.warn, p.text_pri, p.text_sec, p.text_sel, p.text_warn, p.text_chg,
+        );
+        if strip_y < layout.header().bottom() {
+            if let Some(sec_left) = self.sleep_countdown {
+                let _ = Rectangle::new(layout.point(0, 0), layout.panel_size(0, 0, 22))
+                    .into_styled(PrimitiveStyle::with_fill(warn))
+                    .draw(display);
+                let mut msg: String<32> = String::new();
+                let _ = write!(msg, "DEEP SLEEP IN {}/3", sec_left);
+                let _ = Text::new(&msg, layout.header_point(96), text_sel).draw(display);
+            } else if let Some(toast) = self.toast_msg {
+                let _ = Rectangle::new(layout.point(0, 0), layout.panel_size(0, 0, 22))
+                    .into_styled(PrimitiveStyle::with_fill(pri))
+                    .draw(display);
+                let _ = Text::new(toast, layout.header_point(8), text_sel).draw(display);
+            } else {
+                let _ = Text::new(self.active_title, layout.header_point(6), text_pri)
+                    .draw(display);
+
+                if BOARD_CAPABILITIES.sd {
+                    let sd_style = if self.sd_mounted { text_pri } else { text_warn };
+                    let _ = Text::new(
+                        if self.sd_mounted { "SD:OK" } else { "NO SD" },
+                        layout.header_point(164),
+                        sd_style,
+                    )
+                    .draw(display);
+                }
+
+                if BOARD_CAPABILITIES.battery_gauge {
+                    let mut bat: String<24> = String::new();
+                    format_battery_status(
+                        self.battery_soc,
+                        self.battery_mv,
+                        self.battery_charging,
+                        &mut bat,
+                    );
+                    let bat_style = if self.battery_charging {
+                        text_chg
+                    } else {
+                        text_sec
+                    };
+                    let _ = Text::new(&bat, layout.header_point(204), bat_style).draw(display);
+                }
+            }
+
+            let _ = Line::new(
+                layout.point(0, 21),
+                layout.point(DESIGN_WIDTH as i32 - 1, 21),
+            )
+            .into_styled(PrimitiveStyle::with_stroke(dim, 1))
+            .draw(display);
+        }
+    }
+
+    #[cfg(target_arch = "xtensa")]
+    pub(super) fn draw_menu(
+        &self,
+        display: &mut impl DisplayPort,
+        layout: &Layout,
+        p: &DrawPalette,
+    ) {
+        let (pri, dim, text_pri, text_sec, text_sel) =
+            (p.pri, p.dim, p.text_pri, p.text_sec, p.text_sel);
+        let visible_rows = layout.visible_rows(28, 26, 22, false);
+        let start = visible_window_start(self.nav.selected, visible_rows);
+        for (row, entry) in self
+            .nav
+            .list
+            .as_slice()
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(visible_rows)
+        {
+            let y = 28 + ((row - start) as i32 * 26);
+            let rect = Rectangle::new(layout.point(8, y), layout.panel_size(8, 8, 22));
+            if row == self.nav.selected {
+                let _ = rect
+                    .into_styled(PrimitiveStyle::with_fill(pri))
+                    .draw(display);
+                let _ = Text::new(entry.label, layout.point(16, y + 14), text_sel)
+                    .draw(display);
+            } else {
+                let _ = rect
+                    .into_styled(PrimitiveStyle::with_stroke(dim, 1))
+                    .draw(display);
+                let _ = Text::new(entry.label, layout.point(16, y + 14), text_sec)
+                    .draw(display);
+            }
+            if matches!(
+                entry.action,
+                MenuAction::ConfigDisplayBrightness
+                    | MenuAction::ConfigOtgBoost
+                    | MenuAction::ConfigUsbStorage
+                    | MenuAction::ConfigSerialCli
+                    | MenuAction::ConfigLedColor
+                    | MenuAction::ConfigLedBrightness
+                    | MenuAction::ConfigKeymap
+                    | MenuAction::IrCyclePins
+                    | MenuAction::SubGhzCycleFreq
+                    | MenuAction::WifiToggleHopMode
+            ) {
+                let st = if row == self.nav.selected {
+                    text_sel
+                } else {
+                    text_pri
+                };
+                let mut badge: String<12> = String::new();
+                match entry.action {
+                    MenuAction::ConfigDisplayBrightness => {
+                        let _ = badge.push_str(self.display_brightness.label());
+                    }
+                    MenuAction::ConfigOtgBoost => {
+                        let _ = badge.push_str(if self.otg_boost { "ON" } else { "OFF" });
+                    }
+                    MenuAction::ConfigUsbStorage => {
+                        let _ = badge.push_str(if self.usb_msc_enabled {
+                            "ON"
+                        } else {
+                            "OFF"
+                        });
+                    }
+                    MenuAction::ConfigSerialCli => {
+                        let _ = badge.push_str(if self.serial_cli_enabled {
+                            "ON"
+                        } else {
+                            "OFF"
+                        });
+                    }
+                    MenuAction::ConfigLedColor => {
+                        let _ = badge.push_str(self.led_color.label());
+                    }
+                    MenuAction::ConfigLedBrightness => {
+                        let _ = badge.push_str(self.led_brightness.label());
+                    }
+                    MenuAction::ConfigKeymap => {
+                        let _ = badge.push_str(self.keymap.label());
+                    }
+                    MenuAction::IrCyclePins => {
+                        let _ = badge.push_str(self.ir_pin_mode.short_pins());
+                    }
+                    MenuAction::SubGhzCycleFreq => {
+                        let mhz_int = self.freq_mhz as u32;
+                        let mhz_frac =
+                            ((self.freq_mhz - mhz_int as f64) * 100.0 + 0.5) as u32;
+                        let _ = write!(badge, "{}.{:02}M", mhz_int, mhz_frac);
+                    }
+                    MenuAction::WifiToggleHopMode => {
+                        let _ = badge.push_str(if self.wifi_hop_all {
+                            "ALL"
+                        } else {
+                            "1/6/11"
+                        });
+                    }
+                    _ => {}
+                }
+                let _ = Text::new(&badge, layout.point(242, y + 14), st).draw(display);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "xtensa")]
+    pub(super) fn draw_usb_ducky(
+        &self,
+        display: &mut impl DisplayPort,
+        layout: &Layout,
+        p: &DrawPalette,
+    ) {
+        let (text_pri, text_sec, text_chg) = (p.text_pri, p.text_sec, p.text_chg);
+        let mut l1: String<48> = String::new();
+        let mut l2: String<40> = String::new();
+        let mut l3: String<40> = String::new();
+        let _ = write!(
+            l1,
+            "Script: {} [{}]",
+            self.ducky_script_name,
+            self.keymap.label()
+        );
+        let _ = write!(
+            l2,
+            "State : {}",
+            if self.ducky_running {
+                "RUNNING"
+            } else {
+                "DONE / IDLE"
+            }
+        );
+        let _ = write!(
+            l3,
+            "Lines : {}  HID Reports: {}",
+            self.ducky_lines, self.ducky_reports_sent
+        );
+        let _ = Text::new(&l1, layout.point(14, 48), text_pri).draw(display);
+        let _ = Text::new(&l2, layout.point(14, 72), text_chg).draw(display);
+        let _ = Text::new(&l3, layout.point(14, 96), text_sec).draw(display);
+        let _ = Text::new("[SEL: Re-Run  BACK: Menu]", layout.point(14, 134), text_sec)
+            .draw(display);
+    }
+
+    #[cfg(target_arch = "xtensa")]
+    pub(super) fn draw_usb_remote(
+        &self,
+        display: &mut impl DisplayPort,
+        layout: &Layout,
+        p: &DrawPalette,
+    ) {
+        let (pri, text_pri, text_sec, text_sel, text_chg) =
+            (p.pri, p.text_pri, p.text_sec, p.text_sel, p.text_chg);
+        const REMOTE_ITEMS: [&str; 9] = [
+            "Mouse Jiggler",
+            "Mouse Left Click",
+            "Mouse Right Click",
+            "Media: Volume +",
+            "Media: Volume -",
+            "Media: Mute",
+            "Media: Play / Pause",
+            "Media: Next Track",
+            "Media: Prev Track",
+        ];
+        let mut hdr: String<48> = String::new();
+        let _ = write!(
+            hdr,
+            "USB HID Remote  Jiggler: {}",
+            if self.usb_jiggler_on { "ON" } else { "OFF" }
+        );
+        let _ = Text::new(&hdr, layout.point(10, 35), text_pri).draw(display);
+
+        let rows = layout.visible_rows(52, 19, 17, true);
+        let start = if self.usb_remote_selected >= rows {
+            self.usb_remote_selected + 1 - rows
+        } else {
+            0
+        };
+        for (offset, &item_label) in REMOTE_ITEMS
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(rows)
+        {
+            let idx = offset;
+            let y = 52 + ((idx - start) as i32) * 19;
+            let rect = Rectangle::new(layout.point(8, y - 12), layout.panel_size(8, 8, 17));
+            let st = if idx == self.usb_remote_selected {
+                let _ = rect
+                    .into_styled(PrimitiveStyle::with_fill(pri))
+                    .draw(display);
+                text_sel
+            } else {
+                text_sec
+            };
+            let mut line: String<44> = String::new();
+            if idx == 0 {
+                let _ = write!(
+                    line,
+                    "Mouse Jiggler (+/-4px/4s): {}",
+                    if self.usb_jiggler_on { "ON" } else { "OFF" }
+                );
+            } else {
+                let _ = line.push_str(item_label);
+            }
+            let _ = Text::new(&line, layout.point(14, y), st).draw(display);
+        }
+        let _ = Text::new(
+            "[ENC:Pick  SEL:Send/Toggle  BACK:Exit]",
+            layout.footer_point(10, 6),
+            text_chg,
+        )
+        .draw(display);
+    }
+
+    #[cfg(target_arch = "xtensa")]
+    pub(super) fn draw_usb_msc(
+        &self,
+        display: &mut impl DisplayPort,
+        layout: &Layout,
+        p: &DrawPalette,
+    ) {
+        let (text_pri, text_sec, text_chg) = (p.text_pri, p.text_sec, p.text_chg);
+        let st_lbl = if self.usb_msc_mounted {
+            "USB MSC: MOUNTED ON HOST PC"
+        } else {
+            "USB MSC: EJECTED / STANDBY"
+        };
+        let st_style = if self.usb_msc_mounted {
+            text_chg
+        } else {
+            text_pri
+        };
+        let _ = Text::new(st_lbl, layout.point(12, 42), st_style).draw(display);
+
+        let mut l1: String<48> = String::new();
+        let mut l2: String<48> = String::new();
+        let _ = write!(
+            l1,
+            "SD Card: {} ({})",
+            if self.sd_mounted { "OK" } else { "NO SD" },
+            self.sd_cap_label.as_str()
+        );
+        let _ = write!(
+            l2,
+            "Sectors: RD {}  WR {} (512B)",
+            self.usb_msc_reads, self.usb_msc_writes
+        );
+        let _ = Text::new(&l1, layout.point(12, 68), text_sec).draw(display);
+        let _ = Text::new(&l2, layout.point(12, 92), text_pri).draw(display);
+        let _ = Text::new(
+            "Local SD writes paused while mounted",
+            layout.point(12, 118),
+            text_sec,
+        )
+        .draw(display);
+        let _ = Text::new(
+            "[SEL: Mount/Eject   BACK: Eject & Exit]",
+            layout.point(12, 148),
+            text_chg,
+        )
+        .draw(display);
+    }
+
+    #[cfg(target_arch = "xtensa")]
+    pub(super) fn draw_audio_player(
+        &self,
+        display: &mut impl DisplayPort,
+        layout: &Layout,
+        p: &DrawPalette,
+    ) {
+        let (pri, text_pri, text_sec, text_sel, text_chg) =
+            (p.pri, p.text_pri, p.text_sec, p.text_sel, p.text_chg);
+        let wave_lbl = if self.audio_sine_wave {
+            "Sine"
+        } else {
+            "Square"
+        };
+        let mut hdr: String<48> = String::new();
+        let _ = write!(hdr, "I2S Speaker (Vol:{}%  Wave:{})", self.volume, wave_lbl);
+        let _ = Text::new(&hdr, layout.point(10, 35), text_pri).draw(display);
+
+        let total_items = BUILTIN_RTTTLS.len() + 2;
+        let rows = layout.visible_rows(52, 19, 17, true);
+        let start = if self.audio_selected >= rows {
+            self.audio_selected + 1 - rows
+        } else {
+            0
+        };
+        for idx in start..(start + rows).min(total_items) {
+            let y = 52 + ((idx - start) as i32) * 19;
+            let rect = Rectangle::new(layout.point(8, y - 12), layout.panel_size(8, 8, 17));
+            let st = if idx == self.audio_selected {
+                let _ = rect
+                    .into_styled(PrimitiveStyle::with_fill(pri))
+                    .draw(display);
+                text_sel
+            } else {
+                text_sec
+            };
+            let mut line: String<48> = String::new();
+            if let Some(&(title, _)) = BUILTIN_RTTTLS.get(idx) {
+                let _ = write!(line, "Play RTTTL: {}", title);
+            } else if idx == BUILTIN_RTTTLS.len() {
+                let _ = write!(line, "Waveform  : {} (SEL: Toggle)", wave_lbl);
+            } else {
+                let _ = write!(line, "Browse SD : /ether/audio (.WAV/.RTTTL)");
+            }
+            let _ = Text::new(&line, layout.point(14, y), st).draw(display);
+        }
+        let _ = Text::new(
+            "[ENC:Select  SEL:Play/Open  BACK:Stop]",
+            layout.point(10, 156),
+            text_chg,
+        )
+        .draw(display);
+    }
+
+    #[cfg(target_arch = "xtensa")]
+    pub(super) fn draw_audio_mic(
+        &self,
+        display: &mut impl DisplayPort,
+        layout: &Layout,
+        p: &DrawPalette,
+    ) {
+        let (pri, dim, warn, text_pri, text_sec, text_warn, text_chg) = (
+            p.pri, p.dim, p.warn, p.text_pri, p.text_sec, p.text_warn, p.text_chg,
+        );
+        let st_lbl = if self.audio_busy {
+            "RECORDING -> /ether/audio/REC_*.WAV"
+        } else {
+            "IDLE - Press SEL to Record .WAV"
+        };
+        let st_style = if self.audio_busy { text_warn } else { text_pri };
+        let _ = Text::new(st_lbl, layout.point(12, 42), st_style).draw(display);
+
+        let mut info: String<48> = String::new();
+        let _ = write!(
+            info,
+            "16kHz 16-bit Mono   Time: {:02}s / 60s   VU: {:>3}%",
+            self.audio_rec_secs, self.audio_vu_pct
+        );
+        let _ = Text::new(&info, layout.point(12, 66), text_sec).draw(display);
+
+        // Live VU meter bar.
+        let _ = Rectangle::new(layout.point(12, 86), layout.panel_size(12, 12, 18))
+            .into_styled(PrimitiveStyle::with_stroke(dim, 1))
+            .draw(display);
+        let meter_width = layout.panel_width(14, 14);
+        let warning_width = (meter_width * 220) / 292;
+        let fill_w = ((self.audio_vu_pct.min(100) as u32) * meter_width) / 100;
+        if fill_w > 0 {
+            let normal_w = fill_w.min(warning_width);
+            let _ = Rectangle::new(layout.point(14, 88), layout.size(normal_w, 14))
+                .into_styled(PrimitiveStyle::with_fill(pri))
+                .draw(display);
+            if fill_w > warning_width {
+                let _ = Rectangle::new(
+                    layout.point(14 + warning_width as i32, 88),
+                    layout.size(fill_w - warning_width, 14),
+                )
+                .into_styled(PrimitiveStyle::with_fill(warn))
+                .draw(display);
+            }
+        }
+        let _ =
+            Text::new("PDM Mic: available", layout.point(12, 124), text_chg).draw(display);
+        let _ = Text::new(
+            "[SEL: Rec / Stop   BACK: Save & Exit]",
+            layout.footer_point(12, 0),
+            text_sec,
+        )
+        .draw(display);
+    }
+
+    #[cfg(target_arch = "xtensa")]
+    pub(super) fn draw_sd_info(
+        &self,
+        display: &mut impl DisplayPort,
+        layout: &Layout,
+        p: &DrawPalette,
+    ) {
+        let (text_pri, text_sec, text_warn, text_chg) =
+            (p.text_pri, p.text_sec, p.text_warn, p.text_chg);
+        let mut status: String<48> = String::new();
+        if !BOARD_CAPABILITIES.sd {
+            let _ = status.push_str("SD storage not supported");
+        } else if self.sd_mounted {
+            let _ = write!(status, "SD Status : MOUNTED ({})", self.sd_cap_label);
+        } else {
+            let _ = status.push_str("SD Status : NO SD / MOUNT FAIL");
+        }
+        let st = if self.sd_mounted && BOARD_CAPABILITIES.sd {
+            text_pri
+        } else {
+            text_warn
+        };
+        let _ = Text::new(&status, layout.point(12, 46), st).draw(display);
+        let mut board_line: String<52> = String::new();
+        let _ = write!(board_line, "Board : {}", BOARD_INFO.name);
+        let _ = Text::new(&board_line, layout.point(12, 68), text_sec).draw(display);
+        let _ = Text::new(
+            "Root Dirs : /ether/{subghz,ir,nfc,scripts}",
+            layout.point(12, 90),
+            text_sec,
+        )
+        .draw(display);
+        let _ = Text::new(
+            "[SEL: Remount  BACK: Menu]",
+            layout.point(12, 146),
+            text_chg,
+        )
+        .draw(display);
+    }
+
+    #[cfg(target_arch = "xtensa")]
+    pub(super) fn draw_battery_pmic(
+        &self,
+        display: &mut impl DisplayPort,
+        layout: &Layout,
+        p: &DrawPalette,
+    ) {
+        let (text_pri, text_sec, text_warn, text_chg) =
+            (p.text_pri, p.text_sec, p.text_warn, p.text_chg);
+        if !BOARD_CAPABILITIES.battery_gauge {
+            let _ = Text::new("Battery gauge unavailable", layout.point(14, 48), text_warn)
+                .draw(display);
+        } else {
+            let mut line1: String<40> = String::new();
+            let mut line2: String<40> = String::new();
+            let mut line3: String<40> = String::new();
+            let _ = write!(line1, "Battery SoC : {}%", self.battery_soc);
+            let _ = write!(line2, "Voltage     : {} mV", self.battery_mv);
+            let _ = write!(line3, "Current     : {} mA", self.battery_ma);
+            let _ = Text::new(&line1, layout.point(14, 48), text_pri).draw(display);
+            let _ = Text::new(&line2, layout.point(14, 70), text_sec).draw(display);
+            let _ = Text::new(&line3, layout.point(14, 92), text_sec).draw(display);
+            let chg_str = if self.battery_charging {
+                "Charge      : CHARGING"
+            } else {
+                "Charge      : DISCHARGING"
+            };
+            let _ = Text::new(chg_str, layout.point(14, 114), text_chg).draw(display);
+        }
+    }
+
+    #[cfg(target_arch = "xtensa")]
+    pub(super) fn draw_device_info(
+        &self,
+        display: &mut impl DisplayPort,
+        layout: &Layout,
+        p: &DrawPalette,
+    ) {
+        let (text_pri, text_sec, text_chg) = (p.text_pri, p.text_sec, p.text_chg);
+        let mut board_line: String<52> = String::new();
+        let _ = write!(board_line, "Board : {}", BOARD_INFO.name);
+        let _ = Text::new(&board_line, layout.point(14, 42), text_pri).draw(display);
+        let mut soc_line: String<44> = String::new();
+        let _ = write!(soc_line, "SoC   : {}", BOARD_INFO.soc);
+        let _ = Text::new(&soc_line, layout.point(14, 58), text_sec).draw(display);
+        let mut ui_line: String<48> = String::new();
+        let _ = write!(
+            ui_line,
+            "UI    : {} {} TO:{}",
+            self.theme.label(),
+            self.rotation.label(),
+            self.screen_timeout_s.label()
+        );
+        let _ = Text::new(&ui_line, layout.point(14, 76), text_sec).draw(display);
+        let mut cfg_line: String<48> = String::new();
+        let _ = write!(
+            cfg_line,
+            "Cfg   : Boot:{} KB:{} Vol:{}%",
+            self.boot_app.label(),
+            self.keymap.label(),
+            self.volume
+        );
+        let _ = Text::new(&cfg_line, layout.point(14, 94), text_sec).draw(display);
+        let mut io_line: String<44> = String::new();
+        let _ = write!(
+            io_line,
+            "Input : {} (ticks: {})",
+            self.last_input_label, self.encoder_ticks
+        );
+        let _ = Text::new(&io_line, layout.point(14, 112), text_chg).draw(display);
+        let mut hardware: String<42> = String::new();
+        let mut radios: String<42> = String::new();
+        let _ = hardware.push_str("HW:");
+        let _ = radios.push_str("EXT:");
+        if BOARD_CAPABILITIES.cc1101 {
+            let _ = hardware.push_str(" CC");
+        }
+        if BOARD_CAPABILITIES.pn532 {
+            let _ = hardware.push_str(" NFC");
+        }
+        if BOARD_CAPABILITIES.ir {
+            let _ = hardware.push_str(" IR");
+        }
+        if BOARD_CAPABILITIES.sd {
+            let _ = hardware.push_str(" SD");
+        }
+        if BOARD_CAPABILITIES.audio {
+            let _ = hardware.push_str(" AUD");
+        }
+        if BOARD_CAPABILITIES.led {
+            let _ = hardware.push_str(" LED");
+        }
+        if BOARD_CAPABILITIES.battery_gauge {
+            let _ = hardware.push_str(" BAT");
+        }
+        if BOARD_CAPABILITIES.nrf24 {
+            let _ = radios.push_str(" N24");
+        }
+        if BOARD_CAPABILITIES.gps {
+            let _ = radios.push_str(" GPS");
+        }
+        if BOARD_CAPABILITIES.usb {
+            let _ = radios.push_str(" USB");
+        }
+        if BOARD_CAPABILITIES.wifi {
+            let _ = radios.push_str(" WIFI");
+        }
+        if BOARD_CAPABILITIES.ble {
+            let _ = radios.push_str(" BLE");
+        }
+        if BOARD_CAPABILITIES.power_hold {
+            let _ = radios.push_str(" PWR");
+        }
+        if BOARD_CAPABILITIES.grove_sensors {
+            let _ = radios.push_str(" GRV");
+        }
+        if hardware.len() == 3 {
+            let _ = hardware.push_str(" none");
+        }
+        if radios.len() == 4 {
+            let _ = radios.push_str(" none");
+        }
+        let _ = Text::new(&hardware, layout.point(14, 132), text_sec).draw(display);
+        let _ = Text::new(&radios, layout.point(14, 148), text_sec).draw(display);
+    }
+
+    #[cfg(all(target_arch = "xtensa", feature = "has-gps"))]
+    pub(super) async fn draw_ext_gps(
+        &self,
+        display: &mut impl DisplayPort,
+        layout: &Layout,
+        p: &DrawPalette,
+    ) {
+        let (text_pri, text_sec, text_warn, text_chg) =
+            (p.text_pri, p.text_sec, p.text_warn, p.text_chg);
+        let fix = *crate::sys::staging::GPS_FIX_STAGING.lock().await;
+        let mut l1: String<52> = String::new();
+        let mut l2: String<52> = String::new();
+        let mut l3: String<52> = String::new();
+        let mut l4: String<52> = String::new();
+        let utc = core::str::from_utf8(&fix.utc_hhmmss)
+            .ok()
+            .filter(|s| s.is_ascii() && s.len() >= 6)
+            .unwrap_or("000000");
+        let _ = write!(
+            l1,
+            "Fix: {}  Sats:{}  UTC:{}:{}:{}",
+            if fix.valid { "VALID" } else { "NO FIX" },
+            fix.sats,
+            &utc[0..2],
+            &utc[2..4],
+            &utc[4..6]
+        );
+        let _ = write!(l2, "Lat: {:.6}   Lon: {:.6}", fix.lat_deg, fix.lon_deg);
+        let _ = write!(
+            l3,
+            "Alt: {:.1}m  Spd: {:.1}km/h  NMEA:{}",
+            fix.alt_m, fix.speed_kmh, fix.sentences_rx
+        );
+        let _ = write!(
+            l4,
+            "GPS {}bps  GPX:{} ({})",
+            self.gps_baud.label(),
+            if self.gps_logging { "REC" } else { "OFF" },
+            self.gps_points
+        );
+        let st1 = if fix.valid { text_pri } else { text_warn };
+        let _ = Text::new(&l1, layout.point(8, 42), st1).draw(display);
+        let _ = Text::new(&l2, layout.point(8, 66), text_sec).draw(display);
+        let _ = Text::new(&l3, layout.point(8, 90), text_sec).draw(display);
+        let _ = Text::new(&l4, layout.point(8, 116), text_chg).draw(display);
+        let _ = Text::new(
+            "[SEL: GPX Log  HOLD: Baud  BACK: Exit]",
+            layout.footer_point(8, 0),
+            text_sec,
+        )
+        .draw(display);
+    }
+
+    #[cfg(all(target_arch = "xtensa", feature = "has-grove-sensors"))]
+    pub(super) async fn draw_ext_sensors(
+        &self,
+        display: &mut impl DisplayPort,
+        layout: &Layout,
+        p: &DrawPalette,
+    ) {
+        let (text_pri, text_sec, text_chg) = (p.text_pri, p.text_sec, p.text_chg);
+        let s = *crate::sys::staging::EXT_SENSORS_STAGING.lock().await;
+        let mut l1: String<52> = String::new();
+        let mut l2: String<52> = String::new();
+        let mut l3: String<52> = String::new();
+        let mut l4: String<52> = String::new();
+        if s.has_bme280 || s.has_bmp280 {
+            let name = if s.has_bme280 { "BME280" } else { "BMP280" };
+            let t_i = s.temp_c_x100 / 100;
+            let t_f = (s.temp_c_x100 % 100).abs();
+            let p_i = s.press_hpa_x10 / 10;
+            let p_f = s.press_hpa_x10 % 10;
+            if s.has_bme280 {
+                let _ = write!(
+                    l1,
+                    "{}(0x{:02X}): {}.{:02}C {}.{}hPa {}%",
+                    name,
+                    s.bme_addr,
+                    t_i,
+                    t_f,
+                    p_i,
+                    p_f,
+                    s.hum_pct_x100 / 100
+                );
+            } else {
+                let _ = write!(
+                    l1,
+                    "{}(0x{:02X}): {}.{:02}C {}.{}hPa",
+                    name, s.bme_addr, t_i, t_f, p_i, p_f
+                );
+            }
+        } else {
+            let _ = l1.push_str("BMP/BME280 (0x76/77): Not found");
+        }
+        if s.has_bh1750 {
+            let _ = write!(
+                l2,
+                "BH1750(0x{:02X}): {}.{} lux",
+                s.bh1750_addr,
+                s.lux_x10 / 10,
+                s.lux_x10 % 10
+            );
+        } else {
+            let _ = l2.push_str("BH1750 (0x23/5C)    : Not found");
+        }
+        if s.has_ina219 {
+            let _ = write!(
+                l3,
+                "INA219(0x40) : {} mV  {} mA",
+                s.ina_bus_mv, s.ina_shunt_ma
+            );
+        } else {
+            let _ = l3.push_str("INA219 (0x40)       : Not found");
+        }
+        if s.grove_gpio_valid {
+            let _ = write!(
+                l4,
+                "Grove GPIO: A={}  B={}",
+                if s.grove_a_high { "HIGH" } else { "LOW" },
+                if s.grove_b_high { "HIGH" } else { "LOW" }
+            );
+        } else {
+            let _ = l4.push_str("Grove GPIO: Reserved (IR Grove active)");
+        }
+        let _ = Text::new(
+            &l1,
+            layout.point(8, 42),
+            if s.has_bme280 || s.has_bmp280 {
+                text_pri
+            } else {
+                text_sec
+            },
+        )
+        .draw(display);
+        let _ = Text::new(
+            &l2,
+            layout.point(8, 66),
+            if s.has_bh1750 { text_pri } else { text_sec },
+        )
+        .draw(display);
+        let _ = Text::new(
+            &l3,
+            layout.point(8, 90),
+            if s.has_ina219 { text_pri } else { text_sec },
+        )
+        .draw(display);
+        let _ = Text::new(&l4, layout.point(8, 116), text_chg).draw(display);
+        let _ = Text::new(
+            "[I2C0 Auto-Probe 1Hz   BACK: Menu]",
+            layout.footer_point(8, 0),
+            text_sec,
+        )
+        .draw(display);
+    }
+
+    #[cfg(target_arch = "xtensa")]
+    pub(super) async fn draw_script_runner(
+        &self,
+        display: &mut impl DisplayPort,
+        layout: &Layout,
+        p: &DrawPalette,
+    ) {
+        let (pri, text_pri, text_sec, text_chg) = (p.pri, p.text_pri, p.text_sec, p.text_chg);
+        let slot = crate::sys::staging::SCRIPT_CANVAS_STAGING.lock().await;
+        if let Some(canvas) = slot.as_ref() {
+            let mut hdr: String<52> = String::new();
+            let _ = write!(
+                hdr,
+                "{} [{}]",
+                canvas.script_name.as_str(),
+                canvas.status_msg.as_str()
+            );
+            let hdr_style = if canvas.running { text_pri } else { text_chg };
+            let _ = Text::new(&hdr, layout.point(6, 33), hdr_style).draw(display);
+
+            for op in &canvas.draw_ops {
+                match op {
+                    crate::modules::script::api::ScriptDrawOp::Rect { x, y, w, h } => {
+                        let rx = (*x as i32).clamp(0, DESIGN_WIDTH as i32 - 1);
+                        let ry = (*y as i32).clamp(24, DESIGN_HEIGHT as i32 - 18);
+                        let rw = (*w as u32).min(DESIGN_WIDTH as u32);
+                        let rh = (*h as u32).min(DESIGN_HEIGHT as u32);
+                        let _ = layout
+                            .clipped_rect(rx, ry, rw, rh)
+                            .into_styled(PrimitiveStyle::with_stroke(pri, 1))
+                            .draw(display);
+                    }
+                    crate::modules::script::api::ScriptDrawOp::Text { x, y, text } => {
+                        let tx = (*x as i32).clamp(0, DESIGN_WIDTH as i32 - 6);
+                        let ty = (*y as i32).clamp(32, DESIGN_HEIGHT as i32 - 16);
+                        let _ = Text::new(text.as_str(), layout.point(tx, ty), text_pri)
+                            .draw(display);
+                    }
+                }
+            }
+
+            if canvas.draw_ops.is_empty() {
+                let rows = layout.visible_rows(48, 13, 10, true);
+                for (i, line) in canvas.console.iter().take(rows).enumerate() {
+                    let y = 48 + (i as i32) * 13;
+                    let _ = Text::new(line.as_str(), layout.point(8, y), text_sec)
+                        .draw(display);
+                }
+            }
+
+            let footer = if canvas.running {
+                "[ENC/SEL: Input   BACK: Abort]"
+            } else {
+                "[DONE   BACK: Exit]"
+            };
+            let _ = Text::new(footer, layout.footer_point(8, 10), text_chg).draw(display);
+        } else {
+            let _ = Text::new("Loading script...", layout.point(12, 64), text_sec)
+                .draw(display);
+        }
+    }
+}

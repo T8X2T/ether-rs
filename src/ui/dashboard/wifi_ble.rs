@@ -1,0 +1,465 @@
+use super::*;
+
+impl DashboardState {
+    pub fn open_wifi_detail(&mut self) -> bool {
+        let Some(ap) = self.wifi_aps.as_slice().get(self.wifi_selected) else {
+            return false;
+        };
+        self.wifi_detail_bssid = ap.bssid;
+        self.active_view = ActiveView::WifiDetail;
+        self.active_title = "Wi-Fi AP Detail";
+        self.dirty_status = true;
+        self.dirty_body = true;
+        true
+    }
+
+    /// `(bssid, channel)` of the currently selected/detail AP, if any.
+    pub fn selected_wifi_ap(&self) -> Option<([u8; 6], u8)> {
+        let ap = if self.active_view == ActiveView::WifiDetail {
+            self.wifi_aps
+                .as_slice()
+                .iter()
+                .find(|a| a.bssid == self.wifi_detail_bssid)
+                .or_else(|| self.wifi_aps.as_slice().get(self.wifi_selected))
+        } else {
+            self.wifi_aps.as_slice().get(self.wifi_selected)
+        }?;
+        Some((ap.bssid, ap.channel))
+    }
+
+    pub fn open_wifi_attack(&mut self, op: WifiOpMode, bssid: [u8; 6], channel: u8) {
+        self.wifi_op = op;
+        self.wifi_attack_bssid = bssid;
+        self.wifi_attack_channel = channel;
+        self.wifi_tx_count = 0;
+        self.wifi_pcap_eapol = 0;
+        self.wifi_pcap_beacons = 0;
+        self.wifi_pcap_channel = 0;
+        self.active_view = ActiveView::WifiAttack;
+        self.active_title = match op {
+            WifiOpMode::Deauth => "Wi-Fi Deauth",
+            WifiOpMode::BeaconSpam => "Beacon Spam",
+            WifiOpMode::PcapCapture => "PCAP Capture",
+            WifiOpMode::None => "Wi-Fi",
+        };
+        self.dirty_status = true;
+        self.dirty_body = true;
+    }
+
+    /// Clears the active-op mode and all live counters immediately (on Stop).
+    pub fn clear_wifi_op(&mut self) {
+        self.wifi_op = WifiOpMode::None;
+        self.wifi_tx_count = 0;
+        self.wifi_pcap_eapol = 0;
+        self.wifi_pcap_beacons = 0;
+        self.wifi_pcap_channel = 0;
+        self.dirty_body = true;
+    }
+
+    pub fn open_ble_detail(&mut self) -> bool {
+        let Some(dev) = self.ble_devices.as_slice().get(self.ble_selected) else {
+            return false;
+        };
+        self.ble_detail_mac = dev.mac;
+        self.active_view = ActiveView::BleDetail;
+        self.active_title = "BLE Dev Detail";
+        self.dirty_status = true;
+        self.dirty_body = true;
+        true
+    }
+
+
+    #[cfg(target_arch = "xtensa")]
+    pub(super) fn draw_wifi_scan(
+        &self,
+        display: &mut impl DisplayPort,
+        layout: &Layout,
+        p: &DrawPalette,
+    ) {
+        let (pri, text_pri, text_sec, text_sel) = (p.pri, p.text_pri, p.text_sec, p.text_sel);
+        let aps = self.wifi_aps.as_slice();
+        let mut hdr: String<40> = String::new();
+        let hop_label = if self.wifi_hop_all {
+            "ALL 1-13"
+        } else {
+            "ch 1/6/11"
+        };
+        let _ = write!(hdr, "Wi-Fi APs: {} ({})", aps.len(), hop_label);
+        let _ = Text::new(&hdr, layout.point(10, 36), text_pri).draw(display);
+        if aps.is_empty() {
+            let _ = Text::new("Passive scan waiting...", layout.point(10, 66), text_sec)
+                .draw(display);
+        } else {
+            let rows = layout.visible_rows(54, 22, 18, true);
+            let start = if self.wifi_selected >= rows {
+                self.wifi_selected + 1 - rows
+            } else {
+                0
+            };
+            for (idx, ap) in aps.iter().enumerate().skip(start).take(rows) {
+                let y = 54 + ((idx - start) as i32 * 22);
+                let rect =
+                    Rectangle::new(layout.point(8, y - 12), layout.panel_size(8, 8, 18));
+                let st = if idx == self.wifi_selected {
+                    let _ = rect
+                        .into_styled(PrimitiveStyle::with_fill(pri))
+                        .draw(display);
+                    text_sel
+                } else {
+                    text_sec
+                };
+                let name = if ap.hidden_ssid {
+                    "<hidden>"
+                } else {
+                    ap.ssid.as_str()
+                };
+                let trunc_name = name
+                    .char_indices()
+                    .nth(16)
+                    .map_or(name, |(idx, _)| &name[..idx]);
+                let mut line: String<52> = String::new();
+                let _ = write!(
+                    line,
+                    "{:<16} c{:02} {:>3} {}",
+                    trunc_name,
+                    ap.channel,
+                    ap.rssi,
+                    ap.auth.as_str()
+                );
+                let _ = Text::new(&line, layout.point(12, y), st).draw(display);
+            }
+        }
+        let _ = Text::new(
+            "[ENC: Scroll  SEL: Detail  BACK: Stop]",
+            layout.footer_point(10, 0),
+            text_sec,
+        )
+        .draw(display);
+    }
+
+    #[cfg(target_arch = "xtensa")]
+    pub(super) fn draw_wifi_webui(
+        &self,
+        display: &mut impl DisplayPort,
+        layout: &Layout,
+        p: &DrawPalette,
+    ) {
+        let (text_pri, text_sec, text_chg) = (p.text_pri, p.text_sec, p.text_chg);
+        let status_str = if self.webui_running {
+            "RUNNING"
+        } else {
+            "STARTING..."
+        };
+        let status_style = if self.webui_running {
+            text_pri
+        } else {
+            text_sec
+        };
+        let ap_cfg = crate::modules::wifi::webui::get_ap_config();
+        let auth_tok = crate::modules::wifi::webui::format_auth_token();
+        let mut l1: String<48> = String::new();
+        let mut l2: String<48> = String::new();
+        let mut l3: String<48> = String::new();
+        let mut l4: String<48> = String::new();
+        let _ = write!(l1, "Status : {}  (192.168.4.1)", status_str);
+        let _ = write!(l2, "SSID   : {} (Ch 6)", ap_cfg.ssid.as_str());
+        let _ = write!(l3, "Pass   : {}", ap_cfg.pass.as_str());
+        let _ = write!(
+            l4,
+            "Tok: {}  Cli:{} Req:{}",
+            auth_tok.as_str(),
+            self.webui_clients,
+            self.webui_requests
+        );
+        let _ = Text::new(&l1, layout.point(14, 46), status_style).draw(display);
+        let _ = Text::new(&l2, layout.point(14, 70), text_sec).draw(display);
+        let _ = Text::new(&l3, layout.point(14, 94), text_chg).draw(display);
+        let _ = Text::new(&l4, layout.point(14, 118), text_sec).draw(display);
+        let _ = Text::new(
+            "[SEL: Edit AP  BACK: Stop SoftAP]",
+            layout.footer_point(14, 0),
+            text_sec,
+        )
+        .draw(display);
+    }
+
+    #[cfg(target_arch = "xtensa")]
+    pub(super) fn draw_wifi_attack(
+        &self,
+        display: &mut impl DisplayPort,
+        layout: &Layout,
+        p: &DrawPalette,
+    ) {
+        let (text_pri, text_sec, text_chg) = (p.text_pri, p.text_sec, p.text_chg);
+        let mut l1: String<48> = String::new();
+        let mut l2: String<48> = String::new();
+        let mut l3: String<48> = String::new();
+        match self.wifi_op {
+            WifiOpMode::Deauth => {
+                let _ = write!(
+                    l1,
+                    "Tgt: {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+                    self.wifi_attack_bssid[0],
+                    self.wifi_attack_bssid[1],
+                    self.wifi_attack_bssid[2],
+                    self.wifi_attack_bssid[3],
+                    self.wifi_attack_bssid[4],
+                    self.wifi_attack_bssid[5]
+                );
+                let _ = write!(
+                    l2,
+                    "Ch: {}   TX Deauth: {}",
+                    self.wifi_attack_channel, self.wifi_tx_count
+                );
+                let _ = write!(l3, "Mode: Targeted (broadcast AP)");
+            }
+            WifiOpMode::BeaconSpam => {
+                let _ = write!(l1, "Mode: Funny Spam");
+                let _ = write!(l2, "TX Beacons: {}", self.wifi_tx_count);
+                let _ = write!(l3, "Channels: 1 / 6 / 11");
+            }
+            WifiOpMode::PcapCapture => {
+                let _ = write!(
+                    l1,
+                    "EAPOL: {}   Beacon: {}",
+                    self.wifi_pcap_eapol, self.wifi_pcap_beacons
+                );
+                let _ = write!(l2, "Ch: {}", self.wifi_pcap_channel);
+                let _ = write!(l3, "Saving /ether/pcaps/CAP_*.PCA");
+            }
+            WifiOpMode::None => {
+                let _ = write!(l1, "Idle");
+            }
+        }
+        let _ = Text::new(&l1, layout.point(12, 44), text_pri).draw(display);
+        let _ = Text::new(&l2, layout.point(12, 68), text_sec).draw(display);
+        let _ = Text::new(&l3, layout.point(12, 92), text_chg).draw(display);
+        let _ = Text::new("[SEL/BACK: Stop & Clear]", layout.point(12, 150), text_sec)
+            .draw(display);
+    }
+
+    #[cfg(target_arch = "xtensa")]
+    pub(super) fn draw_wifi_detail(
+        &self,
+        display: &mut impl DisplayPort,
+        layout: &Layout,
+        p: &DrawPalette,
+    ) {
+        let (text_pri, text_sec, text_warn, text_chg) =
+            (p.text_pri, p.text_sec, p.text_warn, p.text_chg);
+        let ap_opt = self
+            .wifi_aps
+            .as_slice()
+            .iter()
+            .find(|a| a.bssid == self.wifi_detail_bssid)
+            .or_else(|| self.wifi_aps.as_slice().get(self.wifi_selected));
+        if let Some(ap) = ap_opt {
+            let mut l1: String<44> = String::new();
+            let mut l2: String<44> = String::new();
+            let mut l3: String<44> = String::new();
+            let mut l4: String<44> = String::new();
+            let ssid = if ap.hidden_ssid {
+                "<hidden>"
+            } else {
+                ap.ssid.as_str()
+            };
+            let _ = write!(l1, "SSID : {}", ssid);
+            let _ = write!(
+                l2,
+                "BSSID: {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+                ap.bssid[0],
+                ap.bssid[1],
+                ap.bssid[2],
+                ap.bssid[3],
+                ap.bssid[4],
+                ap.bssid[5]
+            );
+            let _ = write!(l3, "Ch   : {}   RSSI: {} dBm", ap.channel, ap.rssi);
+            let _ = write!(
+                l4,
+                "Auth : {}   Type: {}",
+                ap.auth.as_str(),
+                if ap.is_probe_resp {
+                    "ProbeRsp"
+                } else {
+                    "Beacon"
+                }
+            );
+            let _ = Text::new(&l1, layout.point(12, 44), text_pri).draw(display);
+            let _ = Text::new(&l2, layout.point(12, 68), text_sec).draw(display);
+            let _ = Text::new(&l3, layout.point(12, 92), text_sec).draw(display);
+            let _ = Text::new(&l4, layout.point(12, 116), text_chg).draw(display);
+        } else {
+            let _ = Text::new("AP no longer in table", layout.point(12, 68), text_warn)
+                .draw(display);
+        }
+        let _ = Text::new(
+            "[SEL: Join STA  HOLD: Deauth  BACK: Scan]",
+            layout.point(12, 150),
+            text_sec,
+        )
+        .draw(display);
+    }
+
+    #[cfg(target_arch = "xtensa")]
+    pub(super) fn draw_ble_live(
+        &self,
+        display: &mut impl DisplayPort,
+        layout: &Layout,
+        advert_mode: bool,
+        p: &DrawPalette,
+    ) {
+        let (pri, text_pri, text_sec, text_sel) = (p.pri, p.text_pri, p.text_sec, p.text_sel);
+        if advert_mode {
+            let _ = Text::new("BLE Advertising Active", layout.point(14, 48), text_pri)
+                .draw(display);
+            let _ = Text::new(self.ble_advert_label, layout.point(14, 72), text_sec)
+                .draw(display);
+            let mut cnt: String<32> = String::new();
+            let _ = write!(cnt, "Adv PDUs: {}", self.ble_advert_count);
+            let _ = Text::new(&cnt, layout.point(14, 96), text_sec).draw(display);
+            let _ = Text::new("[BACK: Stop Advert]", layout.point(14, 134), text_sec)
+                .draw(display);
+        } else {
+            let devs = self.ble_devices.as_slice();
+            let mut hdr: String<32> = String::new();
+            let _ = write!(hdr, "BLE Devices: {}", devs.len());
+            let _ = Text::new(&hdr, layout.point(10, 36), text_pri).draw(display);
+            if devs.is_empty() {
+                let _ = Text::new("Listening ADV_IND...", layout.point(10, 66), text_sec)
+                    .draw(display);
+            } else {
+                let rows = layout.visible_rows(54, 22, 18, true);
+                let start = if self.ble_selected >= rows {
+                    self.ble_selected + 1 - rows
+                } else {
+                    0
+                };
+                for (idx, dev) in devs.iter().enumerate().skip(start).take(rows) {
+                    let y = 54 + ((idx - start) as i32 * 22);
+                    let rect = Rectangle::new(
+                        layout.point(8, y - 12),
+                        layout.panel_size(8, 8, 18),
+                    );
+                    let st = if idx == self.ble_selected {
+                        let _ = rect
+                            .into_styled(PrimitiveStyle::with_fill(pri))
+                            .draw(display);
+                        text_sel
+                    } else {
+                        text_sec
+                    };
+                    let dev_name = if dev.name.is_empty() {
+                        "<unnamed>"
+                    } else {
+                        dev.name.as_str()
+                    };
+                    let trunc = dev_name
+                        .char_indices()
+                        .nth(16)
+                        .map_or(dev_name, |(idx, _)| &dev_name[..idx]);
+                    let mut line: String<52> = String::new();
+                    let _ = write!(
+                        line,
+                        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X} {:>3} {}",
+                        dev.mac[0],
+                        dev.mac[1],
+                        dev.mac[2],
+                        dev.mac[3],
+                        dev.mac[4],
+                        dev.mac[5],
+                        dev.rssi,
+                        trunc
+                    );
+                    let _ = Text::new(&line, layout.point(12, y), st).draw(display);
+                }
+            }
+            let _ = Text::new(
+                "[ENC: Scroll  SEL: Detail  BACK: Stop]",
+                layout.footer_point(10, 0),
+                text_sec,
+            )
+            .draw(display);
+        }
+    }
+
+    #[cfg(target_arch = "xtensa")]
+    pub(super) fn draw_ble_detail(
+        &self,
+        display: &mut impl DisplayPort,
+        layout: &Layout,
+        p: &DrawPalette,
+    ) {
+        let (text_pri, text_sec, text_warn, text_chg) =
+            (p.text_pri, p.text_sec, p.text_warn, p.text_chg);
+        let dev_opt = self
+            .ble_devices
+            .as_slice()
+            .iter()
+            .find(|d| d.mac == self.ble_detail_mac)
+            .or_else(|| self.ble_devices.as_slice().get(self.ble_selected));
+        if let Some(dev) = dev_opt {
+            let mut l1: String<44> = String::new();
+            let mut l2: String<44> = String::new();
+            let mut l3: String<44> = String::new();
+            let mut l4: String<48> = String::new();
+            let name = if dev.name.is_empty() {
+                "<unnamed>"
+            } else {
+                dev.name.as_str()
+            };
+            let _ = write!(l1, "Name: {}", name);
+            let addr_lbl = match dev.addr_type {
+                0 => "Public",
+                1 => "Random",
+                2 => "PubID",
+                3 => "RndID",
+                _ => "Other",
+            };
+            let _ = write!(
+                l2,
+                "MAC : {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X} ({})",
+                dev.mac[0],
+                dev.mac[1],
+                dev.mac[2],
+                dev.mac[3],
+                dev.mac[4],
+                dev.mac[5],
+                addr_lbl
+            );
+            let _ = write!(l3, "RSSI: {} dBm", dev.rssi);
+            if let Some(tx) = dev.tx_power {
+                let _ = write!(l3, "  TX: {}dBm", tx);
+            }
+            if let Some(fl) = dev.flags {
+                let _ = write!(l3, "  Fl:0x{:02X}", fl);
+            }
+            if let Some(mid) = dev.manufacturer_id {
+                let vendor = match mid {
+                    0x004C => "Apple",
+                    0x0006 => "MSFT",
+                    0x0075 => "Samsung",
+                    0x00E0 => "Google",
+                    _ => "Mfr",
+                };
+                let _ = write!(l4, "{}(0x{:04X}):", vendor, mid);
+                for &b in dev.manufacturer_data.iter().take(6) {
+                    let _ = write!(l4, " {:02X}", b);
+                }
+            } else if let Some(uuid) = dev.service_uuid16 {
+                let _ = write!(l4, "Service UUID16: 0x{:04X}", uuid);
+            } else {
+                let _ = l4.push_str("Adv: No MFR / UUID16 data");
+            }
+            let _ = Text::new(&l1, layout.point(10, 44), text_pri).draw(display);
+            let _ = Text::new(&l2, layout.point(10, 68), text_sec).draw(display);
+            let _ = Text::new(&l3, layout.point(10, 92), text_sec).draw(display);
+            let _ = Text::new(&l4, layout.point(10, 116), text_chg).draw(display);
+        } else {
+            let _ = Text::new("Device no longer in table", layout.point(12, 68), text_warn)
+                .draw(display);
+        }
+        let _ = Text::new("[BACK: Return to Scan]", layout.point(10, 150), text_sec)
+            .draw(display);
+    }
+}
