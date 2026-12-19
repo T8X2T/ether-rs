@@ -82,7 +82,7 @@ mod xtensa_impl {
             BT, DMA_CH0, DMA_CH1, GPIO0, GPIO1, GPIO2, GPIO3, GPIO4, GPIO5, GPIO6, GPIO7, GPIO8,
             GPIO9, GPIO10, GPIO11, GPIO12, GPIO13, GPIO14, GPIO15, GPIO16, GPIO17, GPIO18, GPIO19,
             GPIO20, GPIO21, GPIO38, GPIO39, GPIO40, GPIO41, GPIO42, GPIO43, GPIO44, GPIO45, GPIO46,
-            GPIO47, GPIO48, I2C0, I2S0, LEDC, LPWR, PCNT, PSRAM, Peripherals, RMT, RNG, SPI2,
+            GPIO47, GPIO48, I2C0, I2S0, LEDC, LPWR, PCNT, PSRAM, Peripherals, RMT, RNG, SENS, SPI2,
             SW_INTERRUPT, TIMG0, TIMG1, UART1, USB0, WIFI,
         },
         pcnt::{
@@ -408,6 +408,7 @@ mod xtensa_impl {
         pub bt: BT<'static>,
         pub psram: PSRAM<'static>,
         pub lpwr: LPWR<'static>,
+        pub sens: SENS<'static>,
     }
 
     pub fn init(peripherals: Peripherals) -> BoardStartup {
@@ -463,6 +464,7 @@ mod xtensa_impl {
             BT,
             PSRAM,
             LPWR,
+            SENS,
             ..
         } = peripherals;
 
@@ -520,6 +522,7 @@ mod xtensa_impl {
             bt: BT,
             psram: PSRAM,
             lpwr: LPWR,
+            sens: SENS,
         }
     }
 

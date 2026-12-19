@@ -511,9 +511,13 @@ impl DashboardState {
     ) {
         let (text_pri, text_sec, text_warn, text_chg) =
             (p.text_pri, p.text_sec, p.text_warn, p.text_chg);
+        let temp_str = crate::sys::bus_logic::format_soc_temp_c(self.soc_temp_c_x10, "--.-C");
+        let mut temp_line: String<32> = String::new();
+        let _ = write!(temp_line, "SoC Temp    : {}", temp_str);
         if !BOARD_CAPABILITIES.battery_gauge {
             let _ = Text::new("Battery gauge unavailable", layout.point(14, 48), text_warn)
                 .draw(display);
+            let _ = Text::new(&temp_line, layout.point(14, 70), text_sec).draw(display);
         } else {
             let mut line1: String<40> = String::new();
             let mut line2: String<40> = String::new();
@@ -530,6 +534,7 @@ impl DashboardState {
                 "Charge      : DISCHARGING"
             };
             let _ = Text::new(chg_str, layout.point(14, 114), text_chg).draw(display);
+            let _ = Text::new(&temp_line, layout.point(14, 136), text_sec).draw(display);
         }
     }
 
@@ -544,8 +549,9 @@ impl DashboardState {
         let mut board_line: String<52> = String::new();
         let _ = write!(board_line, "Board : {}", BOARD_INFO.name);
         let _ = Text::new(&board_line, layout.point(14, 42), text_pri).draw(display);
+        let temp_str = crate::sys::bus_logic::format_soc_temp_c(self.soc_temp_c_x10, "--.-C");
         let mut soc_line: String<44> = String::new();
-        let _ = write!(soc_line, "SoC   : {}", BOARD_INFO.soc);
+        let _ = write!(soc_line, "SoC   : {}  ({})", BOARD_INFO.soc, temp_str);
         let _ = Text::new(&soc_line, layout.point(14, 58), text_sec).draw(display);
         let mut ui_line: String<48> = String::new();
         let _ = write!(

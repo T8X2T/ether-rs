@@ -41,7 +41,7 @@ use {
                 DASHBOARD_STATE, DISPLAY_STRIP_BUF, HP_EXECUTOR, SCRIPT_VM_STAGING,
             },
         },
-        tasks::{cli::cli_task, input::input_task, script::script_task, ui::ui_task},
+        tasks::{cli::cli_task, input::input_task, script::script_task, system, ui::ui_task},
         ui::dashboard::DashboardState,
     },
     embassy_executor::Spawner,
@@ -90,12 +90,6 @@ use crate::tasks::nfc::nfc_task;
 use crate::tasks::rf::rf_task;
 #[cfg(all(target_arch = "xtensa", has_board_feature, feature = "has-sd"))]
 use crate::tasks::storage::storage_task;
-#[cfg(all(
-    target_arch = "xtensa",
-    has_board_feature,
-    any(feature = "has-led", feature = "has-battery-gauge")
-))]
-use crate::tasks::system;
 #[cfg(all(target_arch = "xtensa", has_board_feature, feature = "has-usb"))]
 use crate::tasks::usb::usb_hid_task;
 #[cfg(all(
@@ -157,6 +151,7 @@ async fn main(spawner: Spawner) {
         bt,
         psram,
         lpwr,
+        sens,
         ..
     } = startup;
 
@@ -283,11 +278,17 @@ async fn main(spawner: Spawner) {
         println!("[boot] spawn rf_task failed: {:?}", e);
     }
 
+    let soc_temp = system::SocTempSensor::new(sens);
+
     // Thread-mode cooperative tasks
     #[cfg(feature = "has-battery-gauge")]
-    if let Err(e) = spawner.spawn(system::power_gauge_task(board.power_gauge, wdt0)) {
+    if let Err(e) = spawner.spawn(system::power_gauge_task(board.power_gauge, wdt0, soc_temp)) {
         println!("[boot] spawn power_gauge_task failed: {:?}", e);
         esp_hal::system::software_reset();
+    }
+    #[cfg(not(feature = "has-battery-gauge"))]
+    if let Err(e) = spawner.spawn(system::soc_temp_task(soc_temp)) {
+        println!("[boot] spawn soc_temp_task failed: {:?}", e);
     }
     #[cfg(feature = "has-led")]
     if let Err(e) = spawner.spawn(system::rgb_led_task(rgb_led_pin, shared_tx)) {

@@ -19,7 +19,6 @@ pub mod rf;
 pub mod script;
 #[cfg(feature = "has-sd")]
 pub mod storage;
-#[cfg(any(feature = "has-led", feature = "has-battery-gauge"))]
 pub mod system;
 pub mod ui;
 #[cfg(feature = "has-usb")]

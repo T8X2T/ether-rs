@@ -145,6 +145,49 @@ pub const fn sleep_quiesce_acked(expected_seq: u32, acked_seq: u32) -> bool {
     expected_seq != 0 && acked_seq == expected_seq
 }
 
+/// Converts a raw 8-bit ESP32-S3 TSENS ADC reading (default DAC offset = 0, range -10..80 °C,
+/// TRM Section 39.4) into Celsius: `0.4386 * raw - 20.52`.
+#[inline]
+pub fn tsens_raw_to_celsius(raw: u8) -> f32 {
+    (raw as f32) * 0.4386 - 20.52
+}
+
+/// Converts a Celsius float reading from the ESP32-S3 TSENS peripheral to clamped decidegrees
+/// (`°C * 10`, range `-400..=1250` matching TRM Ch. 39.4 `-40 °C` to `125 °C`).
+/// Returns `None` for non-finite inputs (`NaN`, `±Inf`).
+#[inline]
+pub fn celsius_to_decidegrees(celsius: f32) -> Option<i16> {
+    if !celsius.is_finite() {
+        return None;
+    }
+    let clamped = celsius.clamp(-40.0, 125.0);
+    let scaled = clamped * 10.0;
+    let rounded = if scaled >= 0.0 {
+        (scaled + 0.5) as i16
+    } else {
+        (scaled - 0.5) as i16
+    };
+    Some(rounded.clamp(-400, 1250))
+}
+
+/// Formats an optional SoC temperature in decidegrees Celsius (e.g. `Some(425)` -> `"42.5C"`,
+/// `Some(-5)` -> `"-0.5C"`, `None` -> `fallback` such as `"--.-C"` or `"n/a"`).
+pub fn format_soc_temp_c(temp_c_x10: Option<i16>, fallback: &str) -> heapless::String<12> {
+    use core::fmt::Write as _;
+    let mut out: heapless::String<12> = heapless::String::new();
+    match temp_c_x10 {
+        Some(v) => {
+            let sign = if v < 0 { "-" } else { "" };
+            let abs = v.unsigned_abs();
+            let _ = write!(out, "{}{}.{}C", sign, abs / 10, abs % 10);
+        }
+        None => {
+            let _ = out.push_str(fallback);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,5 +307,35 @@ mod tests {
         assert!(!sleep_quiesce_acked(0, 0));
         assert!(!sleep_quiesce_acked(3, 2));
         assert!(sleep_quiesce_acked(3, 3));
+    }
+
+    #[test]
+    fn soc_temp_conversion_clamping_rounding_and_formatting() {
+        // Raw ESP32-S3 TSENS conversion (default offset 0: 0.4386 * raw - 20.52)
+        assert_eq!(celsius_to_decidegrees(tsens_raw_to_celsius(104)), Some(251));
+        assert_eq!(celsius_to_decidegrees(tsens_raw_to_celsius(149)), Some(448));
+
+        // Positive, zero, and negative conversions with rounding
+        assert_eq!(celsius_to_decidegrees(42.54), Some(425));
+        assert_eq!(celsius_to_decidegrees(42.56), Some(426));
+        assert_eq!(celsius_to_decidegrees(0.0), Some(0));
+        assert_eq!(celsius_to_decidegrees(-0.04), Some(0));
+        assert_eq!(celsius_to_decidegrees(-0.5), Some(-5));
+        assert_eq!(celsius_to_decidegrees(-5.36), Some(-54));
+
+        // Physical range clamping (-40.0..=125.0 °C) and non-finite rejection
+        assert_eq!(celsius_to_decidegrees(-60.0), Some(-400));
+        assert_eq!(celsius_to_decidegrees(150.0), Some(1250));
+        assert_eq!(celsius_to_decidegrees(f32::NAN), None);
+        assert_eq!(celsius_to_decidegrees(f32::INFINITY), None);
+        assert_eq!(celsius_to_decidegrees(f32::NEG_INFINITY), None);
+
+        // String formatting (including negative sub-degree and None fallbacks)
+        assert_eq!(format_soc_temp_c(Some(425), "--.-C").as_str(), "42.5C");
+        assert_eq!(format_soc_temp_c(Some(0), "--.-C").as_str(), "0.0C");
+        assert_eq!(format_soc_temp_c(Some(-5), "--.-C").as_str(), "-0.5C");
+        assert_eq!(format_soc_temp_c(Some(-54), "--.-C").as_str(), "-5.4C");
+        assert_eq!(format_soc_temp_c(None, "--.-C").as_str(), "--.-C");
+        assert_eq!(format_soc_temp_c(None, "n/a").as_str(), "n/a");
     }
 }

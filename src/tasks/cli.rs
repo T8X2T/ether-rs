@@ -3,8 +3,12 @@
 use crate::{
     modules::cli::{CLI_HELP_TEXT, CliCommand, LineBuffer, parse_cli_line},
     storage::fat32_clean::{RawSectorIo, clear_fat32_dirty_bit},
-    sys::bus::{
-        RF_COMMANDS, RfCommand, WIFI_COMMANDS, WifiCommand, msc_sd_read_sector, msc_sd_write_sector,
+    sys::{
+        bus::{
+            RF_COMMANDS, RfCommand, TELEMETRY_SNAPSHOT, WIFI_COMMANDS, WifiCommand,
+            msc_sd_read_sector, msc_sd_write_sector,
+        },
+        bus_logic::format_soc_temp_c,
     },
 };
 use core::fmt::Write as _;
@@ -30,7 +34,11 @@ pub async fn dispatch_cli_command<W: Write>(cmd: CliCommand, tx: &mut W) {
             let _ = tx.write_all(CLI_HELP_TEXT.as_bytes()).await;
         }
         CliCommand::Status => {
-            let _ = tx.write_all(b"ether-rs OK\r\n").await;
+            let snap = *TELEMETRY_SNAPSHOT.lock().await;
+            let temp_str = format_soc_temp_c(snap.soc_temp_c_x10, "n/a");
+            let mut msg: String<64> = String::new();
+            let _ = writeln!(msg, "ether-rs OK soc_temp={}\r", temp_str);
+            let _ = tx.write_all(msg.as_bytes()).await;
         }
         CliCommand::WifiScan => {
             WIFI_COMMANDS

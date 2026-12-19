@@ -2128,6 +2128,17 @@ pub async fn ui_task(
             }
         }
 
+        let soc_temp = crate::sys::bus::load_soc_temp_c_x10();
+        if soc_temp != dash.soc_temp_c_x10 {
+            dash.soc_temp_c_x10 = soc_temp;
+            if matches!(
+                dash.active_view,
+                ActiveView::DeviceInfo | ActiveView::BatteryPmic
+            ) {
+                dash.dirty_body = true;
+            }
+        }
+
         if idle_stage < 2 {
             dash.render_dirty(&mut display).await;
         }

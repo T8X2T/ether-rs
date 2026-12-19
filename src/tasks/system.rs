@@ -1,11 +1,11 @@
-//! System background tasks: PMIC/fuel gauge monitor and board RGB LED controller.
+//! System background tasks: PMIC/fuel gauge monitor, SoC temperature sensor, and board RGB LED controller.
 
 #[cfg(feature = "has-battery-gauge")]
 use crate::{
     boards::board::PowerGaugeDevices,
     hal::{board::recover_i2c0_runtime, power::BatteryMonitor},
     sys::bus::{
-        BATTERY_TELEMETRY, POWER_COMMANDS, PowerCommand, TELEMETRY_SNAPSHOT, WDT_FEED_SIGNAL,
+        BATTERY_TELEMETRY, POWER_COMMANDS, PowerCommand, WDT_FEED_SIGNAL,
         i2c_recovery_backoff_ticks,
     },
 };
@@ -18,19 +18,115 @@ use crate::{
         RMT_BORROW_STATE, RmtBorrowState, SendCh0,
     },
 };
+use crate::sys::{
+    bus::{TELEMETRY_SNAPSHOT, store_soc_temp_c_x10},
+    bus_logic::{celsius_to_decidegrees, tsens_raw_to_celsius},
+};
 #[cfg(feature = "has-battery-gauge")]
 use embassy_futures::select::{Either3, select3};
 #[cfg(feature = "has-battery-gauge")]
-use embassy_time::{Duration, Instant, Timer};
+use embassy_time::Instant;
+use embassy_time::{Duration, Timer};
+use esp_hal::peripherals::SENS;
 #[cfg(feature = "has-battery-gauge")]
 use esp_hal::{peripherals::TIMG0, timer::timg::Wdt};
 #[cfg(any(feature = "has-battery-gauge", feature = "has-led"))]
 use esp_println::println;
 
+/// ESP32-S3 on-chip temperature sensor driver (`SENS.SAR_TSENS_CTRL`, TRM Section 39.4).
+pub struct SocTempSensor<'d> {
+    _sens: SENS<'d>,
+}
+
+impl<'d> SocTempSensor<'d> {
+    pub fn new(sens: SENS<'d>) -> Self {
+        let regs = SENS::regs();
+        regs.sar_peri_reset_conf()
+            .modify(|_, w| w.sar_tsens_reset().clear_bit());
+        regs.sar_tsens_ctrl().modify(|_, w| {
+            // SAFETY: `6` is the ESP32-S3 TRM default 8-bit TSENS clock divider.
+            unsafe { w.sar_tsens_clk_div().bits(6) }
+                .sar_tsens_in_inv()
+                .clear_bit()
+                .sar_tsens_power_up_force()
+                .set_bit()
+                .sar_tsens_power_up()
+                .clear_bit()
+                .sar_tsens_dump_out()
+                .clear_bit()
+        });
+        regs.sar_peri_clk_gate_conf()
+            .modify(|_, w| w.tsens_clk_en().clear_bit());
+        Self { _sens: sens }
+    }
+
+    pub async fn sample_c_x10(&mut self) -> Option<i16> {
+        let regs = SENS::regs();
+        regs.sar_peri_clk_gate_conf()
+            .modify(|_, w| w.tsens_clk_en().set_bit());
+        regs.sar_tsens_ctrl().modify(|_, w| {
+            w.sar_tsens_power_up_force()
+                .set_bit()
+                .sar_tsens_power_up()
+                .set_bit()
+                .sar_tsens_dump_out()
+                .clear_bit()
+        });
+        Timer::after(Duration::from_micros(300)).await;
+        regs.sar_tsens_ctrl()
+            .modify(|_, w| w.sar_tsens_dump_out().set_bit());
+
+        let mut raw = None;
+        for _ in 0..40 {
+            let r = regs.sar_tsens_ctrl().read();
+            if r.sar_tsens_ready().bit_is_set() {
+                raw = Some(r.sar_tsens_out().bits());
+                break;
+            }
+            Timer::after(Duration::from_micros(50)).await;
+        }
+
+        regs.sar_tsens_ctrl().modify(|_, w| {
+            w.sar_tsens_dump_out()
+                .clear_bit()
+                .sar_tsens_power_up()
+                .clear_bit()
+        });
+        regs.sar_peri_clk_gate_conf()
+            .modify(|_, w| w.tsens_clk_en().clear_bit());
+
+        raw.and_then(|v| celsius_to_decidegrees(tsens_raw_to_celsius(v)))
+    }
+}
+
+#[cfg(not(feature = "has-battery-gauge"))]
+#[embassy_executor::task]
+pub async fn soc_temp_task(mut tsens: SocTempSensor<'static>) {
+    loop {
+        let soc_temp = tsens.sample_c_x10().await;
+        store_soc_temp_c_x10(soc_temp);
+        {
+            let mut snap = TELEMETRY_SNAPSHOT.lock().await;
+            snap.soc_temp_c_x10 = soc_temp;
+        }
+        Timer::after(Duration::from_secs(2)).await;
+    }
+}
+
 #[cfg(feature = "has-battery-gauge")]
 #[embassy_executor::task]
-pub async fn power_gauge_task(devs: PowerGaugeDevices, mut wdt: Wdt<TIMG0<'static>>) {
+pub async fn power_gauge_task(
+    devs: PowerGaugeDevices,
+    mut wdt: Wdt<TIMG0<'static>>,
+    mut tsens: SocTempSensor<'static>,
+) {
     wdt.feed();
+    let init_temp = tsens.sample_c_x10().await;
+    store_soc_temp_c_x10(init_temp);
+    {
+        let mut snap = TELEMETRY_SNAPSHOT.lock().await;
+        snap.soc_temp_c_x10 = init_temp;
+    }
     let mut mon = BatteryMonitor::new(devs);
     let _ = mon.init().await;
     wdt.feed();
@@ -68,8 +164,12 @@ pub async fn power_gauge_task(devs: PowerGaugeDevices, mut wdt: Wdt<TIMG0<'stati
         {
             Either3::First(()) => {
                 next_poll = Instant::now() + Duration::from_secs(2);
+                let soc_temp = tsens.sample_c_x10().await;
+                store_soc_temp_c_x10(soc_temp);
                 if backoff_ticks_remaining > 0 {
                     backoff_ticks_remaining -= 1;
+                    let mut snap = TELEMETRY_SNAPSHOT.lock().await;
+                    snap.soc_temp_c_x10 = soc_temp;
                     continue;
                 }
                 match embassy_time::with_timeout(Duration::from_secs(2), mon.read_telemetry()).await
@@ -83,10 +183,15 @@ pub async fn power_gauge_task(devs: PowerGaugeDevices, mut wdt: Wdt<TIMG0<'stati
                             snap.current_ma = telem.current_ma;
                             snap.soc_pct = telem.soc_pct;
                             snap.charge_state = telem.charge_state;
+                            snap.soc_temp_c_x10 = soc_temp;
                         }
                         let _ = BATTERY_TELEMETRY.try_send(telem);
                     }
                     Ok(Err(())) | Err(_) => {
+                        {
+                            let mut snap = TELEMETRY_SNAPSHOT.lock().await;
+                            snap.soc_temp_c_x10 = soc_temp;
+                        }
                         consecutive_i2c_errs = consecutive_i2c_errs.saturating_add(1);
                         if consecutive_i2c_errs >= 3 {
                             wdt.feed();

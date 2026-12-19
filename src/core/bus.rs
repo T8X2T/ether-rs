@@ -19,7 +19,7 @@ use crate::{
     },
     storage::flipper_fs::KeymapLayout,
 };
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI16, AtomicU8, AtomicU32, Ordering};
 use embassy_sync::{
     blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel, mutex::Mutex, signal::Signal,
 };
@@ -202,6 +202,7 @@ pub struct DeviceTelemetrySnapshot {
     pub charge_state: ChargeState,
     pub sd_mounted: bool,
     pub sd_capacity_bytes: u64,
+    pub soc_temp_c_x10: Option<i16>,
 }
 
 impl DeviceTelemetrySnapshot {
@@ -213,6 +214,7 @@ impl DeviceTelemetrySnapshot {
             charge_state: ChargeState::NotCharging,
             sd_mounted: false,
             sd_capacity_bytes: 0,
+            soc_temp_c_x10: None,
         }
     }
 }
@@ -742,6 +744,24 @@ pub async fn webui_sd_rpc_read(req: WebUiSdRequest, out: &mut [u8]) -> Option<(u
 }
 pub static TELEMETRY_SNAPSHOT: Mutex<CriticalSectionRawMutex, DeviceTelemetrySnapshot> =
     Mutex::new(DeviceTelemetrySnapshot::new());
+
+const SOC_TEMP_UNAVAILABLE: i16 = i16::MIN;
+static SOC_TEMP_C_X10: AtomicI16 = AtomicI16::new(SOC_TEMP_UNAVAILABLE);
+
+#[inline]
+pub fn store_soc_temp_c_x10(temp: Option<i16>) {
+    let raw = match temp {
+        Some(v) if v != SOC_TEMP_UNAVAILABLE => v,
+        _ => SOC_TEMP_UNAVAILABLE,
+    };
+    SOC_TEMP_C_X10.store(raw, Ordering::Release);
+}
+
+#[inline]
+pub fn load_soc_temp_c_x10() -> Option<i16> {
+    let raw = SOC_TEMP_C_X10.load(Ordering::Acquire);
+    (raw != SOC_TEMP_UNAVAILABLE).then_some(raw)
+}
 pub static SD_STATUS: Signal<CriticalSectionRawMutex, bool> = Signal::new();
 pub static APP_EVENTS: Channel<CriticalSectionRawMutex, AppEvent, 32> = Channel::new();
 
