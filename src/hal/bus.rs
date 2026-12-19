@@ -33,19 +33,41 @@ impl I2cError for RecoverableI2cError {
     }
 }
 
-pub struct RecoverableI2c(Option<I2c<'static, Async>>);
+pub struct RecoverableI2c {
+    inner: Option<I2c<'static, Async>>,
+    consecutive_hw_recoveries: u8,
+}
 
 impl RecoverableI2c {
     pub const fn new(i2c: I2c<'static, Async>) -> Self {
-        Self(Some(i2c))
+        Self {
+            inner: Some(i2c),
+            consecutive_hw_recoveries: 0,
+        }
+    }
+
+    pub(crate) const fn is_initialized(&self) -> bool {
+        self.inner.is_some()
+    }
+
+    pub(crate) const fn consecutive_hw_recoveries(&self) -> u8 {
+        self.consecutive_hw_recoveries
+    }
+
+    pub(crate) fn record_hw_recovery(&mut self) {
+        self.consecutive_hw_recoveries = self.consecutive_hw_recoveries.saturating_add(1);
+    }
+
+    pub(crate) fn reset_hw_recoveries(&mut self) {
+        self.consecutive_hw_recoveries = 0;
     }
 
     pub(crate) fn take_inner(&mut self) -> Option<I2c<'static, Async>> {
-        self.0.take()
+        self.inner.take()
     }
 
     pub(crate) fn replace_inner(&mut self, i2c: Option<I2c<'static, Async>>) {
-        self.0 = i2c;
+        self.inner = i2c;
     }
 }
 
@@ -59,10 +81,16 @@ impl AsyncI2c for RecoverableI2c {
         address: u8,
         operations: &mut [Operation<'_>],
     ) -> Result<(), Self::Error> {
-        match self.0.as_mut() {
-            Some(bus) => AsyncI2c::transaction(bus, address, operations)
-                .await
-                .map_err(RecoverableI2cError::Bus),
+        match self.inner.as_mut() {
+            Some(bus) => {
+                let res = AsyncI2c::transaction(bus, address, operations)
+                    .await
+                    .map_err(RecoverableI2cError::Bus);
+                if res.is_ok() {
+                    self.consecutive_hw_recoveries = 0;
+                }
+                res
+            }
             None => Err(RecoverableI2cError::NotInitialized),
         }
     }

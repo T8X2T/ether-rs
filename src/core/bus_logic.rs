@@ -188,6 +188,74 @@ pub fn format_soc_temp_c(temp_c_x10: Option<i16>, fallback: &str) -> heapless::S
     out
 }
 
+/// Hardware 4-bit maximum threshold for `I2C_FILTER_CFG_REG` (`scl_filter_thres` / `sda_filter_thres`).
+pub const I2C_FILTER_MAX_THRES: u8 = 15;
+/// Default ESP32-S3 I2C0 glitch filter threshold (~87.5 ns at 80 MHz APB, well below 100/400 kHz pulses).
+pub const I2C_DEFAULT_FILTER_THRES: u8 = 7;
+/// Standard 9-clock SCL reset pulse count to release a slave holding SDA low (TRM Ch. 27.4.4).
+pub const I2C_DEFAULT_SCL_PULSE_COUNT: u8 = 9;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct I2cFilterSetting {
+    pub thres: u8,
+    pub enabled: bool,
+}
+
+/// Clamps a requested I2C hardware noise filter threshold into the 4-bit hardware limit (`0..=15`)
+/// and derives the corresponding enable flag (`0` disables filtering; `1..=15` enables it).
+#[inline]
+pub const fn clamp_i2c_filter_setting(thres: u8) -> I2cFilterSetting {
+    if thres == 0 {
+        I2cFilterSetting {
+            thres: 0,
+            enabled: false,
+        }
+    } else if thres > I2C_FILTER_MAX_THRES {
+        I2cFilterSetting {
+            thres: I2C_FILTER_MAX_THRES,
+            enabled: true,
+        }
+    } else {
+        I2cFilterSetting {
+            thres,
+            enabled: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum I2cRecoveryAction {
+    /// Non-destructive hardware idle SCL pulse (`I2C_SCL_SP_CONF_REG`).
+    HwSclPulse,
+    /// Full GPIO bit-bang bus clear + I2C0 peripheral teardown/re-init.
+    BitBangRebuild,
+}
+
+/// Selects the initial I2C recovery strategy: first attempt uses non-destructive hardware SCL
+/// pulses when the peripheral is initialized; repeated failures without an intervening healthy
+/// transaction (or an uninitialized bus) escalate to GPIO bit-bang + peripheral rebuild.
+#[inline]
+pub const fn select_i2c_recovery_action(
+    bus_initialized: bool,
+    consecutive_hw_recoveries: u8,
+) -> I2cRecoveryAction {
+    if bus_initialized && consecutive_hw_recoveries == 0 {
+        I2cRecoveryAction::HwSclPulse
+    } else {
+        I2cRecoveryAction::BitBangRebuild
+    }
+}
+
+/// Decides whether to escalate to `BitBangRebuild` after a hardware SCL pulse attempt.
+#[inline]
+pub const fn escalate_after_hw_scl_pulse(pulse_completed: bool, bus_busy: bool) -> I2cRecoveryAction {
+    if pulse_completed && !bus_busy {
+        I2cRecoveryAction::HwSclPulse
+    } else {
+        I2cRecoveryAction::BitBangRebuild
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -337,5 +405,70 @@ mod tests {
         assert_eq!(format_soc_temp_c(Some(-54), "--.-C").as_str(), "-5.4C");
         assert_eq!(format_soc_temp_c(None, "--.-C").as_str(), "--.-C");
         assert_eq!(format_soc_temp_c(None, "n/a").as_str(), "n/a");
+    }
+
+    #[test]
+    fn i2c_filter_threshold_clamping_and_enable_logic() {
+        assert_eq!(
+            clamp_i2c_filter_setting(0),
+            I2cFilterSetting {
+                thres: 0,
+                enabled: false,
+            }
+        );
+        assert_eq!(
+            clamp_i2c_filter_setting(I2C_DEFAULT_FILTER_THRES),
+            I2cFilterSetting {
+                thres: 7,
+                enabled: true,
+            }
+        );
+        assert_eq!(
+            clamp_i2c_filter_setting(15),
+            I2cFilterSetting {
+                thres: 15,
+                enabled: true,
+            }
+        );
+        assert_eq!(
+            clamp_i2c_filter_setting(200),
+            I2cFilterSetting {
+                thres: 15,
+                enabled: true,
+            }
+        );
+    }
+
+    #[test]
+    fn i2c_recovery_escalation_selects_hw_pulse_then_bitbang() {
+        // First recovery on an initialized bus tries non-destructive HW SCL pulses
+        assert_eq!(
+            select_i2c_recovery_action(true, 0),
+            I2cRecoveryAction::HwSclPulse
+        );
+        // Repeated failure without a healthy transaction escalates to bit-bang rebuild
+        assert_eq!(
+            select_i2c_recovery_action(true, 1),
+            I2cRecoveryAction::BitBangRebuild
+        );
+        // Uninitialized bus always rebuilds
+        assert_eq!(
+            select_i2c_recovery_action(false, 0),
+            I2cRecoveryAction::BitBangRebuild
+        );
+
+        // Post-pulse check: clean idle completes without rebuild; busy or timeout escalates
+        assert_eq!(
+            escalate_after_hw_scl_pulse(true, false),
+            I2cRecoveryAction::HwSclPulse
+        );
+        assert_eq!(
+            escalate_after_hw_scl_pulse(true, true),
+            I2cRecoveryAction::BitBangRebuild
+        );
+        assert_eq!(
+            escalate_after_hw_scl_pulse(false, false),
+            I2cRecoveryAction::BitBangRebuild
+        );
     }
 }

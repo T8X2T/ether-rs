@@ -62,6 +62,10 @@ mod xtensa_impl {
         I2C_BUS, RecoverableI2c, SPI_BUS, SharedI2cBus, SharedI2cDevice, SharedSpiBus,
         SharedSpiDevice, default_i2c_config, init_spi_freq_cache,
     };
+    use crate::sys::bus_logic::{
+        I2C_DEFAULT_FILTER_THRES, I2C_DEFAULT_SCL_PULSE_COUNT, I2cRecoveryAction,
+        clamp_i2c_filter_setting, escalate_after_hw_scl_pulse, select_i2c_recovery_action,
+    };
     use embassy_embedded_hal::shared_bus::asynch::{i2c::I2cDevice, spi::SpiDevice};
     use embassy_sync::{
         blocking_mutex::raw::CriticalSectionRawMutex, mutex::Mutex, mutex::MutexGuard,
@@ -606,6 +610,8 @@ mod xtensa_impl {
             .with_sda(res.sda)
             .with_scl(res.scl)
             .into_async();
+        // Enable ESP32-S3 hardware SCL/SDA glitch filter before sharing I2C0 across tasks.
+        configure_i2c0_hardware_filter(I2C_DEFAULT_FILTER_THRES);
 
         let i2c_mutex = I2C_BUS.init(Mutex::new(RecoverableI2c::new(i2c_bus)));
 
@@ -777,6 +783,65 @@ mod xtensa_impl {
         Timer::after_micros(5).await;
     }
 
+    /// Configures the ESP32-S3 `I2C0` hardware SCL/SDA noise filter (`I2C_FILTER_CFG_REG`,
+    /// TRM Section 27.4.2) and commits it via `I2C_CTR_REG.conf_upgate`.
+    ///
+    /// Caller must exclusively own `I2C0` (during boot init or while holding `I2C_BUS`).
+    pub fn configure_i2c0_hardware_filter(thres: u8) {
+        let setting = clamp_i2c_filter_setting(thres);
+        let regs = I2C0::regs();
+        regs.filter_cfg().modify(|_, w| {
+            // SAFETY: `setting.thres` is clamped to the 4-bit hardware limit `0..=15` and `I2C0`
+            // is exclusively arbitrated by the caller (`initialize_board` or `I2C_BUS` lock).
+            unsafe {
+                w.scl_filter_thres()
+                    .bits(setting.thres)
+                    .sda_filter_thres()
+                    .bits(setting.thres)
+            }
+            .scl_filter_en()
+            .bit(setting.enabled)
+            .sda_filter_en()
+            .bit(setting.enabled)
+        });
+        regs.ctr().modify(|_, w| w.conf_upgate().set_bit());
+    }
+
+    /// Generates 9 idle SCL reset pulses in hardware (`I2C_SCL_SP_CONF_REG`, TRM Section 27.4.4)
+    /// to release a stuck slave holding SDA low without detaching `I2C0` from the GPIO matrix.
+    ///
+    /// Returns `(pulse_completed, bus_busy)` after a bounded wait (<= 4 ms).
+    /// Caller must hold `I2C_BUS` with `I2C0` initialized.
+    async fn try_hw_scl_pulse_clear() -> (bool, bool) {
+        let regs = I2C0::regs();
+        regs.scl_sp_conf().modify(|_, w| {
+            // SAFETY: `I2C_DEFAULT_SCL_PULSE_COUNT` (9) fits in the 5-bit `scl_rst_slv_num` field,
+            // and `I2C0` is exclusively locked under `I2C_BUS`.
+            unsafe { w.scl_rst_slv_num().bits(I2C_DEFAULT_SCL_PULSE_COUNT) }
+                .scl_rst_slv_en()
+                .set_bit()
+        });
+        regs.ctr().modify(|_, w| w.conf_upgate().set_bit());
+
+        let mut completed = false;
+        for _ in 0..40 {
+            if regs.scl_sp_conf().read().scl_rst_slv_en().bit_is_clear() {
+                completed = true;
+                break;
+            }
+            Timer::after_micros(100).await;
+        }
+
+        if !completed {
+            regs.scl_sp_conf()
+                .modify(|_, w| w.scl_rst_slv_en().clear_bit());
+            regs.ctr().modify(|_, w| w.conf_upgate().set_bit());
+        }
+
+        let bus_busy = regs.sr().read().bus_busy().bit_is_set();
+        (completed, bus_busy)
+    }
+
     pub async fn recover_i2c0_runtime(i2c_bus: &'static SharedI2cBus) {
         struct ReinitGuard<'a>(&'a mut RecoverableI2c);
         impl Drop for ReinitGuard<'_> {
@@ -788,15 +853,27 @@ mod xtensa_impl {
                 if let Ok(reinit) = I2c::new(unsafe { I2C0::steal() }, default_i2c_config()) {
                     self.0
                         .replace_inner(Some(reinit.with_sda(sda).with_scl(scl).into_async()));
+                    configure_i2c0_hardware_filter(I2C_DEFAULT_FILTER_THRES);
                 }
             }
         }
 
         let mut guard = i2c_bus.lock().await;
+        if select_i2c_recovery_action(guard.is_initialized(), guard.consecutive_hw_recoveries())
+            == I2cRecoveryAction::HwSclPulse
+        {
+            let (completed, bus_busy) = try_hw_scl_pulse_clear().await;
+            if escalate_after_hw_scl_pulse(completed, bus_busy) == I2cRecoveryAction::HwSclPulse {
+                guard.record_hw_recovery();
+                return;
+            }
+        }
+
+        guard.reset_hw_recoveries();
         drop(guard.take_inner());
         let _reinit = ReinitGuard(&mut guard);
         // SAFETY: `I2C0` was dropped above while holding `i2c_bus` mutex; `ReinitGuard`
-        // re-creates `I2C0` after bit-bang bus recovery completes or is cancelled.
+        // re-creates `I2C0` and re-applies the hardware filter after bit-bang recovery finishes.
         let mut sda = unsafe { GPIO8::steal() };
         let mut scl = unsafe { GPIO18::steal() };
         recover_i2c_bus(&mut sda, &mut scl).await;
