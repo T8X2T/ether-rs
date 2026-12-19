@@ -4,6 +4,6 @@
 .DS_Store
 .vscode
 .idea
-/reference
+/firmware-main/
 /doc
 /docs
