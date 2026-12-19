@@ -102,7 +102,7 @@ impl Nrf24Spectrum {
         }
         let cur = self.levels[ch];
         self.levels[ch] = if rpd_hit {
-            cur.saturating_add(48).min(255)
+            cur.saturating_add(48)
         } else {
             cur.saturating_sub(12)
         };
@@ -254,8 +254,8 @@ pub fn parse_promiscuous_esb_frame(channel: u8, raw: &[u8; 32]) -> Option<Nrf24S
     }
 
     let mut payload = [0u8; 22];
-    for i in 0..payload_len {
-        payload[i] = extract_bits(raw, payload_start_bit + i * 8, 8) as u8;
+    for (i, slot) in payload[..payload_len].iter_mut().enumerate() {
+        *slot = extract_bits(raw, payload_start_bit + i * 8, 8) as u8;
     }
     let mut sample = [0u8; 8];
     let copy_n = payload_len.min(8);

@@ -179,11 +179,11 @@ fn push_merged_pulse<const N: usize>(out: &mut Vec<i32, N>, pulse: i32) {
     if pulse == 0 {
         return;
     }
-    if let Some(last) = out.last_mut() {
-        if (*last > 0 && pulse > 0) || (*last < 0 && pulse < 0) {
-            *last = last.saturating_add(pulse);
-            return;
-        }
+    if let Some(last) = out.last_mut()
+        && ((*last > 0 && pulse > 0) || (*last < 0 && pulse < 0))
+    {
+        *last = last.saturating_add(pulse);
+        return;
     }
     let _ = out.push(pulse);
 }

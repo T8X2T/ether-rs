@@ -211,7 +211,7 @@ impl ScriptVm {
         if self.steps > self.max_steps {
             return Err(ScriptError::StepLimitExceeded);
         }
-        Ok(self.steps % YIELD_INTERVAL == 0)
+        Ok(self.steps.is_multiple_of(YIELD_INTERVAL))
     }
 
     /// Runs a Bruce-compatible `.js` / `.bjs` script cooperatively.
@@ -1404,7 +1404,7 @@ impl ScriptVm {
                 let msg = args
                     .first()
                     .map(|v| v.to_str64())
-                    .unwrap_or_else(String::new);
+                    .unwrap_or_default();
                 host.print(msg.as_str(), name == "println").await;
                 Ok(ScriptVal::Null)
             }
@@ -1430,7 +1430,7 @@ impl ScriptVm {
                 let s = args
                     .get(2)
                     .map(|v| v.to_str64())
-                    .unwrap_or_else(String::new);
+                    .unwrap_or_default();
                 host.display_text(x, y, s.as_str()).await;
                 Ok(ScriptVal::Null)
             }
@@ -1469,7 +1469,7 @@ impl ScriptVm {
                 let bssid_str = args
                     .first()
                     .map(|v| v.to_str64())
-                    .unwrap_or_else(String::new);
+                    .unwrap_or_default();
                 let Some(bssid) = parse_bssid_str(bssid_str.as_str()) else {
                     return Err(ScriptError::InvalidArg);
                 };
@@ -1492,7 +1492,7 @@ impl ScriptVm {
                 let proto = args
                     .get(1)
                     .map(|v| v.to_str64())
-                    .unwrap_or_else(String::new);
+                    .unwrap_or_default();
                 let code = args.get(2).map(|v| v.as_i32() as u32 as u64).unwrap_or(0);
                 let bits = args.get(3).map(|v| v.as_i32().clamp(8, 64) as u8).unwrap_or(24);
                 host.subghz_tx(freq, proto.as_str(), code, bits).await;
@@ -1502,7 +1502,7 @@ impl ScriptVm {
                 let proto = args
                     .first()
                     .map(|v| v.to_str64())
-                    .unwrap_or_else(String::new);
+                    .unwrap_or_default();
                 let addr = args.get(1).map(|v| v.as_i32() as u16).unwrap_or(0);
                 let cmd = args.get(2).map(|v| v.as_i32() as u8).unwrap_or(0);
                 host.ir_tx(proto.as_str(), addr, cmd).await;
@@ -1512,7 +1512,7 @@ impl ScriptVm {
                 let uid_str = args
                     .first()
                     .map(|v| v.to_str64())
-                    .unwrap_or_else(String::new);
+                    .unwrap_or_default();
                 let uid = parse_hex_uid(uid_str.as_str());
                 host.nfc_emulate(uid.as_slice()).await;
                 Ok(ScriptVal::Null)
@@ -1521,7 +1521,7 @@ impl ScriptVm {
                 let s = args
                     .first()
                     .map(|v| v.to_str64())
-                    .unwrap_or_else(String::new);
+                    .unwrap_or_default();
                 host.badusb_string(s.as_str()).await;
                 Ok(ScriptVal::Null)
             }
@@ -1529,7 +1529,7 @@ impl ScriptVm {
                 let s = args
                     .first()
                     .map(|v| v.to_str64())
-                    .unwrap_or_else(String::new);
+                    .unwrap_or_default();
                 host.badusb_key(s.as_str()).await;
                 Ok(ScriptVal::Null)
             }
@@ -1537,7 +1537,7 @@ impl ScriptVm {
                 let path = args
                     .first()
                     .map(|v| v.to_str64())
-                    .unwrap_or_else(String::new);
+                    .unwrap_or_default();
                 let data = host.storage_read(path.as_str()).await;
                 Ok(ScriptVal::Str(data))
             }
@@ -1545,11 +1545,11 @@ impl ScriptVm {
                 let path = args
                     .first()
                     .map(|v| v.to_str64())
-                    .unwrap_or_else(String::new);
+                    .unwrap_or_default();
                 let data = args
                     .get(1)
                     .map(|v| v.to_str64())
-                    .unwrap_or_else(String::new);
+                    .unwrap_or_default();
                 let ok = host.storage_write(path.as_str(), data.as_str()).await;
                 Ok(ScriptVal::Bool(ok))
             }
@@ -1569,7 +1569,7 @@ impl ScriptVm {
                 let s = args
                     .first()
                     .map(|v| v.to_str64())
-                    .unwrap_or_else(String::new);
+                    .unwrap_or_default();
                 host.audio_rtttl(s.as_str()).await;
                 Ok(ScriptVal::Null)
             }

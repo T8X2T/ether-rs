@@ -177,10 +177,10 @@ pub async fn clear_fat32_dirty_bit<S: RawSectorIo>(
     if !io.write_sector(fat1_lba, &sector).await {
         return Err(Fat32CleanError::WriteFailed(fat1_lba));
     }
-    if let Some(f2) = fat2_lba {
-        if !io.write_sector(f2, &sector).await {
-            return Err(Fat32CleanError::WriteFailed(f2));
-        }
+    if let Some(f2) = fat2_lba
+        && !io.write_sector(f2, &sector).await
+    {
+        return Err(Fat32CleanError::WriteFailed(f2));
     }
 
     Ok(Fat32CleanReport {

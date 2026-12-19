@@ -183,13 +183,12 @@ pub async fn rgb_led_task(pin: LedPin, tx_creator: LedTxChannel) {
                     .await;
                 let released = {
                     let mut st = RMT_BORROW_STATE.lock().await;
-                    if *st == RmtBorrowState::Requested {
+                    if st.try_grant() {
                         if let Some(ch0) = ring.release_channel() {
-                            *st = RmtBorrowState::Granted;
                             LED_RMT_RELEASED.signal(SendCh0(ch0));
                             true
                         } else {
-                            *st = RmtBorrowState::Idle;
+                            st.release();
                             false
                         }
                     } else {

@@ -288,11 +288,9 @@ impl QwertyState {
                     return;
                 }
             }
-            KeyboardPurpose::SubGhzHex => {
-                if !ch.is_ascii_hexdigit() {
-                    self.error_msg = "Hex digits 0-9 A-F only";
-                    return;
-                }
+            KeyboardPurpose::SubGhzHex if !ch.is_ascii_hexdigit() => {
+                self.error_msg = "Hex digits 0-9 A-F only";
+                return;
             }
             _ => {}
         }

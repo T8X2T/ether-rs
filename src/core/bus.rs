@@ -478,17 +478,15 @@ pub enum AppEvent {
     ScriptUpdated,
 }
 
+pub use super::bus_logic::{
+    RmtBorrowState, bus_timeout_backoff_ms, i2c_recovery_backoff_ticks, match_rpc_response,
+    sd_rpc_allowed,
+};
+
 pub struct SendCh0(pub crate::boards::board::LedTxChannel);
 // SAFETY: `LedTxChannel` is a unique hardware token for RMT CH0 transferred exclusively
 // between tasks via `LED_RMT_RELEASED` / `LED_RMT_RETURN` under `RMT_TX_BORROW_GATE`.
 unsafe impl Send for SendCh0 {}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum RmtBorrowState {
-    Idle,
-    Requested,
-    Granted,
-}
 
 pub static INPUT_EVENTS: Channel<CriticalSectionRawMutex, InputEvent, 32> = Channel::new();
 pub static BATTERY_TELEMETRY: Channel<CriticalSectionRawMutex, BatteryTelemetry, 4> =
@@ -557,34 +555,8 @@ pub static SD_QUIESCING: AtomicBool = AtomicBool::new(false);
 pub static MSC_SD_CONSECUTIVE_TIMEOUTS: AtomicU8 = AtomicU8::new(0);
 pub static WEBUI_SD_CONSECUTIVE_TIMEOUTS: AtomicU8 = AtomicU8::new(0);
 
-/// Bounded backoff (ms) applied after consecutive SPI2/SD RPC timeouts so a
-/// stalled or removed card cannot cause tight retry livelock on the executor.
-pub const fn bus_timeout_backoff_ms(consecutive_timeouts: u8) -> u64 {
-    match consecutive_timeouts {
-        0 => 0,
-        1 => 10,
-        2 => 25,
-        3 => 50,
-        _ => 100,
-    }
-}
-
-/// Bounded backoff (in 2-second WDT ticks) applied after repeated I2C0 bus
-/// recovery cycles (`2s -> 4s -> 8s -> 16s -> 30s` cap) while still keeping
-/// `wdt0` fed every 2 seconds.
-pub const fn i2c_recovery_backoff_ticks(consecutive_recoveries: u8) -> u8 {
-    match consecutive_recoveries {
-        0 => 0,
-        1 => 1,
-        2 => 2,
-        3 => 4,
-        4 => 8,
-        _ => 15,
-    }
-}
-
 async fn msc_sd_rpc_locked(req: MscSdRequest) -> Option<MscSdResponse> {
-    if SD_QUIESCING.load(Ordering::Acquire) {
+    if !sd_rpc_allowed(SD_QUIESCING.load(Ordering::Acquire), false, false) {
         return None;
     }
     let req_id = MSC_SD_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -677,7 +649,11 @@ pub static WEBUI_SD_REQ: Channel<CriticalSectionRawMutex, TaggedWebUiSdRequest, 
 pub static WEBUI_SD_RESP: Signal<CriticalSectionRawMutex, TaggedWebUiSdResponse> = Signal::new();
 
 async fn webui_sd_rpc_locked(req: WebUiSdRequest) -> Option<WebUiSdResponse> {
-    if SD_QUIESCING.load(Ordering::Acquire) || USB_MSC_ACTIVE.load(Ordering::Acquire) {
+    if !sd_rpc_allowed(
+        SD_QUIESCING.load(Ordering::Acquire),
+        USB_MSC_ACTIVE.load(Ordering::Acquire),
+        true,
+    ) {
         return None;
     }
     let req_id = WEBUI_SD_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -720,9 +696,9 @@ async fn webui_sd_rpc_locked(req: WebUiSdRequest) -> Option<WebUiSdResponse> {
             embassy_time::Timer::after(Duration::from_millis(bus_timeout_backoff_ms(n))).await;
             return None;
         };
-        if msg.req_id == req_id {
+        if let Some(resp) = match_rpc_response(req_id, msg.req_id, msg.resp) {
             WEBUI_SD_CONSECUTIVE_TIMEOUTS.store(0, Ordering::Relaxed);
-            return Some(msg.resp);
+            return Some(resp);
         }
     }
 }
@@ -824,7 +800,7 @@ pub async fn acquire_led_ch0() -> Option<crate::boards::board::LedTxChannel> {
     LED_RMT_RETURN.reset();
     {
         let mut st = RMT_BORROW_STATE.lock().await;
-        *st = RmtBorrowState::Requested;
+        st.begin_request();
     }
     if with_timeout(
         Duration::from_millis(200),
@@ -834,7 +810,7 @@ pub async fn acquire_led_ch0() -> Option<crate::boards::board::LedTxChannel> {
     .is_err()
     {
         let mut st = RMT_BORROW_STATE.lock().await;
-        *st = RmtBorrowState::Idle;
+        st.release();
         LED_RMT_RELEASED.reset();
         return None;
     }
@@ -850,9 +826,7 @@ pub async fn acquire_led_ch0() -> Option<crate::boards::board::LedTxChannel> {
         Err(_) => {
             let granted = {
                 let mut st = RMT_BORROW_STATE.lock().await;
-                let was_granted = *st == RmtBorrowState::Granted;
-                *st = RmtBorrowState::Idle;
-                was_granted
+                st.cancel_or_timeout()
             };
             if granted
                 && let Ok(ch0) =

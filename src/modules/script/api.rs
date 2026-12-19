@@ -186,7 +186,7 @@ pub fn parse_bssid_str(s: &str) -> Option<[u8; 6]> {
             continue;
         }
         let d = ch.to_digit(16)? as u8;
-        if nibbles % 2 == 0 {
+        if nibbles.is_multiple_of(2) {
             cur = d << 4;
         } else {
             let idx = nibbles / 2;

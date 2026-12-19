@@ -347,10 +347,10 @@ impl SdSpiCore {
 
         // CMD58: READ_OCR -> detect SDHC/SDXC block addressing (CCS bit 30 = ocr[0] & 0x40)
         self.is_sdhc = false;
-        if is_v2 {
-            if let Ok((0x00, ocr)) = self.send_standalone_cmd(tx, 58, 0, 0xFD, 4, false).await {
-                self.is_sdhc = (ocr[0] & 0x40) != 0;
-            }
+        if is_v2
+            && let Ok((0x00, ocr)) = self.send_standalone_cmd(tx, 58, 0, 0xFD, 4, false).await
+        {
+            self.is_sdhc = (ocr[0] & 0x40) != 0;
         }
         if !self.is_sdhc {
             // CMD16: SET_BLOCKLEN = 512 for SDSC
@@ -623,7 +623,7 @@ mod xtensa_impl {
             let _gate = SPI_TRANSACTION_GATE.lock().await;
             let mut bus_guard = self.spi_bus.lock().await;
             let mut tx = EspSdTransport {
-                bus: &mut *bus_guard,
+                bus: &mut bus_guard,
                 spi_bus: self.spi_bus,
                 cs: &mut self.cs,
                 freq_khz: 0,
@@ -644,7 +644,7 @@ mod xtensa_impl {
                 .map_err(|_| SdSpiError::Bus)?;
             let mut bus_guard = self.spi_bus.lock().await;
             let mut tx = EspSdTransport {
-                bus: &mut *bus_guard,
+                bus: &mut bus_guard,
                 spi_bus: self.spi_bus,
                 cs: &mut self.cs,
                 freq_khz: self.data_khz,
@@ -663,7 +663,7 @@ mod xtensa_impl {
                 .map_err(|_| SdSpiError::Bus)?;
             let mut bus_guard = self.spi_bus.lock().await;
             let mut tx = EspSdTransport {
-                bus: &mut *bus_guard,
+                bus: &mut bus_guard,
                 spi_bus: self.spi_bus,
                 cs: &mut self.cs,
                 freq_khz: self.data_khz,

@@ -2168,7 +2168,7 @@ impl DashboardState {
                     // Cursor crosshair & peak marker
                     let cur_x = (self.waterfall_cursor_bin as i32) * 5 + 2;
                     let _ = Line::new(
-                        layout.point(cur_x, WF_TOP as i32),
+                        layout.point(cur_x, WF_TOP),
                         layout.point(cur_x, WF_BOT - 1),
                     )
                     .into_styled(PrimitiveStyle::with_stroke(sec, 1))
@@ -3109,7 +3109,13 @@ impl DashboardState {
                 } else {
                     0
                 };
-                for idx in start..(start + rows).min(REMOTE_ITEMS.len()) {
+                for (offset, &item_label) in REMOTE_ITEMS
+                    .iter()
+                    .enumerate()
+                    .skip(start)
+                    .take(rows)
+                {
+                    let idx = offset;
                     let y = 52 + ((idx - start) as i32) * 19;
                     let rect = Rectangle::new(layout.point(8, y - 12), layout.panel_size(8, 8, 17));
                     let st = if idx == self.usb_remote_selected {
@@ -3128,7 +3134,7 @@ impl DashboardState {
                             if self.usb_jiggler_on { "ON" } else { "OFF" }
                         );
                     } else {
-                        let _ = line.push_str(REMOTE_ITEMS[idx]);
+                        let _ = line.push_str(item_label);
                     }
                     let _ = Text::new(&line, layout.point(14, y), st).draw(display);
                 }
@@ -3413,8 +3419,7 @@ impl DashboardState {
                         text_sec
                     };
                     let mut line: String<48> = String::new();
-                    if idx < BUILTIN_RTTTLS.len() {
-                        let (title, _) = BUILTIN_RTTTLS[idx];
+                    if let Some(&(title, _)) = BUILTIN_RTTTLS.get(idx) {
                         let _ = write!(line, "Play RTTTL: {}", title);
                     } else if idx == BUILTIN_RTTTLS.len() {
                         let _ = write!(line, "Waveform  : {} (SEL: Toggle)", wave_lbl);

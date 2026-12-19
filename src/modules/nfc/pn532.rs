@@ -1,28 +1,40 @@
-use super::{
-    emv::{
-        EmvCardInfo, SELECT_PPSE_APDU, build_gpo_apdu, build_read_record_apdu,
-        build_select_aid_apdu, parse_emv_tlv,
-    },
-    protocols::{
-        CMD_GETFIRMWAREVERSION, CMD_INCOMMUNICATETHRU, CMD_INDATAEXCHANGE,
-        CMD_INLISTPASSIVETARGET, CMD_POWERDOWN, CMD_SAMCONFIGURATION, CMD_TGINITASTARGET,
-        DEFAULT_MIFARE_KEYS, FirmwareVersion, FrameError, Iso14443aTag, NfcDeviceType, NfcDump,
-        PN532_I2C_READY, build_pn532_command_frame, classify_iso14443a, is_writable_mifare_block,
-        is_writable_ntag_page, mifare_sector_layout, parse_firmware_version,
-        parse_in_list_passive_target, parse_pn532_ack, parse_pn532_response,
-    },
+#[cfg(all(target_arch = "xtensa", feature = "has-pn532"))]
+use super::emv::{
+    EmvCardInfo, SELECT_PPSE_APDU, build_gpo_apdu, build_read_record_apdu, build_select_aid_apdu,
+    parse_emv_tlv,
 };
+use super::protocols::{
+    FrameError, Iso14443aTag, NfcDeviceType, NfcDump, classify_iso14443a, is_writable_mifare_block,
+    is_writable_ntag_page, mifare_sector_layout,
+};
+#[cfg(all(target_arch = "xtensa", feature = "has-pn532"))]
+use super::protocols::{
+    CMD_GETFIRMWAREVERSION, CMD_INCOMMUNICATETHRU, CMD_INDATAEXCHANGE, CMD_INLISTPASSIVETARGET,
+    CMD_POWERDOWN, CMD_SAMCONFIGURATION, CMD_TGINITASTARGET, DEFAULT_MIFARE_KEYS, FirmwareVersion,
+    PN532_I2C_READY, build_pn532_command_frame, parse_firmware_version,
+    parse_in_list_passive_target, parse_pn532_ack, parse_pn532_response,
+};
+#[cfg(all(target_arch = "xtensa", feature = "has-pn532"))]
 use crate::hal::board::{PN532_I2C_ADDR, Pn532Device, SharedI2cBus, SharedI2cDevice};
+#[cfg(all(target_arch = "xtensa", feature = "has-pn532"))]
 use embassy_futures::select::select;
+#[cfg(all(target_arch = "xtensa", feature = "has-pn532"))]
 use embassy_time::{Duration, Timer};
+#[cfg(all(target_arch = "xtensa", feature = "has-pn532"))]
 use embedded_hal_async::i2c::I2c as AsyncI2c;
+#[cfg(all(target_arch = "xtensa", feature = "has-pn532"))]
 use esp_hal::gpio::{Input, Output};
 use heapless::Vec;
 
+#[cfg(all(target_arch = "xtensa", feature = "has-pn532"))]
 const MIFARE_CMD_AUTH_A: u8 = 0x60;
+#[cfg(all(target_arch = "xtensa", feature = "has-pn532"))]
 const MIFARE_CMD_AUTH_B: u8 = 0x61;
+#[cfg(all(target_arch = "xtensa", feature = "has-pn532"))]
 const MIFARE_CMD_READ: u8 = 0x30;
+#[cfg(all(target_arch = "xtensa", feature = "has-pn532"))]
 const MIFARE_CMD_WRITE: u8 = 0xA0;
+#[cfg(all(target_arch = "xtensa", feature = "has-pn532"))]
 const NTAG_CMD_WRITE: u8 = 0xA2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,7 +53,7 @@ impl<E> From<E> for Pn532Error<E> {
 }
 
 impl<E> Pn532Error<E> {
-    const fn from_frame(err: FrameError) -> Self {
+    pub const fn from_frame(err: FrameError) -> Self {
         match err {
             FrameError::NotReady => Self::Timeout,
             FrameError::Nack => Self::Nack,
@@ -50,6 +62,250 @@ impl<E> Pn532Error<E> {
     }
 }
 
+/// Transport-agnostic tag I/O operations shared between the ESP32-S3 PN532 driver and host tests.
+#[allow(async_fn_in_trait)]
+pub trait Pn532TagOps {
+    async fn auth_sector_op(
+        &mut self,
+        target_num: &mut u8,
+        first_block: u8,
+        uid: &[u8],
+        custom_keys: &[[u8; 6]],
+    ) -> bool;
+    async fn read_block16_op(&mut self, target_num: u8, block: u8) -> Option<[u8; 16]>;
+    async fn write_block16_op(&mut self, target_num: u8, block: u8, data: &[u8; 16]) -> bool;
+    async fn write_ntag_page_op(&mut self, target_num: u8, page: u8, data: &[u8; 4]) -> bool;
+    async fn read_emv_into_op(&mut self, tag: &Iso14443aTag, out: &mut NfcDump) -> bool;
+    async fn srix_read_block_op(&mut self, block: u8) -> Option<[u8; 4]>;
+    async fn srix_write_block_op(&mut self, block: u8, data: &[u8; 4]) -> bool;
+}
+
+/// Dumps all sectors/pages (MIFARE 1K/4K, NTAG213/215/216, Ultralight, EMV) into `out`.
+/// Calls `should_cancel()` between sector/block/page reads so the caller can abort cooperatively.
+/// Returns `true` if aborted early by `should_cancel`.
+pub async fn dump_tag_into_with<T: Pn532TagOps, F: FnMut() -> bool>(
+    ops: &mut T,
+    tag: &Iso14443aTag,
+    custom_keys: &[[u8; 6]],
+    out: &mut NfcDump,
+    mut should_cancel: F,
+) -> bool {
+    let mut cc_byte: Option<u8> = None;
+    if tag.sak == 0x00
+        && let Some(page0_3) = ops.read_block16_op(tag.target_num, 0).await
+    {
+        cc_byte = Some(page0_3[14]);
+    }
+
+    let dev_type = classify_iso14443a(tag.atqa, tag.sak, cc_byte);
+    out.device_type = dev_type;
+    out.uid.clear();
+    let _ = out.uid.extend_from_slice(&tag.uid);
+    out.atqa = tag.atqa;
+    out.sak = tag.sak;
+    out.ats.clear();
+    let _ = out.ats.extend_from_slice(&tag.ats);
+    out.blocks.clear();
+    out.pages.clear();
+    out.reset_validity(false);
+    out.incomplete = false;
+    out.emv = None;
+
+    let mut target_num = tag.target_num;
+
+    match dev_type {
+        NfcDeviceType::MifareClassic1K | NfcDeviceType::MifareClassic4K => {
+            let sectors = dev_type.mifare_sector_count();
+            for sector in 0..sectors {
+                if should_cancel() {
+                    out.incomplete = true;
+                    return true;
+                }
+                let (first_block, block_count) = mifare_sector_layout(sector);
+                let authed = ops
+                    .auth_sector_op(&mut target_num, first_block, &tag.uid, custom_keys)
+                    .await;
+                if authed {
+                    for b in 0..block_count {
+                        if should_cancel() {
+                            out.incomplete = true;
+                            return true;
+                        }
+                        let blk_idx = out.blocks.len();
+                        match ops.read_block16_op(target_num, first_block + b).await {
+                            Some(blk) => {
+                                let _ = out.blocks.push(blk);
+                                out.mark_block_valid(blk_idx, true);
+                            }
+                            None => {
+                                let _ = out.blocks.push([0u8; 16]);
+                                out.mark_block_valid(blk_idx, false);
+                            }
+                        }
+                    }
+                } else {
+                    for _ in 0..block_count {
+                        let blk_idx = out.blocks.len();
+                        let _ = out.blocks.push([0u8; 16]);
+                        out.mark_block_valid(blk_idx, false);
+                    }
+                }
+            }
+        }
+        NfcDeviceType::Ntag213
+        | NfcDeviceType::Ntag215
+        | NfcDeviceType::Ntag216
+        | NfcDeviceType::Ultralight => {
+            let total_pages = dev_type.ntag_page_count();
+            let mut page = 0u8;
+            while page < total_pages {
+                if should_cancel() {
+                    out.incomplete = true;
+                    return true;
+                }
+                if let Some(chunk) = ops.read_block16_op(target_num, page).await {
+                    for p in 0..4usize {
+                        if page as usize + p >= total_pages as usize {
+                            break;
+                        }
+                        let mut pg = [0u8; 4];
+                        pg.copy_from_slice(&chunk[p * 4..(p + 1) * 4]);
+                        let pg_idx = out.pages.len();
+                        let _ = out.pages.push(pg);
+                        out.mark_page_valid(pg_idx, true);
+                    }
+                } else {
+                    for p in 0..4usize {
+                        if page as usize + p >= total_pages as usize {
+                            break;
+                        }
+                        let pg_idx = out.pages.len();
+                        let _ = out.pages.push([0u8; 4]);
+                        out.mark_page_valid(pg_idx, false);
+                    }
+                }
+                page = page.saturating_add(4);
+            }
+        }
+        NfcDeviceType::EmvIsoDep => {
+            ops.read_emv_into_op(tag, out).await;
+        }
+        NfcDeviceType::Iso14443a | NfcDeviceType::Srix4k => {}
+    }
+    false
+}
+
+/// Dumps all 128 × 32-bit blocks (512 B) of a selected SRIX4K tag into `out.pages`.
+pub async fn dump_srix_into_with<T: Pn532TagOps>(
+    ops: &mut T,
+    uid: &Vec<u8, 10>,
+    out: &mut NfcDump,
+) {
+    out.device_type = NfcDeviceType::Srix4k;
+    out.uid.clear();
+    let _ = out.uid.extend_from_slice(uid);
+    out.atqa = [0x00, 0x00];
+    out.sak = 0x00;
+    out.ats.clear();
+    out.blocks.clear();
+    out.pages.clear();
+    out.reset_validity(false);
+    out.incomplete = false;
+    out.emv = None;
+
+    for blk in 0..128u8 {
+        match ops.srix_read_block_op(blk).await {
+            Some(data) => {
+                let _ = out.pages.push(data);
+                out.mark_page_valid(blk as usize, true);
+            }
+            None => {
+                let _ = out.pages.push([0xFF; 4]);
+                out.mark_page_valid(blk as usize, false);
+            }
+        }
+    }
+}
+
+/// Writes safe SRIX4K EEPROM blocks (`7..128`, skipping OTP/counter blocks `0..=6` and invalid blocks).
+pub async fn write_srix_dump_with<T: Pn532TagOps>(ops: &mut T, dump: &NfcDump) -> (u16, u16) {
+    let mut written: u16 = 0;
+    let mut skipped: u16 = 0;
+    for (idx, data) in dump.pages.iter().enumerate() {
+        let blk = idx as u8;
+        if !dump.is_page_valid(idx) || !is_writable_ntag_page(NfcDeviceType::Srix4k, blk) {
+            skipped = skipped.saturating_add(1);
+            continue;
+        }
+        if ops.srix_write_block_op(blk, data).await {
+            written = written.saturating_add(1);
+        } else {
+            skipped = skipped.saturating_add(1);
+        }
+    }
+    (written, skipped)
+}
+
+/// Writes safe data blocks/pages from `dump` to `tag`, skipping UID/trailer/lock/config regions.
+/// Returns `(written, skipped)`.
+pub async fn write_dump_with<T: Pn532TagOps>(
+    ops: &mut T,
+    tag: &Iso14443aTag,
+    dump: &NfcDump,
+    custom_keys: &[[u8; 6]],
+) -> (u16, u16) {
+    let mut target_num = tag.target_num;
+    let mut written: u16 = 0;
+    let mut skipped: u16 = 0;
+
+    if !dump.blocks.is_empty() {
+        let sectors = dump.device_type.mifare_sector_count().max(16);
+        for sector in 0..sectors {
+            let (first_block, block_count) = mifare_sector_layout(sector);
+            if (first_block as usize) >= dump.blocks.len() {
+                break;
+            }
+            if !ops
+                .auth_sector_op(&mut target_num, first_block, &tag.uid, custom_keys)
+                .await
+            {
+                skipped = skipped.saturating_add(block_count as u16);
+                continue;
+            }
+            for b in 0..block_count {
+                let blk_idx = first_block + b;
+                let Some(data) = dump.blocks.get(blk_idx as usize) else {
+                    break;
+                };
+                if !dump.is_block_valid(blk_idx as usize) || !is_writable_mifare_block(blk_idx) {
+                    skipped = skipped.saturating_add(1);
+                    continue;
+                }
+                if ops.write_block16_op(target_num, blk_idx, data).await {
+                    written = written.saturating_add(1);
+                } else {
+                    skipped = skipped.saturating_add(1);
+                }
+            }
+        }
+    } else if !dump.pages.is_empty() {
+        for (idx, data) in dump.pages.iter().enumerate() {
+            let page = idx as u8;
+            if !dump.is_page_valid(idx) || !is_writable_ntag_page(dump.device_type, page) {
+                skipped = skipped.saturating_add(1);
+                continue;
+            }
+            if ops.write_ntag_page_op(target_num, page, data).await {
+                written = written.saturating_add(1);
+            } else {
+                skipped = skipped.saturating_add(1);
+            }
+        }
+    }
+    (written, skipped)
+}
+
+#[cfg(all(target_arch = "xtensa", feature = "has-pn532"))]
 pub struct Pn532 {
     i2c: SharedI2cDevice,
     i2c_bus: &'static SharedI2cBus,
@@ -57,6 +313,47 @@ pub struct Pn532 {
     rst: Output<'static>,
 }
 
+#[cfg(all(target_arch = "xtensa", feature = "has-pn532"))]
+impl Pn532TagOps for Pn532 {
+    async fn auth_sector_op(
+        &mut self,
+        target_num: &mut u8,
+        first_block: u8,
+        uid: &[u8],
+        custom_keys: &[[u8; 6]],
+    ) -> bool {
+        self.auth_sector(target_num, first_block, uid, custom_keys)
+            .await
+    }
+
+    async fn read_block16_op(&mut self, target_num: u8, block: u8) -> Option<[u8; 16]> {
+        self.mifare_read_block(target_num, block).await.ok()
+    }
+
+    async fn write_block16_op(&mut self, target_num: u8, block: u8, data: &[u8; 16]) -> bool {
+        self.mifare_write_block(target_num, block, data)
+            .await
+            .is_ok()
+    }
+
+    async fn write_ntag_page_op(&mut self, target_num: u8, page: u8, data: &[u8; 4]) -> bool {
+        self.ntag_write_page(target_num, page, data).await.is_ok()
+    }
+
+    async fn read_emv_into_op(&mut self, tag: &Iso14443aTag, out: &mut NfcDump) -> bool {
+        self.read_emv_into(tag, out).await
+    }
+
+    async fn srix_read_block_op(&mut self, block: u8) -> Option<[u8; 4]> {
+        self.srix_read_block(block).await
+    }
+
+    async fn srix_write_block_op(&mut self, block: u8, data: &[u8; 4]) -> bool {
+        self.srix_write_block(block, data).await
+    }
+}
+
+#[cfg(all(target_arch = "xtensa", feature = "has-pn532"))]
 impl Pn532 {
     pub fn new(dev: Pn532Device) -> Self {
         Self {
@@ -331,110 +628,9 @@ impl Pn532 {
         tag: &Iso14443aTag,
         custom_keys: &[[u8; 6]],
         out: &mut NfcDump,
-        mut should_cancel: F,
+        should_cancel: F,
     ) -> bool {
-        let mut cc_byte: Option<u8> = None;
-        if tag.sak == 0x00
-            && let Ok(page0_3) = self.mifare_read_block(tag.target_num, 0).await
-        {
-            cc_byte = Some(page0_3[14]);
-        }
-
-        let dev_type = classify_iso14443a(tag.atqa, tag.sak, cc_byte);
-        out.device_type = dev_type;
-        out.uid.clear();
-        let _ = out.uid.extend_from_slice(&tag.uid);
-        out.atqa = tag.atqa;
-        out.sak = tag.sak;
-        out.ats.clear();
-        let _ = out.ats.extend_from_slice(&tag.ats);
-        out.blocks.clear();
-        out.pages.clear();
-        out.reset_validity(false);
-        out.emv = None;
-
-        let mut target_num = tag.target_num;
-
-        match dev_type {
-            NfcDeviceType::MifareClassic1K | NfcDeviceType::MifareClassic4K => {
-                let sectors = dev_type.mifare_sector_count();
-                for sector in 0..sectors {
-                    if should_cancel() {
-                        out.incomplete = true;
-                        return true;
-                    }
-                    let (first_block, block_count) = mifare_sector_layout(sector);
-                    let authed = self
-                        .auth_sector(&mut target_num, first_block, &tag.uid, custom_keys)
-                        .await;
-                    if authed {
-                        for b in 0..block_count {
-                            if should_cancel() {
-                                out.incomplete = true;
-                                return true;
-                            }
-                            let blk_idx = out.blocks.len();
-                            match self.mifare_read_block(target_num, first_block + b).await {
-                                Ok(blk) => {
-                                    let _ = out.blocks.push(blk);
-                                    out.mark_block_valid(blk_idx, true);
-                                }
-                                Err(_) => {
-                                    let _ = out.blocks.push([0u8; 16]);
-                                    out.mark_block_valid(blk_idx, false);
-                                }
-                            }
-                        }
-                    } else {
-                        for _ in 0..block_count {
-                            let blk_idx = out.blocks.len();
-                            let _ = out.blocks.push([0u8; 16]);
-                            out.mark_block_valid(blk_idx, false);
-                        }
-                    }
-                }
-            }
-            NfcDeviceType::Ntag213
-            | NfcDeviceType::Ntag215
-            | NfcDeviceType::Ntag216
-            | NfcDeviceType::Ultralight => {
-                let total_pages = dev_type.ntag_page_count();
-                let mut page = 0u8;
-                while page < total_pages {
-                    if should_cancel() {
-                        out.incomplete = true;
-                        return true;
-                    }
-                    if let Ok(chunk) = self.mifare_read_block(target_num, page).await {
-                        for p in 0..4usize {
-                            if page as usize + p >= total_pages as usize {
-                                break;
-                            }
-                            let mut pg = [0u8; 4];
-                            pg.copy_from_slice(&chunk[p * 4..(p + 1) * 4]);
-                            let pg_idx = out.pages.len();
-                            let _ = out.pages.push(pg);
-                            out.mark_page_valid(pg_idx, true);
-                        }
-                    } else {
-                        for p in 0..4usize {
-                            if page as usize + p >= total_pages as usize {
-                                break;
-                            }
-                            let pg_idx = out.pages.len();
-                            let _ = out.pages.push([0u8; 4]);
-                            out.mark_page_valid(pg_idx, false);
-                        }
-                    }
-                    page = page.saturating_add(4);
-                }
-            }
-            NfcDeviceType::EmvIsoDep => {
-                self.read_emv_into(tag, out).await;
-            }
-            NfcDeviceType::Iso14443a | NfcDeviceType::Srix4k => {}
-        }
-        false
+        dump_tag_into_with(self, tag, custom_keys, out, should_cancel).await
     }
 
     /// Transceives an ISO14443-4 APDU via PN532 `InDataExchange (0x40)` and strips the status byte.
@@ -697,48 +893,12 @@ impl Pn532 {
 
     /// Dumps all 128 × 32-bit blocks (512 B) of a selected SRIX4K tag into `out.pages`.
     pub async fn dump_srix_into(&mut self, uid: &Vec<u8, 10>, out: &mut NfcDump) {
-        out.device_type = NfcDeviceType::Srix4k;
-        out.uid.clear();
-        let _ = out.uid.extend_from_slice(uid);
-        out.atqa = [0x00, 0x00];
-        out.sak = 0x00;
-        out.ats.clear();
-        out.blocks.clear();
-        out.pages.clear();
-        out.reset_validity(false);
-        out.emv = None;
-
-        for blk in 0..128u8 {
-            match self.srix_read_block(blk).await {
-                Some(data) => {
-                    let _ = out.pages.push(data);
-                    out.mark_page_valid(blk as usize, true);
-                }
-                None => {
-                    let _ = out.pages.push([0xFF; 4]);
-                    out.mark_page_valid(blk as usize, false);
-                }
-            }
-        }
+        dump_srix_into_with(self, uid, out).await;
     }
 
     /// Writes safe SRIX4K EEPROM blocks (`7..128`, skipping OTP/counter blocks `0..=6` and invalid blocks).
     pub async fn write_srix_dump(&mut self, dump: &NfcDump) -> (u16, u16) {
-        let mut written: u16 = 0;
-        let mut skipped: u16 = 0;
-        for (idx, data) in dump.pages.iter().enumerate() {
-            let blk = idx as u8;
-            if !dump.is_page_valid(idx) || !is_writable_ntag_page(NfcDeviceType::Srix4k, blk) {
-                skipped = skipped.saturating_add(1);
-                continue;
-            }
-            if self.srix_write_block(blk, data).await {
-                written = written.saturating_add(1);
-            } else {
-                skipped = skipped.saturating_add(1);
-            }
-        }
-        (written, skipped)
+        write_srix_dump_with(self, dump).await
     }
 
     /// Writes safe data blocks/pages from `dump` to `tag`, skipping UID/trailer/lock/config regions.
@@ -749,60 +909,7 @@ impl Pn532 {
         dump: &NfcDump,
         custom_keys: &[[u8; 6]],
     ) -> (u16, u16) {
-        let mut target_num = tag.target_num;
-        let mut written: u16 = 0;
-        let mut skipped: u16 = 0;
-
-        if !dump.blocks.is_empty() {
-            let sectors = dump.device_type.mifare_sector_count().max(16);
-            for sector in 0..sectors {
-                let (first_block, block_count) = mifare_sector_layout(sector);
-                if (first_block as usize) >= dump.blocks.len() {
-                    break;
-                }
-                if !self
-                    .auth_sector(&mut target_num, first_block, &tag.uid, custom_keys)
-                    .await
-                {
-                    skipped = skipped.saturating_add(block_count as u16);
-                    continue;
-                }
-                for b in 0..block_count {
-                    let blk_idx = first_block + b;
-                    let Some(data) = dump.blocks.get(blk_idx as usize) else {
-                        break;
-                    };
-                    if !dump.is_block_valid(blk_idx as usize) || !is_writable_mifare_block(blk_idx) {
-                        skipped = skipped.saturating_add(1);
-                        continue;
-                    }
-                    if self
-                        .mifare_write_block(target_num, blk_idx, data)
-                        .await
-                        .is_ok()
-                    {
-                        written = written.saturating_add(1);
-                    } else {
-                        skipped = skipped.saturating_add(1);
-                    }
-                }
-            }
-        } else if !dump.pages.is_empty() {
-            for (idx, data) in dump.pages.iter().enumerate() {
-                let page = idx as u8;
-                if !dump.is_page_valid(idx) || !is_writable_ntag_page(dump.device_type, page) {
-                    skipped = skipped.saturating_add(1);
-                    continue;
-                }
-                if self.ntag_write_page(target_num, page, data).await.is_ok() {
-                    written = written.saturating_add(1);
-                } else {
-                    skipped = skipped.saturating_add(1);
-                }
-            }
-        }
-
-        (written, skipped)
+        write_dump_with(self, tag, dump, custom_keys).await
     }
 
     pub async fn power_down(
@@ -915,5 +1022,313 @@ impl Pn532 {
             }
         }
         Err(Pn532Error::InvalidFrame)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modules::nfc::protocols::{
+        CMD_GETFIRMWAREVERSION, PN532_ACK_FRAME, build_pn532_command_frame, parse_pn532_ack,
+        parse_pn532_response, strip_i2c_ready,
+    };
+    use core::future::Future;
+    use core::pin::Pin;
+    use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+    fn block_on_host<F: Future>(mut fut: F) -> F::Output {
+        fn clone(_: *const ()) -> RawWaker {
+            RawWaker::new(core::ptr::null(), &VTABLE)
+        }
+        fn noop(_: *const ()) {}
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+        let waker = unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) };
+        let mut cx = Context::from_waker(&waker);
+        let mut pinned = unsafe { Pin::new_unchecked(&mut fut) };
+        loop {
+            if let Poll::Ready(v) = pinned.as_mut().poll(&mut cx) {
+                return v;
+            }
+        }
+    }
+
+    struct MockPn532Ops {
+        authed_sectors: [bool; 40],
+        fail_read_block: Option<u8>,
+        fail_srix_block: Option<u8>,
+        ntag_cc: u8,
+        written_blocks: std::vec::Vec<u8>,
+        written_pages: std::vec::Vec<u8>,
+        written_srix: std::vec::Vec<u8>,
+    }
+
+    impl MockPn532Ops {
+        fn new() -> Self {
+            Self {
+                authed_sectors: [true; 40],
+                fail_read_block: None,
+                fail_srix_block: None,
+                ntag_cc: 0x3E, // NTAG215
+                written_blocks: std::vec::Vec::new(),
+                written_pages: std::vec::Vec::new(),
+                written_srix: std::vec::Vec::new(),
+            }
+        }
+    }
+
+    impl Pn532TagOps for MockPn532Ops {
+        async fn auth_sector_op(
+            &mut self,
+            _target_num: &mut u8,
+            first_block: u8,
+            _uid: &[u8],
+            _custom_keys: &[[u8; 6]],
+        ) -> bool {
+            let sector = (first_block / 4) as usize;
+            self.authed_sectors.get(sector).copied().unwrap_or(false)
+        }
+
+        async fn read_block16_op(&mut self, _target_num: u8, block: u8) -> Option<[u8; 16]> {
+            if self.fail_read_block == Some(block) {
+                return None;
+            }
+            let mut blk = [block; 16];
+            if block == 0 {
+                blk[12] = 0xE1;
+                blk[13] = 0x10;
+                blk[14] = self.ntag_cc;
+                blk[15] = 0x00;
+            }
+            Some(blk)
+        }
+
+        async fn write_block16_op(&mut self, _target_num: u8, block: u8, _data: &[u8; 16]) -> bool {
+            self.written_blocks.push(block);
+            true
+        }
+
+        async fn write_ntag_page_op(&mut self, _target_num: u8, page: u8, _data: &[u8; 4]) -> bool {
+            self.written_pages.push(page);
+            true
+        }
+
+        async fn read_emv_into_op(&mut self, _tag: &Iso14443aTag, _out: &mut NfcDump) -> bool {
+            true
+        }
+
+        async fn srix_read_block_op(&mut self, block: u8) -> Option<[u8; 4]> {
+            if self.fail_srix_block == Some(block) {
+                return None;
+            }
+            Some([block, block ^ 0x55, 0xAA, 127 - block])
+        }
+
+        async fn srix_write_block_op(&mut self, block: u8, _data: &[u8; 4]) -> bool {
+            self.written_srix.push(block);
+            true
+        }
+    }
+
+    #[test]
+    fn pn532_frame_ack_ready_and_error_paths() {
+        assert_eq!(build_pn532_command_frame(&[]), Err(FrameError::InvalidFrame));
+        assert_eq!(
+            build_pn532_command_frame(&[0u8; 57]),
+            Err(FrameError::InvalidFrame)
+        );
+        let cmd_frame = build_pn532_command_frame(&[CMD_GETFIRMWAREVERSION]).unwrap();
+        assert_eq!(&cmd_frame[..3], &[0x00, 0x00, 0xFF]);
+
+        assert_eq!(strip_i2c_ready(&[]), Err(FrameError::NotReady));
+        assert_eq!(strip_i2c_ready(&[0x00, 0x00, 0xFF]), Err(FrameError::NotReady));
+        assert_eq!(strip_i2c_ready(&[0x01, 0xAA]), Ok(&[0xAA][..]));
+
+        let mut ack_raw = [0u8; 7];
+        ack_raw[0] = 0x01;
+        ack_raw[1..7].copy_from_slice(&PN532_ACK_FRAME);
+        assert_eq!(parse_pn532_ack(&ack_raw), Ok(()));
+        assert_eq!(parse_pn532_ack(&ack_raw[..6]), Err(FrameError::Nack));
+        let mut nack_raw = ack_raw;
+        nack_raw[4] = 0xFF;
+        assert_eq!(parse_pn532_ack(&nack_raw), Err(FrameError::Nack));
+
+        let mut resp_with_preamble = [
+            0x01u8, 0x00, 0x00, 0x00, 0xFF, 0x06, 0xFA, 0xD5, 0x03, 0x32, 0x01, 0x06, 0x07, 0xE8,
+            0x00,
+        ];
+        let mut out = [0u8; 8];
+        assert_eq!(
+            parse_pn532_response(&resp_with_preamble, CMD_GETFIRMWAREVERSION, &mut out),
+            Ok(4)
+        );
+        assert_eq!(&out[..4], &[0x32, 0x01, 0x06, 0x07]);
+
+        // Small output buffer truncates cleanly without panic; truncated input frame returns InvalidFrame
+        let mut tiny = [0u8; 2];
+        assert_eq!(
+            parse_pn532_response(&resp_with_preamble, CMD_GETFIRMWAREVERSION, &mut tiny),
+            Ok(2)
+        );
+        assert_eq!(&tiny, &[0x32, 0x01]);
+        assert_eq!(
+            parse_pn532_response(&resp_with_preamble[..8], CMD_GETFIRMWAREVERSION, &mut out),
+            Err(FrameError::InvalidFrame)
+        );
+        assert_eq!(
+            parse_pn532_response(&resp_with_preamble, 0x14, &mut out),
+            Err(FrameError::InvalidFrame)
+        );
+        resp_with_preamble[6] ^= 0x01;
+        assert_eq!(
+            parse_pn532_response(&resp_with_preamble, CMD_GETFIRMWAREVERSION, &mut out),
+            Err(FrameError::InvalidFrame)
+        );
+
+        assert_eq!(Pn532Error::<()>::from_frame(FrameError::NotReady), Pn532Error::Timeout);
+        assert_eq!(Pn532Error::<()>::from_frame(FrameError::Nack), Pn532Error::Nack);
+        assert_eq!(
+            Pn532Error::<()>::from_frame(FrameError::InvalidFrame),
+            Pn532Error::InvalidFrame
+        );
+    }
+
+    #[test]
+    fn dump_tag_into_mifare_1k_validity_and_cooperative_cancel() {
+        let mut uid: Vec<u8, 10> = Vec::new();
+        let _ = uid.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        let tag = Iso14443aTag {
+            target_num: 1,
+            atqa: [0x00, 0x04],
+            sak: 0x08,
+            uid,
+            ats: Vec::new(),
+        };
+
+        let mut ops = MockPn532Ops::new();
+        ops.authed_sectors[1] = false;
+        ops.fail_read_block = Some(9);
+
+        let mut dump = NfcDump::new(NfcDeviceType::Iso14443a, Vec::new(), [0, 0], 0);
+        let cancelled = block_on_host(dump_tag_into_with(&mut ops, &tag, &[], &mut dump, || false));
+        assert!(!cancelled);
+        assert!(dump.incomplete); // Sector 1 auth fail + block 9 read fail marks dump incomplete
+        assert_eq!(dump.device_type, NfcDeviceType::MifareClassic1K);
+        assert_eq!(dump.blocks.len(), 64);
+        assert!(dump.is_block_valid(0));
+        assert!(!dump.is_block_valid(4));
+        assert!(!dump.is_block_valid(7));
+        assert!(dump.is_block_valid(8));
+        assert!(!dump.is_block_valid(9));
+        assert!(dump.is_block_valid(10));
+
+        let mut checks = 0u32;
+        let cancelled = block_on_host(dump_tag_into_with(&mut ops, &tag, &[], &mut dump, || {
+            checks += 1;
+            checks >= 6
+        }));
+        assert!(cancelled);
+        assert!(dump.incomplete);
+        assert!(dump.blocks.len() < 64);
+    }
+
+    #[test]
+    fn dump_tag_into_ntag215_validity_and_cooperative_cancel() {
+        let mut uid: Vec<u8, 10> = Vec::new();
+        let _ = uid.extend_from_slice(&[0x04, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+        let tag = Iso14443aTag {
+            target_num: 1,
+            atqa: [0x00, 0x44],
+            sak: 0x00,
+            uid,
+            ats: Vec::new(),
+        };
+
+        let mut ops = MockPn532Ops::new();
+        ops.fail_read_block = Some(8);
+
+        let mut dump = NfcDump::new(NfcDeviceType::Iso14443a, Vec::new(), [0, 0], 0);
+        let cancelled = block_on_host(dump_tag_into_with(&mut ops, &tag, &[], &mut dump, || false));
+        assert!(!cancelled);
+        assert_eq!(dump.device_type, NfcDeviceType::Ntag215);
+        assert_eq!(dump.pages.len(), 135);
+        assert!(dump.is_page_valid(4));
+        assert!(!dump.is_page_valid(8));
+        assert!(!dump.is_page_valid(11));
+        assert!(dump.is_page_valid(12));
+
+        let mut checks = 0u32;
+        let cancelled = block_on_host(dump_tag_into_with(&mut ops, &tag, &[], &mut dump, || {
+            checks += 1;
+            checks > 3
+        }));
+        assert!(cancelled);
+        assert!(dump.incomplete);
+        assert_eq!(dump.pages.len(), 12);
+    }
+
+    #[test]
+    fn dump_srix_and_write_srix_skips_otp_and_invalid_blocks() {
+        let mut uid: Vec<u8, 10> = Vec::new();
+        let _ = uid.extend_from_slice(&[0xD0, 0x02, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+        let mut ops = MockPn532Ops::new();
+        ops.fail_srix_block = Some(20);
+
+        let mut dump = NfcDump::new(NfcDeviceType::Iso14443a, Vec::new(), [0, 0], 0);
+        block_on_host(dump_srix_into_with(&mut ops, &uid, &mut dump));
+        assert_eq!(dump.device_type, NfcDeviceType::Srix4k);
+        assert_eq!(dump.pages.len(), 128);
+        assert!(dump.is_page_valid(7));
+        assert!(!dump.is_page_valid(20));
+        assert_eq!(dump.pages[20], [0xFF; 4]);
+
+        let (written, skipped) = block_on_host(write_srix_dump_with(&mut ops, &dump));
+        assert_eq!(written, 120);
+        assert_eq!(skipped, 8);
+        assert!(!ops.written_srix.contains(&0));
+        assert!(!ops.written_srix.contains(&6));
+        assert!(ops.written_srix.contains(&7));
+        assert!(!ops.written_srix.contains(&20));
+    }
+
+    #[test]
+    fn write_dump_mifare_and_ntag_respects_protected_and_invalid_regions() {
+        let mut uid: Vec<u8, 10> = Vec::new();
+        let _ = uid.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        let tag = Iso14443aTag {
+            target_num: 1,
+            atqa: [0x00, 0x04],
+            sak: 0x08,
+            uid,
+            ats: Vec::new(),
+        };
+
+        let mut ops = MockPn532Ops::new();
+        ops.authed_sectors[1] = false;
+
+        let mut dump = NfcDump::new(NfcDeviceType::MifareClassic1K, tag.uid.clone(), [0, 4], 0x08);
+        for blk in 0..8u8 {
+            let _ = dump.blocks.push([blk; 16]);
+        }
+        dump.reset_validity(true);
+        dump.mark_block_valid(2, false);
+
+        let (written, skipped) = block_on_host(write_dump_with(&mut ops, &tag, &dump, &[]));
+        assert_eq!(written, 1);
+        assert_eq!(skipped, 7);
+        assert_eq!(ops.written_blocks, std::vec![1]);
+
+        let mut ntag_dump = NfcDump::new(NfcDeviceType::Ntag213, tag.uid.clone(), [0, 0x44], 0x00);
+        for pg in 0..45u8 {
+            let _ = ntag_dump.pages.push([pg; 4]);
+        }
+        ntag_dump.reset_validity(true);
+        ntag_dump.mark_page_valid(5, false);
+        let (w2, s2) = block_on_host(write_dump_with(&mut ops, &tag, &ntag_dump, &[]));
+        assert_eq!(w2, 35);
+        assert_eq!(s2, 10);
+        assert!(!ops.written_pages.contains(&3));
+        assert!(ops.written_pages.contains(&4));
+        assert!(!ops.written_pages.contains(&5));
+        assert!(!ops.written_pages.contains(&40));
     }
 }

@@ -1076,6 +1076,9 @@ pub enum UiTheme {
     ClassicMono,
 }
 
+pub type Rgb565Triplet = (u8, u8, u8);
+pub type ThemePaletteRgb565 = (Rgb565Triplet, Rgb565Triplet, Rgb565Triplet);
+
 impl UiTheme {
     pub const fn label(self) -> &'static str {
         match self {
@@ -1111,7 +1114,7 @@ impl UiTheme {
     }
 
     /// Returns `(primary_rgb565, dim_rgb565, accent_rgb565)` as `(r5, g6, b5)` tuples.
-    pub const fn palette_rgb565(self) -> ((u8, u8, u8), (u8, u8, u8), (u8, u8, u8)) {
+    pub const fn palette_rgb565(self) -> ThemePaletteRgb565 {
         match self {
             Self::CyberCyan => ((0x0F, 0x3E, 0x1F), (0x04, 0x12, 0x0C), (0x1F, 0x3F, 0x00)),
             Self::MatrixGreen => ((0x04, 0x3F, 0x06), (0x02, 0x12, 0x02), (0x16, 0x3F, 0x16)),
@@ -1377,11 +1380,11 @@ pub fn parse_mifare_keys_dic(text: &str, out: &mut Vec<[u8; 6], MAX_CUSTOM_MIFAR
         }
         let mut key = [0u8; 6];
         let mut ok = true;
-        for i in 0..6 {
+        for (i, slot) in key.iter_mut().enumerate() {
             if let Some(byte_str) = line.get(i * 2..i * 2 + 2)
                 && let Ok(v) = u8::from_str_radix(byte_str, 16)
             {
-                key[i] = v;
+                *slot = v;
             } else {
                 ok = false;
                 break;

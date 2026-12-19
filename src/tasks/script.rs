@@ -364,11 +364,10 @@ impl ScriptHost for DeviceScriptHost {
             &mut buf,
         )
         .await
+            && let Ok(s) = core::str::from_utf8(&buf[..n])
         {
-            if let Ok(s) = core::str::from_utf8(&buf[..n]) {
-                for ch in s.chars().take(64) {
-                    let _ = out.push(ch);
-                }
+            for ch in s.chars().take(64) {
+                let _ = out.push(ch);
             }
         }
         out

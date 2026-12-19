@@ -352,7 +352,7 @@ fn decode_kaseikyo(timings: &[i32]) -> Option<IrFrame> {
         return None;
     }
     let mut bytes = [0u8; 6];
-    for byte_idx in 0..6 {
+    for (byte_idx, byte_slot) in bytes.iter_mut().enumerate() {
         let mut b = 0u8;
         for bit in 0..8 {
             let idx = 2 + (byte_idx * 8 + bit) * 2;
@@ -367,7 +367,7 @@ fn decode_kaseikyo(timings: &[i32]) -> Option<IrFrame> {
                 return None;
             }
         }
-        bytes[byte_idx] = b;
+        *byte_slot = b;
     }
     let address = u16::from_le_bytes([bytes[2], bytes[3]]);
     let command = bytes[4];

@@ -46,7 +46,7 @@ pub const fn needs_data_in_zlp(data_transfer_len: u32, flags: u8, sent_bytes: u3
     (flags & 0x80) != 0
         && data_transfer_len > 0
         && sent_bytes < data_transfer_len
-        && (sent_bytes % 64) == 0
+        && sent_bytes.is_multiple_of(64)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

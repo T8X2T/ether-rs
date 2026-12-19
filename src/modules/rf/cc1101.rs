@@ -164,6 +164,8 @@ const READ_BURST: u8 = 0xC0;
 const WRITE_BURST: u8 = 0x40;
 
 #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
+// Hardware RF modulation preset names include physical kHz bandwidth/deviation units.
+#[allow(clippy::enum_variant_names)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModulationProfile {
     Ook270Khz,

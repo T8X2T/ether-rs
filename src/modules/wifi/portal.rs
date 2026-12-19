@@ -47,7 +47,7 @@ pub fn is_captive_probe(path: &str) -> bool {
         "/redirect",
         "/canonical.html",
     ];
-    PROBES.iter().any(|&p| p == path)
+    PROBES.contains(&path)
 }
 
 /// Parses `application/x-www-form-urlencoded` body for `user=` or `email=`
@@ -68,11 +68,12 @@ pub fn parse_portal_creds(body: &str) -> Option<(String<64>, String<64>)> {
                 if decoded.len() < 64 {
                     user = decoded;
                 }
-            } else if k.eq_ignore_ascii_case("pass") || k.eq_ignore_ascii_case("password") {
-                if !decoded.is_empty() && decoded.len() < 64 {
-                    pass = decoded;
-                    found_pass = true;
-                }
+            } else if (k.eq_ignore_ascii_case("pass") || k.eq_ignore_ascii_case("password"))
+                && !decoded.is_empty()
+                && decoded.len() < 64
+            {
+                pass = decoded;
+                found_pass = true;
             }
         }
     }
@@ -132,7 +133,7 @@ pub fn format_cred_line(ssid: &str, user: &str, pass: &str) -> String<192> {
     let user = user.trim_end_matches('\n').trim_end_matches('\r');
     let pass = pass.trim_end_matches('\n').trim_end_matches('\r');
     let mut out = String::<192>::new();
-    let _ = write!(out, "SSID={} | USER={} | PASS={}\n", ssid, user, pass);
+    let _ = writeln!(out, "SSID={} | USER={} | PASS={}", ssid, user, pass);
     out
 }
 
@@ -239,7 +240,7 @@ pub async fn run_portal_server(stack: embassy_net::Stack<'_>, ssid: &str) {
                                         WebUiSdRequest::WriteChunk {
                                             path,
                                             filename,
-                                            len: cred_line.as_bytes().len() as u16,
+                                            len: cred_line.len() as u16,
                                             truncate: false,
                                         },
                                     )
