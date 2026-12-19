@@ -749,6 +749,9 @@ pub static TELEMETRY_SNAPSHOT: Mutex<CriticalSectionRawMutex, DeviceTelemetrySna
 /// Set to `true` once Core 1 (`APP_CPU`) starts its Embassy executor for UI/Storage/Script tasks.
 pub static APP_CORE_RUNNING: AtomicBool = AtomicBool::new(false);
 
+/// Negotiated Main-Menu SD card SPI2 data clock in kHz (`20_000`, `16_000`, or `0` when unmounted).
+pub static MAIN_MENU_SD_KHZ: AtomicU32 = AtomicU32::new(0);
+
 const SOC_TEMP_UNAVAILABLE: i16 = i16::MIN;
 static SOC_TEMP_C_X10: AtomicI16 = AtomicI16::new(SOC_TEMP_UNAVAILABLE);
 

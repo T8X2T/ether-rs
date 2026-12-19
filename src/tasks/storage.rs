@@ -20,6 +20,7 @@ use crate::{
         usb::ducky::{DuckyEvent, DuckyParser},
     },
     storage::{
+        fat32_clean::has_boot_signature,
         flipper_fs::{
             DeviceConfig, FilePreview, FileViewerWindow, IrSignalFile, MAX_CUSTOM_MIFARE_KEYS,
             StorageError, StorageManager, SubGhzRawFile, VIEWER_WINDOW_BYTES,
@@ -37,14 +38,15 @@ use crate::{
     sys::{
         bus::{
             APP_EVENTS, AppEvent, DUCKY_ABORT, DUCKY_STREAM, DuckyStreamMsg, IR_COMMANDS,
-            IrCommand, LED_CONFIG_READY, MSC_SD_REQ, MSC_SD_RESP, MscSdRequest, MscSdResponse,
-            NFC_COMMANDS, NfcCommand, RF_COMMANDS, RfCommand, SCRIPT_COMMANDS, SD_STATUS,
-            STORAGE_COMMANDS, STORAGE_SLEEP_DONE, ScriptCommand, StorageCommand,
+            IrCommand, LED_CONFIG_READY, MAIN_MENU_SD_KHZ, MSC_SD_REQ, MSC_SD_RESP, MscSdRequest,
+            MscSdResponse, NFC_COMMANDS, NfcCommand, RF_COMMANDS, RfCommand, SCRIPT_COMMANDS,
+            SD_STATUS, STORAGE_COMMANDS, STORAGE_SLEEP_DONE, ScriptCommand, StorageCommand,
             TELEMETRY_SNAPSHOT, TaggedMscSdRequest, TaggedMscSdResponse, TaggedWebUiSdRequest,
-            TaggedWebUiSdResponse, UI_CONFIG_READY,
-            USB_COMMANDS, USB_MSC_ACTIVE, UsbCommand, WEBUI_SD_REQ, WEBUI_SD_RESP, WebUiSdRequest,
-            WebUiSdResponse, active_keymap, request_wdt_feed,
+            TaggedWebUiSdResponse, UI_CONFIG_READY, USB_COMMANDS, USB_MSC_ACTIVE, UsbCommand,
+            WEBUI_SD_REQ, WEBUI_SD_RESP, WebUiSdRequest, WebUiSdResponse, active_keymap,
+            request_wdt_feed,
         },
+        bus_logic::{MAIN_MENU_SD_FREQ_LADDER_KHZ, should_step_down_main_menu_sd_freq},
         staging::{
             DEVICE_CONFIG_STAGING, DIR_PAGE_STAGING, FILE_PREVIEW_STAGING, FILE_VIEWER_STAGING,
             IR_RAW_STAGING, MSC_SECTOR_BUF, NFC_CUSTOM_KEYS, NFC_SAVE_STAGING, RF_TX_STAGING,
@@ -249,10 +251,12 @@ async fn ensure_capture_seq(
     }
 }
 
-/// Performs mount/init sequence across separate SPI-gated steps with cooperative yields.
+/// Performs mount/init sequence across separate SPI-gated steps with cooperative yields,
+/// negotiating an adaptive high-speed SD data clock (`20 -> 16 MHz`) with GP-SPI2 timing
+/// compensation verified via a lightweight LBA 0 read + MBR boot-signature check.
 async fn mount_and_init_chunked(
     storage: &mut StorageManager,
-    spi_bus: SdSpiBus,
+    spi_bus: &mut SdSpiBus,
     sub_seq: &mut Option<u16>,
     ir_seq: &mut Option<u16>,
     nfc_seq: &mut Option<u16>,
@@ -260,20 +264,58 @@ async fn mount_and_init_chunked(
     *sub_seq = None;
     *ir_seq = None;
     *nfc_seq = None;
-    sd_step(spi_bus, spi_bus.profile.init_khz, || {
+    sd_step(*spi_bus, spi_bus.profile.init_khz, || {
         storage.ensure_ether_root()
     })
     .await
     .ok()?;
+
+    // Negotiate adaptive Main Menu SD clock (20 MHz -> 16 MHz) with GP-SPI2 DIN timing comp.
+    let mut candidate_khz = MAIN_MENU_SD_FREQ_LADDER_KHZ[0];
+    let mut mbr = [0u8; 512];
+    loop {
+        let read_ok = sd_step(*spi_bus, candidate_khz, || {
+            storage.read_raw_sector(0, &mut mbr)
+        })
+        .await
+        .is_ok();
+        let mbr_ok = read_ok && has_boot_signature(&mbr);
+        if let Some(next_khz) =
+            should_step_down_main_menu_sd_freq(read_ok, mbr_ok, candidate_khz)
+        {
+            println!(
+                "[sd] {} kHz probe failed (read_ok={} mbr_ok={}); stepping down to {} kHz",
+                candidate_khz, read_ok, mbr_ok, next_khz
+            );
+            if !read_ok {
+                storage.mark_uninit();
+                sd_step(*spi_bus, spi_bus.profile.init_khz, || {
+                    storage.read_raw_sector(0, &mut mbr)
+                })
+                .await
+                .ok()?;
+            }
+            candidate_khz = next_khz;
+            continue;
+        }
+        if !read_ok {
+            MAIN_MENU_SD_KHZ.store(0, Ordering::Release);
+            return None;
+        }
+        spi_bus.profile.data_khz = candidate_khz;
+        MAIN_MENU_SD_KHZ.store(candidate_khz, Ordering::Release);
+        break;
+    }
+
     for dir in ["subghz", "infrared", "nfc", "scripts", "audio"] {
-        sd_step(spi_bus, spi_bus.profile.init_khz, || {
+        sd_step(*spi_bus, spi_bus.profile.data_khz, || {
             storage.ensure_ether_subdir(dir)
         })
         .await
         .ok()?;
     }
 
-    let cap = sd_step(spi_bus, spi_bus.profile.data_khz, || {
+    let cap = sd_step(*spi_bus, spi_bus.profile.data_khz, || {
         storage.query_capacity_bytes()
     })
     .await
@@ -281,7 +323,7 @@ async fn mount_and_init_chunked(
 
     let _ = ensure_capture_seq(
         storage,
-        spi_bus,
+        *spi_bus,
         sub_seq,
         EtherFolder::SubGhz,
         "CAP",
@@ -291,7 +333,7 @@ async fn mount_and_init_chunked(
     .await;
     let _ = ensure_capture_seq(
         storage,
-        spi_bus,
+        *spi_bus,
         ir_seq,
         EtherFolder::Infrared,
         "IR",
@@ -301,7 +343,7 @@ async fn mount_and_init_chunked(
     .await;
     let _ = ensure_capture_seq(
         storage,
-        spi_bus,
+        *spi_bus,
         nfc_seq,
         EtherFolder::Nfc,
         "NFC",
@@ -310,11 +352,11 @@ async fn mount_and_init_chunked(
     )
     .await;
 
-    let cfg = sd_step(spi_bus, spi_bus.profile.data_khz, || storage.load_config())
+    let cfg = sd_step(*spi_bus, spi_bus.profile.data_khz, || storage.load_config())
         .await
         .unwrap_or_default();
 
-    load_custom_mifare_keys_chunked(storage, spi_bus).await;
+    load_custom_mifare_keys_chunked(storage, *spi_bus).await;
 
     Some((cap, cfg))
 }
@@ -1032,6 +1074,7 @@ fn is_sd_device_error(err: &StorageError) -> bool {
 
 async fn mark_sd_unmounted(storage: &mut StorageManager) {
     storage.mark_uninit();
+    MAIN_MENU_SD_KHZ.store(0, Ordering::Release);
     {
         let mut snap = TELEMETRY_SNAPSHOT.lock().await;
         snap.sd_mounted = false;
@@ -1043,7 +1086,7 @@ async fn mark_sd_unmounted(storage: &mut StorageManager) {
 #[embassy_executor::task]
 pub async fn storage_task(dev: SdCardDevice) {
     Timer::after(Duration::from_millis(200)).await;
-    let spi_bus = SdSpiBus {
+    let mut spi_bus = SdSpiBus {
         bus: dev.spi_bus,
         profile: dev.spi_profile,
     };
@@ -1054,14 +1097,17 @@ pub async fn storage_task(dev: SdCardDevice) {
 
     if let Some((cap, cfg)) = mount_and_init_chunked(
         &mut storage,
-        spi_bus,
+        &mut spi_bus,
         &mut sub_seq,
         &mut ir_seq,
         &mut nfc_seq,
     )
     .await
     {
-        println!("[sd] mounted ok cap={}B", cap);
+        println!(
+            "[sd] mounted ok cap={}B sd_khz={}",
+            cap, spi_bus.profile.data_khz
+        );
         {
             let mut snap = TELEMETRY_SNAPSHOT.lock().await;
             snap.sd_mounted = true;
@@ -1078,6 +1124,7 @@ pub async fn storage_task(dev: SdCardDevice) {
         UI_CONFIG_READY.signal(());
     } else {
         println!("[sd] not mounted");
+        MAIN_MENU_SD_KHZ.store(0, Ordering::Release);
         {
             let mut snap = TELEMETRY_SNAPSHOT.lock().await;
             snap.sd_mounted = false;
@@ -1132,14 +1179,17 @@ pub async fn storage_task(dev: SdCardDevice) {
                 storage.mark_uninit();
                 if let Some((cap, cfg)) = mount_and_init_chunked(
                     &mut storage,
-                    spi_bus,
+                    &mut spi_bus,
                     &mut sub_seq,
                     &mut ir_seq,
                     &mut nfc_seq,
                 )
                 .await
                 {
-                    println!("[sd] refresh ok cap={}B", cap);
+                    println!(
+                        "[sd] refresh ok cap={}B sd_khz={}",
+                        cap, spi_bus.profile.data_khz
+                    );
                     {
                         let mut snap = TELEMETRY_SNAPSHOT.lock().await;
                         snap.sd_mounted = true;

@@ -5,8 +5,8 @@ use crate::{
     storage::fat32_clean::{RawSectorIo, clear_fat32_dirty_bit},
     sys::{
         bus::{
-            APP_CORE_RUNNING, RF_COMMANDS, RfCommand, TELEMETRY_SNAPSHOT, WIFI_COMMANDS,
-            WifiCommand, msc_sd_read_sector, msc_sd_write_sector,
+            APP_CORE_RUNNING, MAIN_MENU_SD_KHZ, RF_COMMANDS, RfCommand, TELEMETRY_SNAPSHOT,
+            WIFI_COMMANDS, WifiCommand, msc_sd_read_sector, msc_sd_write_sector,
         },
         bus_logic::{active_core_count, format_soc_temp_c},
     },
@@ -37,8 +37,13 @@ pub async fn dispatch_cli_command<W: Write>(cmd: CliCommand, tx: &mut W) {
             let snap = *TELEMETRY_SNAPSHOT.lock().await;
             let temp_str = format_soc_temp_c(snap.soc_temp_c_x10, "n/a");
             let cores = active_core_count(APP_CORE_RUNNING.load(Ordering::Acquire));
+            let sd_khz = MAIN_MENU_SD_KHZ.load(Ordering::Acquire);
             let mut msg: String<64> = String::new();
-            let _ = writeln!(msg, "ether-rs OK cores={} soc_temp={}\r", cores, temp_str);
+            let _ = writeln!(
+                msg,
+                "ether-rs OK cores={} soc_temp={} sd_khz={}\r",
+                cores, temp_str, sd_khz
+            );
             let _ = tx.write_all(msg.as_bytes()).await;
         }
         CliCommand::WifiScan => {

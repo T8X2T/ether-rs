@@ -330,6 +330,9 @@ pub const SPI2_TIMING_COMP_THRESHOLD_KHZ: u32 = 20_000;
 /// Adaptive SD data clock fallback ladder (kHz) used by Dedicated USB MSC: `24 -> 20 -> 16 MHz`.
 pub const SD_DATA_FREQ_LADDER_KHZ: [u32; 3] = [24_000, 20_000, 16_000];
 
+/// Adaptive SD data clock fallback ladder (kHz) used by Main Menu storage: `20 -> 16 MHz`.
+pub const MAIN_MENU_SD_FREQ_LADDER_KHZ: [u32; 2] = [20_000, 16_000];
+
 /// Returns the TRM Section 30.8 GP-SPI2 input timing compensation profile for `freq_khz`:
 /// - `< 20 MHz`: compensation disabled (standard sampling for 400 kHz SD init, 4 MHz CC1101, 16 MHz SD).
 /// - `>= 20 MHz`: 1 APB posedge cycle delay (`din_mode = 1`, `din_num = 0`, `timing_hclk_active = true`).
@@ -350,17 +353,32 @@ pub const fn spi2_din_timing_for_freq_khz(freq_khz: u32) -> SpiDinTiming {
     }
 }
 
-/// Steps down the SD data clock ladder (`24_000 -> 20_000 -> 16_000 -> None`) when a high-speed
-/// self-test fails on a marginal SD card.
+/// Steps down a descending SD data clock ladder (kHz) to the next strictly slower candidate,
+/// returning `None` once at or below the floor frequency.
+#[inline]
+pub const fn next_fallback_sd_freq_from_ladder(ladder: &[u32], current_khz: u32) -> Option<u32> {
+    let mut i = 0;
+    while i < ladder.len() {
+        if ladder[i] < current_khz {
+            return Some(ladder[i]);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Steps down the Dedicated USB MSC SD data clock ladder (`24_000 -> 20_000 -> 16_000 -> None`)
+/// when a high-speed self-test fails on a marginal SD card.
 #[inline]
 pub const fn next_fallback_sd_freq_khz(current_khz: u32) -> Option<u32> {
-    if current_khz > SD_DATA_FREQ_LADDER_KHZ[1] {
-        Some(SD_DATA_FREQ_LADDER_KHZ[1])
-    } else if current_khz > SD_DATA_FREQ_LADDER_KHZ[2] {
-        Some(SD_DATA_FREQ_LADDER_KHZ[2])
-    } else {
-        None
-    }
+    next_fallback_sd_freq_from_ladder(&SD_DATA_FREQ_LADDER_KHZ, current_khz)
+}
+
+/// Steps down the Main Menu SD data clock ladder (`20_000 -> 16_000 -> None`) when a high-speed
+/// mount probe fails on a marginal SD card.
+#[inline]
+pub const fn next_fallback_main_menu_sd_freq_khz(current_khz: u32) -> Option<u32> {
+    next_fallback_sd_freq_from_ladder(&MAIN_MENU_SD_FREQ_LADDER_KHZ, current_khz)
 }
 
 /// Decides whether Dedicated USB MSC should step down to a slower SD clock after a self-test pass.
@@ -373,6 +391,22 @@ pub const fn should_step_down_sd_freq(read_ok: bool, mbr_ok: bool, current_khz: 
         None
     } else {
         next_fallback_sd_freq_khz(current_khz)
+    }
+}
+
+/// Decides whether Main Menu storage should step down from `20 MHz` to `16 MHz` after its LBA 0
+/// mount probe. Steps down on any read failure or invalid MBR signature while above the `16 MHz`
+/// floor, and accepts genuinely unformatted cards at `16 MHz`.
+#[inline]
+pub const fn should_step_down_main_menu_sd_freq(
+    read_ok: bool,
+    mbr_ok: bool,
+    current_khz: u32,
+) -> Option<u32> {
+    if read_ok && mbr_ok {
+        None
+    } else {
+        next_fallback_main_menu_sd_freq_khz(current_khz)
     }
 }
 
@@ -712,6 +746,29 @@ mod tests {
         assert_eq!(should_step_down_sd_freq(true, false, 16_000), None);
         assert_eq!(should_step_down_sd_freq(false, false, 24_000), Some(20_000));
         assert_eq!(should_step_down_sd_freq(false, false, 16_000), None);
+
+        // Main Menu SD clock ladder (20 -> 16 MHz) and step-down policy
+        assert_eq!(MAIN_MENU_SD_FREQ_LADDER_KHZ, [20_000, 16_000]);
+        assert_eq!(next_fallback_main_menu_sd_freq_khz(20_000), Some(16_000));
+        assert_eq!(next_fallback_main_menu_sd_freq_khz(16_000), None);
+        assert_eq!(next_fallback_main_menu_sd_freq_khz(12_000), None);
+        assert_eq!(should_step_down_main_menu_sd_freq(true, true, 20_000), None);
+        assert_eq!(
+            should_step_down_main_menu_sd_freq(true, false, 20_000),
+            Some(16_000)
+        );
+        assert_eq!(
+            should_step_down_main_menu_sd_freq(false, false, 20_000),
+            Some(16_000)
+        );
+        assert_eq!(
+            should_step_down_main_menu_sd_freq(true, false, 16_000),
+            None
+        );
+        assert_eq!(
+            should_step_down_main_menu_sd_freq(false, false, 16_000),
+            None
+        );
     }
 
     #[test]
