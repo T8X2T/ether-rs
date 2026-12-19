@@ -1363,7 +1363,18 @@ pub async fn storage_task(dev: SdCardDevice) {
                                         }
                                     }
                                 }
-                                let _ = DUCKY_STREAM.try_send(DuckyStreamMsg::LineDone);
+                                match select(
+                                    DUCKY_STREAM.send(DuckyStreamMsg::LineDone),
+                                    DUCKY_ABORT.wait(),
+                                )
+                                .await
+                                {
+                                    Either::First(()) => {}
+                                    Either::Second(()) => {
+                                        aborted = true;
+                                        break 'stream;
+                                    }
+                                }
                             } else {
                                 println!("[ducky] line overflow/parse err");
                                 let _ = APP_EVENTS.try_send(AppEvent::SavedFile("DUCKY LINE ERR"));
@@ -1406,7 +1417,18 @@ pub async fn storage_task(dev: SdCardDevice) {
                                         }
                                     }
                                 }
-                                let _ = DUCKY_STREAM.try_send(DuckyStreamMsg::LineDone);
+                                match select(
+                                    DUCKY_STREAM.send(DuckyStreamMsg::LineDone),
+                                    DUCKY_ABORT.wait(),
+                                )
+                                .await
+                                {
+                                    Either::First(()) => {}
+                                    Either::Second(()) => {
+                                        aborted = true;
+                                        break 'stream;
+                                    }
+                                }
                             }
                         }
                         break 'stream;
@@ -1500,7 +1522,6 @@ pub async fn storage_task(dev: SdCardDevice) {
                 };
                 let mut fname: String<16> = String::new();
                 let _ = write!(fname, "CAP{:04X}.SUB", current_seq);
-                sub_seq = Some(next_seq);
                 let saved = if let Some(dec) = decoded {
                     sd_step(spi_bus, spi_bus.profile.data_khz, || {
                         storage.save_sub_decoded(fname.as_str(), freq_hz, &dec)
@@ -1509,29 +1530,38 @@ pub async fn storage_task(dev: SdCardDevice) {
                 } else {
                     save_sub_raw_chunked(&mut storage, spi_bus, fname.as_str(), freq_hz).await
                 };
-                if saved.is_ok() {
-                    #[cfg(feature = "has-gps")]
-                    let gps_tag = {
-                        let fix = GPS_FIX_STAGING.lock().await;
-                        let mut tag: String<64> = String::new();
-                        format_gps_tag_comment(&fix, &mut tag);
-                        tag
-                    };
-                    #[cfg(not(feature = "has-gps"))]
-                    let gps_tag: String<64> = String::new();
-                    if !gps_tag.is_empty() {
-                        let _ = sd_step(spi_bus, spi_bus.profile.data_khz, || {
-                            storage.write_file_chunk_at_path(
-                                "/ether/subghz",
-                                fname.as_str(),
-                                gps_tag.as_bytes(),
-                                false,
-                            )
-                        })
-                        .await;
+                match saved {
+                    Ok(()) => {
+                        sub_seq = Some(next_seq);
+                        #[cfg(feature = "has-gps")]
+                        let gps_tag = {
+                            let fix = GPS_FIX_STAGING.lock().await;
+                            let mut tag: String<64> = String::new();
+                            format_gps_tag_comment(&fix, &mut tag);
+                            tag
+                        };
+                        #[cfg(not(feature = "has-gps"))]
+                        let gps_tag: String<64> = String::new();
+                        if !gps_tag.is_empty() {
+                            let _ = sd_step(spi_bus, spi_bus.profile.data_khz, || {
+                                storage.write_file_chunk_at_path(
+                                    "/ether/subghz",
+                                    fname.as_str(),
+                                    gps_tag.as_bytes(),
+                                    false,
+                                )
+                            })
+                            .await;
+                        }
+                        println!("[sd] saved {}", fname.as_str());
+                        let _ = APP_EVENTS.try_send(AppEvent::SavedFile("SAVED .SUB"));
                     }
-                    println!("[sd] saved {}", fname.as_str());
-                    let _ = APP_EVENTS.try_send(AppEvent::SavedFile("SAVED .SUB"));
+                    Err(ref e) => {
+                        if is_sd_device_error(e) {
+                            mark_sd_unmounted(&mut storage).await;
+                        }
+                        let _ = APP_EVENTS.try_send(AppEvent::SavedFile("SUB SAVE ERR"));
+                    }
                 }
             }
             StorageCommand::SaveIrCapture { frame } => {
@@ -1558,7 +1588,6 @@ pub async fn storage_task(dev: SdCardDevice) {
                 };
                 let mut fname: String<16> = String::new();
                 let _ = write!(fname, "IR{:04X}.IR", current_seq);
-                ir_seq = Some(next_seq);
                 let saved = if let Some(f) = frame {
                     sd_step(spi_bus, spi_bus.profile.data_khz, || {
                         storage.save_ir_parsed(fname.as_str(), "Captured", &f)
@@ -1568,9 +1597,18 @@ pub async fn storage_task(dev: SdCardDevice) {
                     save_ir_raw_chunked(&mut storage, spi_bus, fname.as_str(), "RawCapture", 38_000)
                         .await
                 };
-                if saved.is_ok() {
-                    println!("[sd] saved {}", fname.as_str());
-                    let _ = APP_EVENTS.try_send(AppEvent::SavedFile("SAVED .IR"));
+                match saved {
+                    Ok(()) => {
+                        ir_seq = Some(next_seq);
+                        println!("[sd] saved {}", fname.as_str());
+                        let _ = APP_EVENTS.try_send(AppEvent::SavedFile("SAVED .IR"));
+                    }
+                    Err(ref e) => {
+                        if is_sd_device_error(e) {
+                            mark_sd_unmounted(&mut storage).await;
+                        }
+                        let _ = APP_EVENTS.try_send(AppEvent::SavedFile("IR SAVE ERR"));
+                    }
                 }
             }
             StorageCommand::SaveNfcCapture => {
@@ -1596,11 +1634,19 @@ pub async fn storage_task(dev: SdCardDevice) {
                 };
                 let mut fname: String<16> = String::new();
                 let _ = write!(fname, "NFC{:04X}.NFC", current_seq);
-                nfc_seq = Some(next_seq);
                 let saved = save_nfc_dump_chunked(&mut storage, spi_bus, fname.as_str()).await;
-                if saved.is_ok() {
-                    println!("[sd] saved {}", fname.as_str());
-                    let _ = APP_EVENTS.try_send(AppEvent::SavedFile("SAVED .NFC"));
+                match saved {
+                    Ok(()) => {
+                        nfc_seq = Some(next_seq);
+                        println!("[sd] saved {}", fname.as_str());
+                        let _ = APP_EVENTS.try_send(AppEvent::SavedFile("SAVED .NFC"));
+                    }
+                    Err(ref e) => {
+                        if is_sd_device_error(e) {
+                            mark_sd_unmounted(&mut storage).await;
+                        }
+                        let _ = APP_EVENTS.try_send(AppEvent::SavedFile("NFC SAVE ERR"));
+                    }
                 }
             }
             StorageCommand::LoadNfcForAction {
@@ -1622,18 +1668,36 @@ pub async fn storage_task(dev: SdCardDevice) {
                 }
             }
             StorageCommand::DeleteEntry { path, name, page } => {
-                let ok = sd_step(spi_bus, spi_bus.profile.data_khz, || {
+                let res = sd_step(spi_bus, spi_bus.profile.data_khz, || {
                     storage.delete_entry(path.as_str(), name.as_str())
                 })
-                .await
-                .is_ok();
-                if let Ok(p) = sd_step(spi_bus, spi_bus.profile.data_khz, || {
-                    storage.list_path(path.as_str(), page, 16)
-                })
-                .await
-                {
-                    let mut slot = DIR_PAGE_STAGING.lock().await;
-                    *slot = Some(p);
+                .await;
+                let mut sd_lost = false;
+                let ok = match res {
+                    Ok(()) => true,
+                    Err(ref e) => {
+                        if is_sd_device_error(e) {
+                            mark_sd_unmounted(&mut storage).await;
+                            sd_lost = true;
+                        }
+                        false
+                    }
+                };
+                if !sd_lost {
+                    match sd_step(spi_bus, spi_bus.profile.data_khz, || {
+                        storage.list_path(path.as_str(), page, 16)
+                    })
+                    .await
+                    {
+                        Ok(p) => {
+                            let mut slot = DIR_PAGE_STAGING.lock().await;
+                            *slot = Some(p);
+                        }
+                        Err(ref e) if is_sd_device_error(e) => {
+                            mark_sd_unmounted(&mut storage).await;
+                        }
+                        Err(_) => {}
+                    }
                 }
                 let _ = APP_EVENTS.try_send(AppEvent::DirReady);
                 let _ = APP_EVENTS.try_send(AppEvent::SavedFile(if ok {
@@ -1648,22 +1712,40 @@ pub async fn storage_task(dev: SdCardDevice) {
                 new_name,
                 page,
             } => {
-                let ok = rename_file_chunked(
+                let res = rename_file_chunked(
                     &mut storage,
                     spi_bus,
                     path.as_str(),
                     old_name.as_str(),
                     new_name.as_str(),
                 )
-                .await
-                .is_ok();
-                if let Ok(p) = sd_step(spi_bus, spi_bus.profile.data_khz, || {
-                    storage.list_path(path.as_str(), page, 16)
-                })
-                .await
-                {
-                    let mut slot = DIR_PAGE_STAGING.lock().await;
-                    *slot = Some(p);
+                .await;
+                let mut sd_lost = false;
+                let ok = match res {
+                    Ok(()) => true,
+                    Err(ref e) => {
+                        if is_sd_device_error(e) {
+                            mark_sd_unmounted(&mut storage).await;
+                            sd_lost = true;
+                        }
+                        false
+                    }
+                };
+                if !sd_lost {
+                    match sd_step(spi_bus, spi_bus.profile.data_khz, || {
+                        storage.list_path(path.as_str(), page, 16)
+                    })
+                    .await
+                    {
+                        Ok(p) => {
+                            let mut slot = DIR_PAGE_STAGING.lock().await;
+                            *slot = Some(p);
+                        }
+                        Err(ref e) if is_sd_device_error(e) => {
+                            mark_sd_unmounted(&mut storage).await;
+                        }
+                        Err(_) => {}
+                    }
                 }
                 let _ = APP_EVENTS.try_send(AppEvent::DirReady);
                 let _ = APP_EVENTS.try_send(AppEvent::SavedFile(if ok {
@@ -1677,18 +1759,36 @@ pub async fn storage_task(dev: SdCardDevice) {
                 dirname,
                 page,
             } => {
-                let ok = sd_step(spi_bus, spi_bus.profile.data_khz, || {
+                let res = sd_step(spi_bus, spi_bus.profile.data_khz, || {
                     storage.make_dir(path.as_str(), dirname.as_str())
                 })
-                .await
-                .is_ok();
-                if let Ok(p) = sd_step(spi_bus, spi_bus.profile.data_khz, || {
-                    storage.list_path(path.as_str(), page, 16)
-                })
-                .await
-                {
-                    let mut slot = DIR_PAGE_STAGING.lock().await;
-                    *slot = Some(p);
+                .await;
+                let mut sd_lost = false;
+                let ok = match res {
+                    Ok(()) => true,
+                    Err(ref e) => {
+                        if is_sd_device_error(e) {
+                            mark_sd_unmounted(&mut storage).await;
+                            sd_lost = true;
+                        }
+                        false
+                    }
+                };
+                if !sd_lost {
+                    match sd_step(spi_bus, spi_bus.profile.data_khz, || {
+                        storage.list_path(path.as_str(), page, 16)
+                    })
+                    .await
+                    {
+                        Ok(p) => {
+                            let mut slot = DIR_PAGE_STAGING.lock().await;
+                            *slot = Some(p);
+                        }
+                        Err(ref e) if is_sd_device_error(e) => {
+                            mark_sd_unmounted(&mut storage).await;
+                        }
+                        Err(_) => {}
+                    }
                 }
                 let _ = APP_EVENTS.try_send(AppEvent::DirReady);
                 let _ = APP_EVENTS.try_send(AppEvent::SavedFile(if ok {
@@ -1704,7 +1804,7 @@ pub async fn storage_task(dev: SdCardDevice) {
                 dst_name,
                 page,
             } => {
-                let ok = copy_or_move_entry_chunked(
+                let res = copy_or_move_entry_chunked(
                     &mut storage,
                     spi_bus,
                     src_path.as_str(),
@@ -1713,15 +1813,33 @@ pub async fn storage_task(dev: SdCardDevice) {
                     dst_name.as_str(),
                     false,
                 )
-                .await
-                .is_ok();
-                if let Ok(p) = sd_step(spi_bus, spi_bus.profile.data_khz, || {
-                    storage.list_path(dst_path.as_str(), page, 16)
-                })
-                .await
-                {
-                    let mut slot = DIR_PAGE_STAGING.lock().await;
-                    *slot = Some(p);
+                .await;
+                let mut sd_lost = false;
+                let ok = match res {
+                    Ok(()) => true,
+                    Err(ref e) => {
+                        if is_sd_device_error(e) {
+                            mark_sd_unmounted(&mut storage).await;
+                            sd_lost = true;
+                        }
+                        false
+                    }
+                };
+                if !sd_lost {
+                    match sd_step(spi_bus, spi_bus.profile.data_khz, || {
+                        storage.list_path(dst_path.as_str(), page, 16)
+                    })
+                    .await
+                    {
+                        Ok(p) => {
+                            let mut slot = DIR_PAGE_STAGING.lock().await;
+                            *slot = Some(p);
+                        }
+                        Err(ref e) if is_sd_device_error(e) => {
+                            mark_sd_unmounted(&mut storage).await;
+                        }
+                        Err(_) => {}
+                    }
                 }
                 let _ = APP_EVENTS.try_send(AppEvent::DirReady);
                 let _ = APP_EVENTS.try_send(AppEvent::SavedFile(if ok {
@@ -1737,7 +1855,7 @@ pub async fn storage_task(dev: SdCardDevice) {
                 dst_name,
                 page,
             } => {
-                let ok = copy_or_move_entry_chunked(
+                let res = copy_or_move_entry_chunked(
                     &mut storage,
                     spi_bus,
                     src_path.as_str(),
@@ -1746,15 +1864,33 @@ pub async fn storage_task(dev: SdCardDevice) {
                     dst_name.as_str(),
                     true,
                 )
-                .await
-                .is_ok();
-                if let Ok(p) = sd_step(spi_bus, spi_bus.profile.data_khz, || {
-                    storage.list_path(dst_path.as_str(), page, 16)
-                })
-                .await
-                {
-                    let mut slot = DIR_PAGE_STAGING.lock().await;
-                    *slot = Some(p);
+                .await;
+                let mut sd_lost = false;
+                let ok = match res {
+                    Ok(()) => true,
+                    Err(ref e) => {
+                        if is_sd_device_error(e) {
+                            mark_sd_unmounted(&mut storage).await;
+                            sd_lost = true;
+                        }
+                        false
+                    }
+                };
+                if !sd_lost {
+                    match sd_step(spi_bus, spi_bus.profile.data_khz, || {
+                        storage.list_path(dst_path.as_str(), page, 16)
+                    })
+                    .await
+                    {
+                        Ok(p) => {
+                            let mut slot = DIR_PAGE_STAGING.lock().await;
+                            *slot = Some(p);
+                        }
+                        Err(ref e) if is_sd_device_error(e) => {
+                            mark_sd_unmounted(&mut storage).await;
+                        }
+                        Err(_) => {}
+                    }
                 }
                 let _ = APP_EVENTS.try_send(AppEvent::DirReady);
                 let _ = APP_EVENTS.try_send(AppEvent::SavedFile(if ok {

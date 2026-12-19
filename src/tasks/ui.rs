@@ -1538,6 +1538,9 @@ async fn handle_input_event(
             Timer::after(Duration::from_millis(25)).await;
             display.sleep().await;
             SLEEP_READY.signal(());
+            // Park until deep sleep powers down the core so ui_task never drains
+            // further input events or renders to the sleeping LCD.
+            core::future::pending::<()>().await;
         }
     }
 }
@@ -1887,33 +1890,9 @@ pub async fn ui_task(
         .await
         {
             Either3::First(Either6::First(ev)) => {
-                let is_user_input = matches!(
-                    ev,
-                    InputEvent::Up
-                        | InputEvent::Down
-                        | InputEvent::Left
-                        | InputEvent::Right
-                        | InputEvent::Repeat { .. }
-                        | InputEvent::Select
-                        | InputEvent::SelectLong
-                        | InputEvent::Back
-                );
-                if is_user_input {
-                    last_activity = Instant::now();
-                    if idle_stage > 0 {
-                        // Wake screen immediately and consume the waking event to prevent accidental clicks.
-                        if !display.audio_mux().speaker_active() {
-                            display.set_brightness(dash.display_brightness);
-                        }
-                        idle_stage = 0;
-                        while INPUT_EVENTS.try_receive().is_ok() {}
-                        continue;
-                    }
-                }
-                handle_input_event(ev, dash, &mut display, &mut toast_deadline).await;
-                while let Ok(queued) = INPUT_EVENTS.try_receive() {
-                    if matches!(
-                        queued,
+                let is_user_input_event = |e: &InputEvent| {
+                    matches!(
+                        e,
                         InputEvent::Up
                             | InputEvent::Down
                             | InputEvent::Left
@@ -1922,10 +1901,42 @@ pub async fn ui_task(
                             | InputEvent::Select
                             | InputEvent::SelectLong
                             | InputEvent::Back
-                    ) {
-                        last_activity = Instant::now();
+                    )
+                };
+                if is_user_input_event(&ev) {
+                    last_activity = Instant::now();
+                    if idle_stage > 0 {
+                        // Wake screen immediately and consume the waking user event to prevent
+                        // accidental clicks, while preserving queued sleep events and falling
+                        // through to `render_dirty`.
+                        if !display.audio_mux().speaker_active() {
+                            display.set_brightness(dash.display_brightness);
+                        }
+                        idle_stage = 0;
+                        while let Ok(queued) = INPUT_EVENTS.try_receive() {
+                            if !is_user_input_event(&queued) {
+                                handle_input_event(queued, dash, &mut display, &mut toast_deadline)
+                                    .await;
+                            }
+                        }
+                    } else {
+                        handle_input_event(ev, dash, &mut display, &mut toast_deadline).await;
+                        while let Ok(queued) = INPUT_EVENTS.try_receive() {
+                            if is_user_input_event(&queued) {
+                                last_activity = Instant::now();
+                            }
+                            handle_input_event(queued, dash, &mut display, &mut toast_deadline)
+                                .await;
+                        }
                     }
-                    handle_input_event(queued, dash, &mut display, &mut toast_deadline).await;
+                } else {
+                    handle_input_event(ev, dash, &mut display, &mut toast_deadline).await;
+                    while let Ok(queued) = INPUT_EVENTS.try_receive() {
+                        if is_user_input_event(&queued) {
+                            last_activity = Instant::now();
+                        }
+                        handle_input_event(queued, dash, &mut display, &mut toast_deadline).await;
+                    }
                 }
             }
             Either3::First(Either6::Second(telem)) => match telem {
