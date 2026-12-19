@@ -303,6 +303,8 @@ pub async fn dedicated_usb_storage_task(
     USB_MSC_WRITE_SECTORS.store(0, Ordering::Relaxed);
     USB_MSC_ACTIVE.store(true, Ordering::Release);
     reset_usb_msc_state();
+    // Ensure LPWR::store7 is cleared while Dedicated MSC is active so only an explicit EXIT sets it.
+    crate::sys::usb_config::clear_skip_msc_once();
 
     // Mandatory pre-OTG serial boot diagnostics (printed while hardware USB-Serial/JTAG is still active).
     esp_println::println!(

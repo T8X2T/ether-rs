@@ -217,6 +217,8 @@ pub struct MscEngine {
     sense: (u8, u8, u8),
     was_mounted: bool,
     unit_attention: bool,
+    ejected: bool,
+    last_reset_gen: u32,
     cached_blocks: u32,
 }
 
@@ -226,6 +228,8 @@ impl MscEngine {
             sense: (0, 0, 0),
             was_mounted: false,
             unit_attention: false,
+            ejected: false,
+            last_reset_gen: 0,
             cached_blocks: 0,
         }
     }
@@ -236,6 +240,7 @@ impl MscEngine {
         if blocks > 0 {
             self.was_mounted = true;
             self.unit_attention = false;
+            self.ejected = false;
             self.cached_blocks = blocks;
         }
     }
@@ -243,6 +248,11 @@ impl MscEngine {
     #[cfg(test)]
     pub const fn sense(&self) -> (u8, u8, u8) {
         self.sense
+    }
+
+    #[cfg(test)]
+    pub const fn is_ejected(&self) -> bool {
+        self.ejected
     }
 
     async fn send_csw<I: MscBulkIo>(&self, io: &mut I, tag: u32, residue: u32, status: u8) {
@@ -313,8 +323,16 @@ impl MscEngine {
         };
         backend.on_command(cbw.opcode());
         let reset_gen = io.bot_reset_generation();
+        if reset_gen != self.last_reset_gen {
+            self.last_reset_gen = reset_gen;
+            self.ejected = false;
+            self.sense = (0, 0, 0);
+            self.was_mounted = false;
+            self.unit_attention = false;
+            self.cached_blocks = 0;
+        }
 
-        let mounted = backend.is_mounted();
+        let mounted = backend.is_mounted() && !self.ejected;
         if mounted && !self.was_mounted {
             self.was_mounted = true;
             self.unit_attention = true;
@@ -399,9 +417,19 @@ impl MscEngine {
                 let loej = (cbw.cb[4] & 0x02) != 0;
                 let start = (cbw.cb[4] & 0x01) != 0;
                 if start {
+                    let was_ejected = self.ejected;
+                    self.ejected = false;
                     backend.on_host_eject(true);
+                    if was_ejected {
+                        self.was_mounted = false;
+                        self.cached_blocks = 0;
+                    }
                 } else if loej && backend.allow_host_eject() {
+                    self.ejected = true;
                     self.was_mounted = false;
+                    self.unit_attention = false;
+                    self.cached_blocks = 0;
+                    self.sense = (0, 0, 0);
                     backend.on_host_eject(false);
                 }
                 self.send_csw(io, cbw.tag, 0, CSW_STATUS_PASSED).await;
@@ -906,7 +934,7 @@ mod xtensa_impl {
         }
 
         fn allow_host_eject(&self) -> bool {
-            false
+            true
         }
 
         fn on_command(&mut self, opcode: u8) {
@@ -1175,7 +1203,7 @@ mod tests {
         }
 
         fn allow_host_eject(&self) -> bool {
-            false
+            true
         }
 
         async fn query_blocks(&mut self) -> u32 {
@@ -1385,5 +1413,71 @@ mod tests {
         }
         assert_eq!(matched, Some((42, true)));
         assert_eq!(match_msc_rpc_response(43, 42, true), None);
+    }
+
+    #[test]
+    fn msc_start_stop_unit_eject_reload_and_bot_reset_transitions() {
+        let mut engine = MscEngine::new();
+        engine.set_initial_blocks(32);
+        let mut io = MockBulkIo::new();
+        let mut backend = MockBackend::new(32);
+        let mut batch = [[0u8; 512]; 4];
+
+        // 1. Initial TUR passes immediately
+        io.push_cbw(make_cbw(1, 0, 0x00, 0, &[SCSI_TEST_UNIT_READY; 6]));
+        block_on_host(engine.process_one(&mut io, &mut backend, &mut batch));
+        assert_eq!(parse_csw(&io.take_in()), (1, 0, CSW_STATUS_PASSED));
+        assert!(!engine.is_ejected());
+
+        // 2. Host eject via START_STOP_UNIT (LoEj=1, Start=0 -> byte4 = 0x02)
+        io.push_cbw(make_cbw(2, 0, 0x00, 0, &[SCSI_START_STOP_UNIT, 0, 0, 0, 0x02, 0]));
+        block_on_host(engine.process_one(&mut io, &mut backend, &mut batch));
+        assert_eq!(parse_csw(&io.take_in()), (2, 0, CSW_STATUS_PASSED));
+        assert!(engine.is_ejected());
+
+        // 3. Subsequent TUR and READ_CAPACITY_10 cleanly report NOT READY (02/3A/00)
+        io.push_cbw(make_cbw(3, 0, 0x00, 0, &[SCSI_TEST_UNIT_READY; 6]));
+        block_on_host(engine.process_one(&mut io, &mut backend, &mut batch));
+        assert_eq!(parse_csw(&io.take_in()), (3, 0, CSW_STATUS_FAILED));
+        assert_eq!(engine.sense(), (0x02, 0x3A, 0x00));
+
+        io.push_cbw(make_cbw(4, 8, 0x80, 0, &[SCSI_READ_CAPACITY_10, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        block_on_host(engine.process_one(&mut io, &mut backend, &mut batch));
+        assert_eq!(parse_csw(&io.take_in()), (4, 8, CSW_STATUS_FAILED));
+        assert_eq!(engine.sense(), (0x02, 0x3A, 0x00));
+
+        // 4. Host load via START_STOP_UNIT (LoEj=1, Start=1 -> byte4 = 0x03) restores readiness
+        io.push_cbw(make_cbw(5, 0, 0x00, 0, &[SCSI_START_STOP_UNIT, 0, 0, 0, 0x03, 0]));
+        block_on_host(engine.process_one(&mut io, &mut backend, &mut batch));
+        assert_eq!(parse_csw(&io.take_in()), (5, 0, CSW_STATUS_PASSED));
+        assert!(!engine.is_ejected());
+
+        // Next TUR reports Unit Attention (06/28/00), then PASSED
+        io.push_cbw(make_cbw(6, 0, 0x00, 0, &[SCSI_TEST_UNIT_READY; 6]));
+        block_on_host(engine.process_one(&mut io, &mut backend, &mut batch));
+        assert_eq!(parse_csw(&io.take_in()), (6, 0, CSW_STATUS_FAILED));
+        assert_eq!(engine.sense(), (0x06, 0x28, 0x00));
+
+        io.push_cbw(make_cbw(7, 0, 0x00, 0, &[SCSI_TEST_UNIT_READY; 6]));
+        block_on_host(engine.process_one(&mut io, &mut backend, &mut batch));
+        assert_eq!(parse_csw(&io.take_in()), (7, 0, CSW_STATUS_PASSED));
+
+        // 5. Eject again, then simulate USB/BOT reset (bot_reset_gen++) -> clears ejected state
+        io.push_cbw(make_cbw(8, 0, 0x00, 0, &[SCSI_START_STOP_UNIT, 0, 0, 0, 0x02, 0]));
+        block_on_host(engine.process_one(&mut io, &mut backend, &mut batch));
+        assert_eq!(parse_csw(&io.take_in()), (8, 0, CSW_STATUS_PASSED));
+        assert!(engine.is_ejected());
+
+        backend.mounted = true;
+        io.reset_gen = 1;
+        io.push_cbw(make_cbw(9, 0, 0x00, 0, &[SCSI_TEST_UNIT_READY; 6]));
+        block_on_host(engine.process_one(&mut io, &mut backend, &mut batch));
+        assert!(!engine.is_ejected());
+        assert_eq!(parse_csw(&io.take_in()), (9, 0, CSW_STATUS_FAILED));
+        assert_eq!(engine.sense(), (0x06, 0x28, 0x00));
+
+        io.push_cbw(make_cbw(10, 0, 0x00, 0, &[SCSI_TEST_UNIT_READY; 6]));
+        block_on_host(engine.process_one(&mut io, &mut backend, &mut batch));
+        assert_eq!(parse_csw(&io.take_in()), (10, 0, CSW_STATUS_PASSED));
     }
 }

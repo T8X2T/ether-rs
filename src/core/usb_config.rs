@@ -127,6 +127,13 @@ mod flash_store {
             .write(|w| unsafe { w.bits(SKIP_MSC_ONCE_MAGIC) });
     }
 
+    /// Explicitly clears `LPWR::store7` to `0` so no stale magic persists across reset cycles.
+    pub fn clear_skip_msc_once() {
+        esp_hal::peripherals::LPWR::regs()
+            .store7()
+            .write(|w| unsafe { w.bits(0) });
+    }
+
     /// Reads the raw `LPWR::store7` register and clears it if it matches `SKIP_MSC_ONCE_MAGIC`.
     /// Returns `(raw_before_clear, was_set)`.
     pub fn take_skip_msc_once_with_raw() -> (u32, bool) {
@@ -195,8 +202,8 @@ mod flash_store {
 
 #[cfg(target_arch = "xtensa")]
 pub use flash_store::{
-    load_from_flash, restore_usb_serial_jtag_phy, save_to_flash, set_skip_msc_once,
-    soft_disconnect_usb_otg, take_skip_msc_once_with_raw,
+    clear_skip_msc_once, load_from_flash, restore_usb_serial_jtag_phy, save_to_flash,
+    set_skip_msc_once, soft_disconnect_usb_otg, take_skip_msc_once_with_raw,
 };
 
 #[cfg(test)]
@@ -282,5 +289,20 @@ mod tests {
         let mut garbage = 0xDEAD_BEEFu32;
         assert!(!take_skip_msc_once_from_reg(&mut garbage));
         assert_eq!(garbage, 0xDEAD_BEEF);
+
+        // Repeated EXIT -> Main Menu -> reboot -> Dedicated MSC cycles never wedge the flag
+        let mut rtc_reg = 0u32;
+        for _ in 0..3 {
+            // Boot into Dedicated MSC
+            assert!(!take_skip_msc_once_from_reg(&mut rtc_reg));
+            assert!(should_enter_dedicated_msc(msc_on, false));
+            // EXIT sets one-shot magic
+            rtc_reg = SKIP_MSC_ONCE_MAGIC;
+            // Next boot consumes magic and enters Main Menu
+            let skipped = take_skip_msc_once_from_reg(&mut rtc_reg);
+            assert!(skipped);
+            assert_eq!(rtc_reg, 0);
+            assert!(!should_enter_dedicated_msc(msc_on, skipped));
+        }
     }
 }

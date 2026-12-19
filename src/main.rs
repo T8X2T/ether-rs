@@ -193,6 +193,7 @@ async fn main(spawner: Spawner) {
             skip_msc,
         )) {
             println!("[boot] spawn dedicated_usb_storage_task failed: {:?}", e);
+            crate::sys::usb_config::set_skip_msc_once();
             esp_hal::system::software_reset();
         }
         loop {
