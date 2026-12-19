@@ -27,6 +27,8 @@ pub fn power_cut_immediate() {
 /// Caller must ensure `EncoderInputs` (`GPIO6`) has been dropped before calling.
 pub fn enter_deep_sleep_rtc(lpwr: LPWR<'static>) -> ! {
     let mut rtc = Rtc::new(lpwr);
+    // SAFETY: Caller dropped `EncoderInputs` before invoking this terminal deep-sleep entry,
+    // so `GPIO6` has no active owners when configured as the EXT0 wakeup source.
     let ext0 = Ext0WakeupSource::new(unsafe { GPIO6::steal() }, WakeupLevel::Low);
     rtc.sleep_deep(&[&ext0]);
 }

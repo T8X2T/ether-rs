@@ -187,6 +187,8 @@ mod xtensa_impl {
         }
 
         pub async fn wait_for_power_button_release(&mut self) {
+            // SAFETY: Invoked only during shutdown after `input_task` has stopped and dropped
+            // `EncoderInputs`, so `GPIO6` has no other active owner.
             let mut button = Input::new(
                 unsafe { GPIO6::steal() },
                 InputConfig::default().with_pull(Pull::Up),
@@ -282,21 +284,26 @@ mod xtensa_impl {
     impl GrovePinLease {
         /// Caller must hold `GROVE_PINS_LOCK` and verify onboard IR is inactive.
         pub unsafe fn gps_rx(&self) -> GrovePinB {
+            // SAFETY: Caller holds `GROVE_PINS_LOCK` with alternate IR pins inactive.
             unsafe { GPIO44::steal() }
         }
 
         /// Caller must hold `GROVE_PINS_LOCK` and verify onboard IR is inactive.
         pub unsafe fn gps_tx(&self) -> GrovePinA {
+            // SAFETY: Caller holds `GROVE_PINS_LOCK` with alternate IR pins inactive.
             unsafe { GPIO43::steal() }
         }
 
         /// Caller must hold `GROVE_PINS_LOCK` and verify onboard IR is inactive.
         pub unsafe fn nrf24_pins(&self) -> (Nrf24CsPin, Nrf24CePin) {
+            // SAFETY: Caller holds `GROVE_PINS_LOCK` with alternate IR pins inactive.
             (unsafe { GPIO44::steal() }, unsafe { GPIO43::steal() })
         }
 
         /// Caller must hold `GROVE_PINS_LOCK` and verify onboard IR is inactive.
         pub unsafe fn sample_levels(&self) -> (bool, bool) {
+            // SAFETY: Caller holds `GROVE_PINS_LOCK` with alternate IR pins inactive; pins are
+            // immediately re-parked before returning.
             let a = Input::new(unsafe { GPIO43::steal() }, InputConfig::default()).is_high();
             let b = Input::new(
                 unsafe { GPIO44::steal() },
@@ -309,6 +316,7 @@ mod xtensa_impl {
 
         /// Caller must hold `GROVE_PINS_LOCK`.
         pub unsafe fn park(&self) {
+            // SAFETY: Caller holds `GROVE_PINS_LOCK`; parking drives GPIO44 HIGH and GPIO43 LOW.
             let _ = Output::new(
                 unsafe { GPIO44::steal() },
                 Level::High,
@@ -720,6 +728,8 @@ mod xtensa_impl {
         struct ReinitGuard<'a>(&'a mut RecoverableI2c);
         impl Drop for ReinitGuard<'_> {
             fn drop(&mut self) {
+                // SAFETY: `i2c_bus` mutex is held and the previous `I2c` instance was dropped
+                // via `take_inner()`, so `I2C0`, `GPIO8`, and `GPIO18` have no other live owners.
                 let sda = unsafe { GPIO8::steal() };
                 let scl = unsafe { GPIO18::steal() };
                 if let Ok(reinit) = I2c::new(unsafe { I2C0::steal() }, default_i2c_config()) {
@@ -732,6 +742,8 @@ mod xtensa_impl {
         let mut guard = i2c_bus.lock().await;
         drop(guard.take_inner());
         let _reinit = ReinitGuard(&mut guard);
+        // SAFETY: `I2C0` was dropped above while holding `i2c_bus` mutex; `ReinitGuard`
+        // re-creates `I2C0` after bit-bang bus recovery completes or is cancelled.
         let mut sda = unsafe { GPIO8::steal() };
         let mut scl = unsafe { GPIO18::steal() };
         recover_i2c_bus(&mut sda, &mut scl).await;

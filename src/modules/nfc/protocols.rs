@@ -418,6 +418,8 @@ impl NfcDump {
     /// `NfcDump` temporary on the Thread-Mode stack.
     pub fn init_in_place(slot: &mut core::mem::MaybeUninit<Self>) -> &mut Self {
         let ptr = slot.as_mut_ptr();
+        // SAFETY: Every field of `NfcDump` is initialized via `ptr::write` on the aligned
+        // `MaybeUninit<NfcDump>` storage before calling `assume_init_mut()`.
         unsafe {
             core::ptr::addr_of_mut!((*ptr).device_type).write(NfcDeviceType::Iso14443a);
             core::ptr::addr_of_mut!((*ptr).uid).write(Vec::new());

@@ -45,6 +45,8 @@ pub struct IrTransceiver {
     rx: Option<Channel<Async, DynChannelAccess<Rx>>>,
 }
 
+// SAFETY: `IrTransceiver` owns its GPIO pins and RMT RX channel exclusively and is moved
+// once into `ir_task` at boot.
 #[cfg(target_arch = "xtensa")]
 unsafe impl Send for IrTransceiver {}
 
@@ -141,7 +143,8 @@ impl IrTransceiver {
             self.rx = Some(ch.degrade());
             self.pin_mode = mode;
         } else {
-            // Fallback cleanly to Onboard if Grove RX attach ever returned an error.
+            // SAFETY: Failed `configure_rx` consumed `rx_creator` without leaving an active RX
+            // channel, so stealing CH4 to attach the onboard fallback is exclusive.
             let fallback = unsafe { IrRxChannel::steal() };
             self.rx = fallback
                 .configure_rx(self.rx_onboard.reborrow(), cfg)

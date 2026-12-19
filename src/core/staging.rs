@@ -91,8 +91,11 @@ impl<T: 'static> StagingSlot<T> {
 }
 
 /// Initializes a `StaticCell<[u8; N]>` directly in `.bss` with zeroes (no stack temporary).
+#[allow(clippy::mut_from_ref)]
 pub fn init_zeroed_array<const N: usize>(cell: &'static StaticCell<[u8; N]>) -> &'static mut [u8; N] {
     let slot = cell.uninit();
+    // SAFETY: `StaticCell::uninit()` enforces one-time exclusive initialization via an atomic
+    // flag, and all-zero bytes are a valid bit pattern for `[u8; N]`.
     unsafe {
         core::ptr::write_bytes(slot.as_mut_ptr(), 0, 1);
         slot.assume_init_mut()
@@ -100,10 +103,13 @@ pub fn init_zeroed_array<const N: usize>(cell: &'static StaticCell<[u8; N]>) -> 
 }
 
 /// Initializes a `StaticCell<[[u8; B]; N]>` directly in `.bss` with zeroes (no stack temporary).
+#[allow(clippy::mut_from_ref)]
 pub fn init_zeroed_blocks<const B: usize, const N: usize>(
     cell: &'static StaticCell<[[u8; B]; N]>,
 ) -> &'static mut [[u8; B]; N] {
     let slot = cell.uninit();
+    // SAFETY: `StaticCell::uninit()` enforces one-time exclusive initialization via an atomic
+    // flag, and all-zero bytes are a valid bit pattern for `[[u8; B]; N]`.
     unsafe {
         core::ptr::write_bytes(slot.as_mut_ptr(), 0, 1);
         slot.assume_init_mut()

@@ -274,6 +274,8 @@ where
             .with_bclk(audio.bclk.reborrow())
             .with_ws(audio.speaker_ws.reborrow())
             .with_dout(audio.dout.reborrow())
+            // SAFETY: `audio_task` is the sole owner of `I2S0`/`DMA_CH1` TX descriptors, and no
+            // concurrent I2S TX transfer is active while building this channel.
             .build(unsafe { tx_descriptors_exclusive() });
 
         if let Ok(mut transfer) = i2s_tx.write_dma_circular_async(&mut scratch.dma_buf) {
@@ -405,6 +407,8 @@ async fn play_wav_file(
             .with_bclk(audio.bclk.reborrow())
             .with_ws(audio.speaker_ws.reborrow())
             .with_dout(audio.dout.reborrow())
+            // SAFETY: `audio_task` is the sole owner of `I2S0`/`DMA_CH1` TX descriptors, and no
+            // concurrent I2S TX transfer is active while building this channel.
             .build(unsafe { tx_descriptors_exclusive() });
 
         if let Ok(mut transfer) = i2s_tx.write_dma_circular_async(&mut scratch.dma_buf) {
@@ -551,6 +555,8 @@ async fn record_pdm_mic_wav(
             .i2s_rx
             .with_bclk(audio.mclk_mic_clk.reborrow())
             .with_din(audio.mic_data.reborrow())
+            // SAFETY: `audio_task` is the sole owner of `I2S0`/`DMA_CH1` RX descriptors, and no
+            // concurrent I2S RX transfer is active while building this channel.
             .build(unsafe { rx_descriptors_exclusive() });
 
         if let Ok(mut transfer) = i2s_rx.read_dma_circular_async(&mut scratch.dma_buf) {

@@ -106,6 +106,8 @@ pub struct RmtSubGhz {
     tx_creator: Option<LedTxChannel>,
 }
 
+// SAFETY: `RmtSubGhz` exclusively owns its GDO0 pin and RMT CH6 RX channel and is moved once
+// into `rf_task` at boot.
 #[cfg(target_arch = "xtensa")]
 unsafe impl Send for RmtSubGhz {}
 
@@ -241,6 +243,8 @@ impl RmtSubGhz {
         let mut tx = match tx_creator.configure_tx(self.gdo0_pin.reborrow(), tx_cfg) {
             Ok(ch) => ch.degrade(),
             Err(e) => {
+                // SAFETY: `configure_tx` failed and consumed `tx_creator` without leaving an
+                // active TX channel, so reclaiming CH0 via `steal()` is exclusive.
                 self.tx_creator = Some(unsafe { LedTxChannel::steal() });
                 return Some(Err(e));
             }
@@ -268,6 +272,7 @@ impl RmtSubGhz {
         let mut flex = Flex::new(self.gdo0_pin.reborrow());
         flex.set_output_enable(false);
         flex.set_input_enable(true);
+        // SAFETY: `tx` was dropped above, returning RMT CH0 to Unconfigured before reclaiming it.
         self.tx_creator = Some(unsafe { LedTxChannel::steal() });
         Some(res)
     }

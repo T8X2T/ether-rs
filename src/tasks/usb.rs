@@ -188,6 +188,7 @@ impl RawSectorIo for EspSdSectorIo<'_> {
 /// Spawned as an independent Embassy task ONLY when Dedicated USB Storage Mode is active so its
 /// async state machine uses **0 bytes** of the Embassy task arena during normal Main Menu boots.
 #[cfg(feature = "has-sd")]
+#[allow(clippy::too_many_arguments)]
 #[embassy_executor::task]
 pub async fn dedicated_usb_storage_task(
     display_dev: DisplayDevice,
@@ -419,7 +420,7 @@ pub async fn dedicated_usb_storage_task(
     // 2. Soft-disconnect D+ pull-up WHILE USB0 peripheral clock is still enabled (BEFORE drop(device)!).
     crate::sys::usb_config::soft_disconnect_usb_otg();
     Timer::after(Duration::from_millis(40)).await;
-    drop(msc);
+    let _ = msc;
     drop(device);
 
     // 3. Restore internal USB PHY routing back to hardware USB-Serial/JTAG (safe after USB0 is dropped).

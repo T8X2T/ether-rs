@@ -223,6 +223,8 @@ pub struct Cc1101 {
     current_band: Option<RfBand>,
 }
 
+// SAFETY: `Cc1101` exclusively owns its SPI device and RF switch GPIOs and is moved once
+// into `rf_task` (Priority2) at boot; shared SPI2 access is serialized by `SPI_TRANSACTION_GATE`.
 #[cfg(target_arch = "xtensa")]
 unsafe impl Send for Cc1101 {}
 

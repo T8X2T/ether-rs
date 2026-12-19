@@ -122,6 +122,8 @@ mod flash_store {
     /// Sets the one-shot RTC scratch flag (`LPWR::store7`, unused by ESP-IDF bootloader and `esp-hal`)
     /// so the next `software_reset()` skips Dedicated USB Storage Mode.
     pub fn set_skip_msc_once() {
+        // SAFETY: `LPWR::store7` is an unused 32-bit RTC scratch register; writing a 32-bit magic
+        // value has no side effects on other RTC peripherals.
         esp_hal::peripherals::LPWR::regs()
             .store7()
             .write(|w| unsafe { w.bits(SKIP_MSC_ONCE_MAGIC) });
@@ -129,6 +131,7 @@ mod flash_store {
 
     /// Explicitly clears `LPWR::store7` to `0` so no stale magic persists across reset cycles.
     pub fn clear_skip_msc_once() {
+        // SAFETY: `LPWR::store7` is a dedicated 32-bit RTC scratch register; zeroing it is safe.
         esp_hal::peripherals::LPWR::regs()
             .store7()
             .write(|w| unsafe { w.bits(0) });
@@ -141,6 +144,7 @@ mod flash_store {
         let raw = store7.read().bits();
         let mut val = raw;
         if take_skip_msc_once_from_reg(&mut val) {
+            // SAFETY: Single-owner boot-time clear of the `LPWR::store7` RTC scratch register.
             store7.write(|w| unsafe { w.bits(val) });
             (raw, true)
         } else {

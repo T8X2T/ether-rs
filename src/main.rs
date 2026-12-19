@@ -333,6 +333,8 @@ async fn main(spawner: Spawner) {
         println!("[boot] spawn script_task failed: {:?}", e);
     }
     if usb_cfg.serial_cli_enabled {
+        // SAFETY: `USB_DEVICE` (USB-Serial/JTAG) is not moved into `BoardStartup` and is owned
+        // exclusively by `cli_task` for the lifetime of Main Menu mode.
         let usb_device = unsafe { esp_hal::peripherals::USB_DEVICE::steal() };
         if let Err(e) = spawner.spawn(cli_task(usb_device)) {
             println!("[boot] spawn cli_task failed: {:?}", e);

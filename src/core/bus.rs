@@ -479,6 +479,8 @@ pub enum AppEvent {
 }
 
 pub struct SendCh0(pub crate::boards::board::LedTxChannel);
+// SAFETY: `LedTxChannel` is a unique hardware token for RMT CH0 transferred exclusively
+// between tasks via `LED_RMT_RELEASED` / `LED_RMT_RETURN` under `RMT_TX_BORROW_GATE`.
 unsafe impl Send for SendCh0 {}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -852,12 +854,11 @@ pub async fn acquire_led_ch0() -> Option<crate::boards::board::LedTxChannel> {
                 *st = RmtBorrowState::Idle;
                 was_granted
             };
-            if granted {
-                if let Ok(ch0) =
+            if granted
+                && let Ok(ch0) =
                     with_timeout(Duration::from_millis(50), LED_RMT_RELEASED.wait()).await
-                {
-                    LED_RMT_RETURN.signal(ch0);
-                }
+            {
+                LED_RMT_RETURN.signal(ch0);
             }
             LED_RMT_RELEASED.reset();
             None

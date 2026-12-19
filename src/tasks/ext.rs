@@ -80,6 +80,7 @@ async fn run_nrf24_scanner(dev: &mut ExtDevices) -> Option<AnyCmd> {
         return None;
     }
 
+    // SAFETY: `_grove_lock` (`GROVE_PINS_LOCK`) is held and `IR_ALT_PINS_ACTIVE` was verified false.
     let mut radio =
         unsafe { Nrf24Radio::acquire(dev.spi_bus, &dev.grove_pins, dev.nrf24_spi_profile) };
     if !radio.probe().await {
@@ -138,6 +139,7 @@ async fn run_nrf24_sniffer(
         return None;
     }
 
+    // SAFETY: `_grove_lock` (`GROVE_PINS_LOCK`) is held and `IR_ALT_PINS_ACTIVE` was verified false.
     let mut radio =
         unsafe { Nrf24Radio::acquire(dev.spi_bus, &dev.grove_pins, dev.nrf24_spi_profile) };
     if !radio.probe().await {
@@ -400,16 +402,15 @@ async fn run_sensors_monitor(dev: &mut ExtDevices) -> Option<AnyCmd> {
     loop {
         // Probe I2C sensors without holding GROVE_PINS_LOCK across the ~137 ms conversion sleeps.
         let mut snap = probe_and_read_sensors(&mut dev.i2c, None).await;
-        if !IR_ALT_PINS_ACTIVE.load(Ordering::Acquire) {
-            if let Ok(_grove_lock) = GROVE_PINS_LOCK.try_lock() {
-                if !IR_ALT_PINS_ACTIVE.load(Ordering::Acquire) {
-                    // SAFETY: Grove pin lock is held and alternate IR pins are inactive.
-                    let (a_high, b_high) = unsafe { dev.grove_pins.sample_levels() };
-                    snap.grove_gpio_valid = true;
-                    snap.grove_a_high = a_high;
-                    snap.grove_b_high = b_high;
-                }
-            }
+        if !IR_ALT_PINS_ACTIVE.load(Ordering::Acquire)
+            && let Ok(_grove_lock) = GROVE_PINS_LOCK.try_lock()
+            && !IR_ALT_PINS_ACTIVE.load(Ordering::Acquire)
+        {
+            // SAFETY: Grove pin lock is held and alternate IR pins are inactive.
+            let (a_high, b_high) = unsafe { dev.grove_pins.sample_levels() };
+            snap.grove_gpio_valid = true;
+            snap.grove_a_high = a_high;
+            snap.grove_b_high = b_high;
         }
         {
             let mut slot = EXT_SENSORS_STAGING.lock().await;

@@ -107,6 +107,8 @@ pub struct PsramWaterfall {
     pub last_row: [i8; WATERFALL_BINS],
 }
 
+// SAFETY: `PsramWaterfall` exclusively owns its PSRAM allocation (`ptr`, `layout`) and is only
+// accessed across tasks while synchronized under `WATERFALL_STATE` mutex.
 #[cfg(target_arch = "xtensa")]
 unsafe impl Send for PsramWaterfall {}
 
@@ -116,10 +118,12 @@ impl PsramWaterfall {
     /// Returns `None` if PSRAM is absent or allocation fails.
     pub fn try_new(band_idx: u8) -> Option<Self> {
         let layout = Layout::from_size_align(WATERFALL_BUF_BYTES, 4).ok()?;
+        // SAFETY: `layout` has non-zero size (`WATERFALL_BUF_BYTES`) and power-of-two alignment 4.
         let raw = unsafe {
             esp_alloc::HEAP.alloc_caps(esp_alloc::MemoryCapability::External.into(), layout)
         };
         let ptr = NonNull::new(raw as *mut i8)?;
+        // SAFETY: `ptr` points to a freshly allocated `WATERFALL_BUF_BYTES`-byte PSRAM region.
         unsafe {
             core::ptr::write_bytes(ptr.as_ptr(), (-120i8) as u8, WATERFALL_BUF_BYTES);
         }
@@ -142,6 +146,7 @@ impl PsramWaterfall {
         self.peak_bin = (WATERFALL_BINS / 2) as u8;
         self.peak_dbm = -120;
         self.last_row = [-120i8; WATERFALL_BINS];
+        // SAFETY: `self.ptr` is uniquely owned for `&mut self` and spans `WATERFALL_BUF_BYTES`.
         unsafe {
             core::ptr::write_bytes(self.ptr.as_ptr(), (-120i8) as u8, WATERFALL_BUF_BYTES);
         }
@@ -150,6 +155,8 @@ impl PsramWaterfall {
     pub fn push_row(&mut self, row: &[i8; WATERFALL_BINS]) -> (u8, i16) {
         self.last_row = *row;
         let offset = self.head * WATERFALL_BINS;
+        // SAFETY: `self.head < WATERFALL_ROWS`, so `offset + WATERFALL_BINS <= WATERFALL_BUF_BYTES`,
+        // and `row` (stack) cannot overlap with `self.ptr` (PSRAM).
         unsafe {
             core::ptr::copy_nonoverlapping(
                 row.as_ptr(),
@@ -190,6 +197,8 @@ impl PsramWaterfall {
         }
         let idx = (self.head + WATERFALL_ROWS - 1 - age) % WATERFALL_ROWS;
         let offset = idx * WATERFALL_BINS;
+        // SAFETY: `idx < WATERFALL_ROWS`, so `offset + WATERFALL_BINS <= WATERFALL_BUF_BYTES`,
+        // and all bytes were initialized in `try_new` / `clear_for_band`.
         Some(unsafe { core::slice::from_raw_parts(self.ptr.as_ptr().add(offset), WATERFALL_BINS) })
     }
 }
@@ -197,6 +206,7 @@ impl PsramWaterfall {
 #[cfg(target_arch = "xtensa")]
 impl Drop for PsramWaterfall {
     fn drop(&mut self) {
+        // SAFETY: `self.ptr` was allocated from `esp_alloc::HEAP` with `self.layout` in `try_new`.
         unsafe {
             esp_alloc::HEAP.dealloc(self.ptr.as_ptr() as *mut u8, self.layout);
         }

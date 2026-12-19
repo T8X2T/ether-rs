@@ -80,6 +80,8 @@ struct CopyMoveScratch {
 impl CopyMoveScratch {
     fn init_in_place(slot: &mut core::mem::MaybeUninit<Self>) -> &mut Self {
         let ptr = slot.as_mut_ptr();
+        // SAFETY: Every field of `CopyMoveScratch` is initialized via `ptr::write` / `write_bytes`
+        // on the aligned `MaybeUninit<CopyMoveScratch>` storage before calling `assume_init_mut()`.
         unsafe {
             core::ptr::addr_of_mut!((*ptr).work).write(Vec::new());
             core::ptr::addr_of_mut!((*ptr).dirs_to_delete).write(Vec::new());
