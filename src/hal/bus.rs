@@ -1,5 +1,6 @@
 //! Shared bus gates and I2C recovery wrapper.
 
+use crate::sys::bus_logic::spi2_din_timing_for_freq_khz;
 use core::sync::atomic::{AtomicU32, Ordering};
 use embassy_embedded_hal::shared_bus::asynch::{i2c::I2cDevice, spi::SpiDevice};
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, mutex::Mutex};
@@ -10,6 +11,7 @@ use esp_hal::{
     Async,
     gpio::Output,
     i2c::master::{Config as I2cConfig, Error as EspI2cError, I2c},
+    peripherals::SPI2,
     spi::{
         Mode as SpiMode,
         master::{Config as SpiConfig, ConfigError as SpiConfigError, SpiDmaBus},
@@ -115,7 +117,50 @@ pub enum RfBand {
     Mhz868Or915,
 }
 
+/// Applies ESP32-S3 GP-SPI2 hardware input timing compensation (`SPI_DIN_MODE_REG` and
+/// `SPI_DIN_NUM_REG`, TRM Section 30.8) for `khz` and synchronizes via `SPI_CMD_REG.update`.
+fn apply_spi2_din_timing(khz: u32) {
+    let timing = spi2_din_timing_for_freq_khz(khz);
+    let regs = SPI2::regs();
+    regs.din_mode().modify(|_, w| {
+        // SAFETY: `timing.din_mode` is 0 or 1 (fits 2-bit fields), and the caller holds
+        // `SPI_TRANSACTION_GATE` / `SPI_BUS` lock (or runs during single-owner boot init).
+        unsafe {
+            w.din0_mode()
+                .bits(timing.din_mode)
+                .din1_mode()
+                .bits(timing.din_mode)
+                .din2_mode()
+                .bits(timing.din_mode)
+                .din3_mode()
+                .bits(timing.din_mode)
+        }
+        .timing_hclk_active()
+        .bit(timing.timing_hclk_active)
+    });
+    regs.din_num().modify(|_, w| {
+        // SAFETY: `timing.din_num` is 0 (fits 2-bit fields) under exclusive SPI2 bus ownership.
+        unsafe {
+            w.din0_num()
+                .bits(timing.din_num)
+                .din1_num()
+                .bits(timing.din_num)
+                .din2_num()
+                .bits(timing.din_num)
+                .din3_num()
+                .bits(timing.din_num)
+        }
+    });
+    regs.cmd().modify(|_, w| w.update().set_bit());
+    for _ in 0..1024 {
+        if regs.cmd().read().update().bit_is_clear() {
+            break;
+        }
+    }
+}
+
 pub fn init_spi_freq_cache(khz: u32) {
+    apply_spi2_din_timing(khz);
     CURRENT_SPI_KHZ.store(khz, Ordering::Relaxed);
 }
 
@@ -133,6 +178,7 @@ pub async fn set_spi_freq_khz(
         .with_frequency(Rate::from_khz(khz))
         .with_mode(SpiMode::_0);
     bus.apply_config(&cfg)?;
+    apply_spi2_din_timing(khz);
     CURRENT_SPI_KHZ.store(khz, Ordering::Relaxed);
     Ok(())
 }

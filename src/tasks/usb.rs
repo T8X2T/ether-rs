@@ -63,9 +63,9 @@ use heapless::Vec;
 #[cfg(feature = "has-sd")]
 use static_cell::StaticCell;
 
-/// Stable SD SPI clock for Boot-Time USB Storage Mode (16 MHz on T-Embed shared SPI2 bus).
+/// Initial high-speed SD SPI clock for Boot-Time USB Storage Mode (adaptive ladder: 24 -> 20 -> 16 MHz).
 #[cfg(feature = "has-sd")]
-pub const DEDICATED_MSC_SD_KHZ: u32 = 16_000;
+pub const DEDICATED_MSC_SD_KHZ: u32 = crate::sys::bus_logic::SD_DATA_FREQ_LADDER_KHZ[0];
 
 #[cfg(feature = "has-sd")]
 static MSC_BATCH_BUF: StaticCell<[[u8; 512]; MSC_BATCH_BLOCKS]> = StaticCell::new();
@@ -203,78 +203,90 @@ pub async fn dedicated_usb_storage_task(
     let mut display = DisplayDriver::new(display_dev, strip_buf);
     display.init().await;
 
-    // Initialize SD card via pure-async continuous-CS driver (400 kHz -> 16 MHz).
-    let fallback_khz = sd_dev.spi_profile.data_khz;
-    let mut sd = EspSdCard::new(sd_dev, DEDICATED_MSC_SD_KHZ);
-    let mut init_res = sd.init_and_query_blocks().await;
-    if init_res.is_err() && fallback_khz != DEDICATED_MSC_SD_KHZ {
-        sd.set_data_khz(fallback_khz);
-        init_res = sd.init_and_query_blocks().await;
-    }
-
+    // Adaptive SD clock init + self-test (24 MHz -> 20 MHz -> 16 MHz) with GP-SPI2 input timing
+    // compensation: if a high-speed candidate fails init or 1s/32 KiB read verification, step down.
+    let mut candidate_khz = DEDICATED_MSC_SD_KHZ;
+    let mut sd = EspSdCard::new(sd_dev, candidate_khz);
     let batch_buf = crate::sys::staging::init_zeroed_blocks(&MSC_BATCH_BUF);
 
     // One-time Pre-USB SD self-test (1-sector CMD17 latency + 64 sequential sectors = 32 KiB + MBR 0x55AA)
     let mut selftest_line: String<48> = String::new();
     let mut err_detail: String<32> = String::new();
-    let mut initial_blocks: u32 = 0;
+    let mut initial_blocks: u32;
     let mut sd_ok = false;
-    let mut one_sec_us: u64 = 0;
-    let mut elapsed_ms: u64 = 0;
-    let mut mbr_ok = false;
+    let mut one_sec_us: u64;
+    let mut elapsed_ms: u64;
+    let mut mbr_ok: bool;
 
-    match init_res {
-        Ok(blocks) if blocks > 0 => {
-            initial_blocks = blocks;
-            // Measure 1-sector CMD17 latency
-            let t1 = Instant::now();
-            let one_res = sd.read_blocks(0, &mut batch_buf[..1]).await;
-            one_sec_us = t1.elapsed().as_micros();
-            if let Err(e) = one_res {
-                let _ = write!(err_detail, "Read1({:?})", e);
-                let _ = write!(selftest_line, "SD ERR: Read1({:?})", e);
-            } else {
-                mbr_ok = batch_buf[0][510] == 0x55 && batch_buf[0][511] == 0xAA;
-                let t0 = Instant::now();
-                let test_sectors = blocks.min(64);
-                let mut lba = 0u32;
-                let mut read_err = None;
-                while lba < test_sectors {
-                    let chunk = ((test_sectors - lba) as usize).min(MSC_BATCH_BLOCKS);
-                    if let Err(e) = sd.read_blocks(lba, &mut batch_buf[..chunk]).await {
-                        read_err = Some(e);
-                        break;
+    loop {
+        selftest_line.clear();
+        err_detail.clear();
+        initial_blocks = 0;
+        one_sec_us = 0;
+        elapsed_ms = 0;
+        mbr_ok = false;
+
+        sd.set_data_khz(candidate_khz);
+        match sd.init_and_query_blocks().await {
+            Ok(blocks) if blocks > 0 => {
+                initial_blocks = blocks;
+                // Measure 1-sector CMD17 latency
+                let t1 = Instant::now();
+                let one_res = sd.read_blocks(0, &mut batch_buf[..1]).await;
+                one_sec_us = t1.elapsed().as_micros();
+                if let Err(e) = one_res {
+                    let _ = write!(err_detail, "Read1({:?})", e);
+                    let _ = write!(selftest_line, "SD ERR: Read1({:?})", e);
+                } else {
+                    mbr_ok = batch_buf[0][510] == 0x55 && batch_buf[0][511] == 0xAA;
+                    let t0 = Instant::now();
+                    let test_sectors = blocks.min(64);
+                    let mut lba = 0u32;
+                    let mut read_err = None;
+                    while lba < test_sectors {
+                        let chunk = ((test_sectors - lba) as usize).min(MSC_BATCH_BLOCKS);
+                        if let Err(e) = sd.read_blocks(lba, &mut batch_buf[..chunk]).await {
+                            read_err = Some(e);
+                            break;
+                        }
+                        lba += chunk as u32;
                     }
-                    lba += chunk as u32;
-                }
-                elapsed_ms = t0.elapsed().as_millis();
-                match read_err {
-                    None => {
-                        sd_ok = true;
-                        let _ = write!(err_detail, "none");
-                        let _ = write!(
-                            selftest_line,
-                            "SD {}MHz 1s={}us 32K={}ms MBR:{}",
-                            sd.data_khz() / 1000,
-                            one_sec_us,
-                            elapsed_ms,
-                            if mbr_ok { "OK" } else { "NO" }
-                        );
-                    }
-                    Some(e) => {
-                        let _ = write!(err_detail, "Read({:?})", e);
-                        let _ = write!(selftest_line, "SD ERR: Read({:?})", e);
+                    elapsed_ms = t0.elapsed().as_millis();
+                    match read_err {
+                        None => {
+                            sd_ok = true;
+                            let _ = write!(err_detail, "none");
+                            let _ = write!(
+                                selftest_line,
+                                "SD {}MHz 1s={}us 32K={}ms MBR:{}",
+                                sd.data_khz() / 1000,
+                                one_sec_us,
+                                elapsed_ms,
+                                if mbr_ok { "OK" } else { "NO" }
+                            );
+                            break;
+                        }
+                        Some(e) => {
+                            let _ = write!(err_detail, "Read({:?})", e);
+                            let _ = write!(selftest_line, "SD ERR: Read({:?})", e);
+                        }
                     }
                 }
             }
+            Ok(_) => {
+                let _ = write!(err_detail, "ZeroBlocks");
+                let _ = write!(selftest_line, "SD ERR: ZeroBlocks");
+            }
+            Err(e) => {
+                let _ = write!(err_detail, "Init({:?})", e);
+                let _ = write!(selftest_line, "SD ERR: Init({:?})", e);
+            }
         }
-        Ok(_) => {
-            let _ = write!(err_detail, "ZeroBlocks");
-            let _ = write!(selftest_line, "SD ERR: ZeroBlocks");
-        }
-        Err(e) => {
-            let _ = write!(err_detail, "Init({:?})", e);
-            let _ = write!(selftest_line, "SD ERR: Init({:?})", e);
+
+        if let Some(next_khz) = crate::sys::bus_logic::next_fallback_sd_freq_khz(candidate_khz) {
+            candidate_khz = next_khz;
+        } else {
+            break;
         }
     }
 
@@ -315,8 +327,9 @@ pub async fn dedicated_usb_storage_task(
         skip_once
     );
     esp_println::println!(
-        "[msc-boot] sd_ok={} blocks={} 1s_us={} 32k_ms={} mbr={} dirty={} err={}",
+        "[msc-boot] sd_ok={} sd_khz={} blocks={} 1s_us={} 32k_ms={} mbr={} dirty={} err={}",
         sd_ok,
+        sd.data_khz(),
         initial_blocks,
         one_sec_us,
         elapsed_ms,

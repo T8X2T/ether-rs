@@ -312,6 +312,57 @@ pub const fn rmt_rx_blocks_disjoint(ch_a: u8, mem_a: u8, ch_b: u8, mem_b: u8) ->
 // Compile-time guarantee that IR RX (CH4, 2 blocks) and Sub-GHz RX (CH6, 2 blocks) never overlap.
 const _: () = assert!(rmt_rx_blocks_disjoint(4, 2, 6, 2));
 
+/// ESP32-S3 GP-SPI2 input timing compensation settings (`SPI_DIN_MODE_REG` / `SPI_DIN_NUM_REG`,
+/// TRM Section 30.8) for GPIO-Matrix-routed full-duplex SPI clocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpiDinTiming {
+    /// 2-bit `dinN_mode`: `0` = no delay, `1` = delayed by posedge of `clk_apb`.
+    pub din_mode: u8,
+    /// 2-bit `dinN_num`: `0` = 1 APB cycle delay (12.5 ns at 80 MHz).
+    pub din_num: u8,
+    /// `timing_hclk_active` bit in `SPI_DIN_MODE_REG`.
+    pub timing_hclk_active: bool,
+}
+
+/// Frequency threshold (kHz) above which GP-SPI2 GPIO-matrix MISO input compensation is enabled.
+pub const SPI2_TIMING_COMP_THRESHOLD_KHZ: u32 = 20_000;
+
+/// Adaptive SD data clock fallback ladder (kHz) used by Dedicated USB MSC: `24 -> 20 -> 16 MHz`.
+pub const SD_DATA_FREQ_LADDER_KHZ: [u32; 3] = [24_000, 20_000, 16_000];
+
+/// Returns the TRM Section 30.8 GP-SPI2 input timing compensation profile for `freq_khz`:
+/// - `< 20 MHz`: compensation disabled (standard sampling for 400 kHz SD init, 4 MHz CC1101, 16 MHz SD).
+/// - `>= 20 MHz`: 1 APB posedge cycle delay (`din_mode = 1`, `din_num = 0`, `timing_hclk_active = true`).
+#[inline]
+pub const fn spi2_din_timing_for_freq_khz(freq_khz: u32) -> SpiDinTiming {
+    if freq_khz >= SPI2_TIMING_COMP_THRESHOLD_KHZ {
+        SpiDinTiming {
+            din_mode: 1,
+            din_num: 0,
+            timing_hclk_active: true,
+        }
+    } else {
+        SpiDinTiming {
+            din_mode: 0,
+            din_num: 0,
+            timing_hclk_active: false,
+        }
+    }
+}
+
+/// Steps down the SD data clock ladder (`24_000 -> 20_000 -> 16_000 -> None`) when a high-speed
+/// self-test fails on a marginal SD card.
+#[inline]
+pub const fn next_fallback_sd_freq_khz(current_khz: u32) -> Option<u32> {
+    if current_khz > SD_DATA_FREQ_LADDER_KHZ[1] {
+        Some(SD_DATA_FREQ_LADDER_KHZ[1])
+    } else if current_khz > SD_DATA_FREQ_LADDER_KHZ[2] {
+        Some(SD_DATA_FREQ_LADDER_KHZ[2])
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -560,5 +611,36 @@ mod tests {
         assert!(!rmt_rx_blocks_disjoint(4, 3, 6, 2));
         assert!(!rmt_rx_blocks_disjoint(6, 3, 4, 2));
         assert!(!rmt_rx_blocks_disjoint(0, 2, 6, 2));
+    }
+
+    #[test]
+    fn spi2_din_timing_thresholds_and_sd_fallback_ladder() {
+        let off = SpiDinTiming {
+            din_mode: 0,
+            din_num: 0,
+            timing_hclk_active: false,
+        };
+        let on = SpiDinTiming {
+            din_mode: 1,
+            din_num: 0,
+            timing_hclk_active: true,
+        };
+
+        // Low/medium SPI clocks disable input delay compensation
+        assert_eq!(spi2_din_timing_for_freq_khz(400), off);
+        assert_eq!(spi2_din_timing_for_freq_khz(4_000), off);
+        assert_eq!(spi2_din_timing_for_freq_khz(16_000), off);
+        assert_eq!(spi2_din_timing_for_freq_khz(19_999), off);
+
+        // High SPI clocks (>= 20 MHz) enable 1-cycle APB posedge compensation
+        assert_eq!(spi2_din_timing_for_freq_khz(20_000), on);
+        assert_eq!(spi2_din_timing_for_freq_khz(24_000), on);
+        assert_eq!(spi2_din_timing_for_freq_khz(40_000), on);
+
+        // Full SD clock fallback ladder: 24 -> 20 -> 16 -> None
+        assert_eq!(next_fallback_sd_freq_khz(24_000), Some(20_000));
+        assert_eq!(next_fallback_sd_freq_khz(20_000), Some(16_000));
+        assert_eq!(next_fallback_sd_freq_khz(16_000), None);
+        assert_eq!(next_fallback_sd_freq_khz(12_000), None);
     }
 }
