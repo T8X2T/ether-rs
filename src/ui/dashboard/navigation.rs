@@ -66,6 +66,13 @@ impl DashboardState {
                 self.can_selected = next;
                 self.dirty_body = true;
             }
+            ActiveView::ExtI2cScan => {
+                let cap = crate::modules::ext::i2c_scan::I2C_SCAN_MAX_DEVICES as isize;
+                let next =
+                    (self.i2c_scan_selected as isize + delta as isize).clamp(0, cap - 1) as usize;
+                self.i2c_scan_selected = next;
+                self.dirty_body = true;
+            }
             ActiveView::FilePreview if self.file_preview.ir_signals.len() > 1 => {
                 wrap_index(
                     &mut self.ir_signal_selected,
@@ -570,6 +577,14 @@ impl DashboardState {
             MenuAction::ExtSensors => {
                 self.active_view = ActiveView::ExtSensors;
                 self.active_title = "Grove Sensors";
+                self.dirty_status = true;
+                self.dirty_body = true;
+                Some(entry.action)
+            }
+            MenuAction::ExtI2cScan => {
+                self.active_view = ActiveView::ExtI2cScan;
+                self.active_title = "I2C0 Bus Scanner";
+                self.i2c_scan_selected = 0;
                 self.dirty_status = true;
                 self.dirty_body = true;
                 Some(entry.action)

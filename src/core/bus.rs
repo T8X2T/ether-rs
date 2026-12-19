@@ -288,6 +288,7 @@ pub enum ExtCommand {
     StartGps { baud: GpsBaud },
     ToggleGpsLog,
     StartSensors,
+    StartI2cScan,
     StartCan { bitrate: CanBitrate, mode: CanBusMode },
     ReplayCanFrame(CanFrameRecord),
     StopCan,
@@ -499,6 +500,7 @@ pub enum AppEvent {
         filename: String<16>,
     },
     ExtSensorsReady,
+    I2cScanUpdated,
     CanUpdated,
     ScriptUpdated,
 }

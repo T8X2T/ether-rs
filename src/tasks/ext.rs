@@ -28,9 +28,10 @@ use crate::{
 use crate::{
     modules::ext::{
         can::{CanBitrate, CanBusMode, decode_twai_rx_buffer},
+        i2c_scan::{I2C_SCAN_MAX_ADDR, I2C_SCAN_MIN_ADDR},
         sensors::probe_and_read_sensors,
     },
-    sys::staging::{CAN_TABLE_STAGING, EXT_SENSORS_STAGING},
+    sys::staging::{CAN_TABLE_STAGING, EXT_SENSORS_STAGING, I2C_SCAN_STAGING},
 };
 #[cfg(feature = "has-nrf24")]
 use crate::{
@@ -567,6 +568,50 @@ async fn run_can_sniffer(
     ret
 }
 
+#[cfg(feature = "has-grove-sensors")]
+async fn run_i2c_scan(dev: &mut ExtDevices) -> Option<AnyCmd> {
+    {
+        let mut res = I2C_SCAN_STAGING.lock().await;
+        res.reset();
+        res.scanning = true;
+    }
+    let _ = APP_EVENTS.try_send(AppEvent::I2cScanUpdated);
+
+    let mut aborted_cmd: Option<AnyCmd> = None;
+    for addr in I2C_SCAN_MIN_ADDR..=I2C_SCAN_MAX_ADDR {
+        if let Ok(cmd) = EXT_COMMANDS.try_receive() {
+            aborted_cmd = Some(AnyCmd::Ext(cmd));
+            break;
+        }
+        let ack = matches!(
+            embassy_time::with_timeout(
+                Duration::from_millis(20),
+                embedded_hal_async::i2c::I2c::write(&mut dev.i2c, addr, &[]),
+            )
+            .await,
+            Ok(Ok(()))
+        );
+        if ack {
+            let mut res = I2C_SCAN_STAGING.lock().await;
+            res.push_addr(addr);
+        }
+        // Yield every 8 addresses so power_gauge_task and nfc_task are never starved on I2C0.
+        if (addr & 0x07) == 0x07 {
+            Timer::after(Duration::from_millis(1)).await;
+        }
+    }
+
+    {
+        let mut res = I2C_SCAN_STAGING.lock().await;
+        res.scanning = false;
+        if aborted_cmd.is_none() {
+            res.scan_runs = res.scan_runs.wrapping_add(1);
+        }
+    }
+    let _ = APP_EVENTS.try_send(AppEvent::I2cScanUpdated);
+    aborted_cmd
+}
+
 #[embassy_executor::task]
 pub async fn ext_task(mut dev: ExtDevices) {
     UI_FIRST_FRAME_EXT.wait().await;
@@ -590,6 +635,8 @@ pub async fn ext_task(mut dev: ExtDevices) {
             #[cfg(feature = "has-grove-sensors")]
             AnyCmd::Ext(ExtCommand::StartSensors) => run_sensors_monitor(&mut dev).await,
             #[cfg(feature = "has-grove-sensors")]
+            AnyCmd::Ext(ExtCommand::StartI2cScan) => run_i2c_scan(&mut dev).await,
+            #[cfg(feature = "has-grove-sensors")]
             AnyCmd::Ext(ExtCommand::StartCan { bitrate, mode }) => {
                 run_can_sniffer(&mut dev, bitrate, mode).await
             }
@@ -607,7 +654,9 @@ pub async fn ext_task(mut dev: ExtDevices) {
             #[cfg(feature = "has-gps")]
             AnyCmd::Ext(ExtCommand::ToggleGpsLog) => None,
             #[cfg(not(feature = "has-grove-sensors"))]
-            AnyCmd::Ext(ExtCommand::StartSensors | ExtCommand::StartCan { .. }) => None,
+            AnyCmd::Ext(
+                ExtCommand::StartSensors | ExtCommand::StartI2cScan | ExtCommand::StartCan { .. },
+            ) => None,
             #[cfg(not(feature = "has-gps"))]
             AnyCmd::Ext(ExtCommand::StartGps { .. } | ExtCommand::ToggleGpsLog) => None,
         };

@@ -136,6 +136,7 @@ pub enum ActiveView {
     Nrf24Sniffer,
     ExtGps,
     ExtSensors,
+    ExtI2cScan,
     ExtCan,
     ScriptRunner,
     FileBrowser(EtherFolder),
@@ -404,6 +405,7 @@ pub struct DashboardState {
     pub can_bitrate: CanBitrate,
     pub can_mode: CanBusMode,
     pub can_selected: usize,
+    pub i2c_scan_selected: usize,
     pub ir_signal_selected: usize,
     pub analyzer_rssi: [i16; 7],
     pub analyzer_peak_idx: usize,
@@ -619,6 +621,7 @@ impl DashboardState {
             can_bitrate: CanBitrate::Kbps500,
             can_mode: CanBusMode::ListenOnly,
             can_selected: 0,
+            i2c_scan_selected: 0,
             ir_signal_selected: 0,
             analyzer_rssi: [-120; 7],
             analyzer_peak_idx: 4,
@@ -755,6 +758,7 @@ impl DashboardState {
                     | ActiveView::WifiMonitor
                     | ActiveView::AudioSpectrum
                     | ActiveView::ExtSensors
+                    | ActiveView::ExtI2cScan
                     | ActiveView::ExtCan
                     | ActiveView::ScriptRunner
             ) {
@@ -826,6 +830,7 @@ impl DashboardState {
             | ActiveView::WifiMonitor
             | ActiveView::AudioSpectrum
             | ActiveView::ExtSensors
+            | ActiveView::ExtI2cScan
             | ActiveView::ExtCan
             | ActiveView::ScriptRunner => {}
         }
@@ -850,6 +855,8 @@ impl DashboardState {
             ActiveView::AudioSpectrum => self.draw_audio_spectrum(display, layout, &p).await,
             #[cfg(feature = "has-grove-sensors")]
             ActiveView::ExtSensors => self.draw_ext_sensors(display, layout, &p).await,
+            #[cfg(feature = "has-grove-sensors")]
+            ActiveView::ExtI2cScan => self.draw_ext_i2c_scan(display, layout, &p).await,
             #[cfg(feature = "has-grove-sensors")]
             ActiveView::ExtCan => self.draw_ext_can(display, layout, &p).await,
             ActiveView::ScriptRunner => self.draw_script_runner(display, layout, &p).await,

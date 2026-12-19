@@ -993,6 +993,73 @@ impl DashboardState {
         .draw(display);
     }
 
+    #[cfg(all(target_arch = "xtensa", feature = "has-grove-sensors"))]
+    pub(super) async fn draw_ext_i2c_scan(
+        &self,
+        display: &mut impl DisplayPort,
+        layout: &Layout,
+        p: &DrawPalette,
+    ) {
+        let (pri, text_pri, text_sec, text_sel, text_chg) =
+            (p.pri, p.text_pri, p.text_sec, p.text_sel, p.text_chg);
+        let res = *crate::sys::staging::I2C_SCAN_STAGING.lock().await;
+        let addrs = res.as_slice();
+
+        let mut hdr: String<48> = String::new();
+        if res.scanning {
+            let _ = write!(hdr, "I2C0 0x08..0x77  SCANNING... ({})", addrs.len());
+        } else {
+            let _ = write!(
+                hdr,
+                "I2C0 0x08..0x77  FOUND {}  (#{})",
+                addrs.len(),
+                res.scan_runs
+            );
+        }
+        let _ = Text::new(
+            &hdr,
+            layout.point(8, 36),
+            if res.scanning { text_chg } else { text_pri },
+        )
+        .draw(display);
+
+        if addrs.is_empty() {
+            let msg = if res.scanning {
+                "Probing 7-bit I2C0 addresses..."
+            } else {
+                "No I2C devices responded (ACK)"
+            };
+            let _ = Text::new(msg, layout.point(12, 74), text_sec).draw(display);
+        } else {
+            let rows = layout.visible_rows(54, 18, 0, true).min(5);
+            let sel = self.i2c_scan_selected.min(addrs.len() - 1);
+            let start = visible_window_start(sel, rows);
+            for (idx, &addr) in addrs.iter().enumerate().skip(start).take(rows) {
+                let y = 54 + ((idx - start) as i32 * 18);
+                let rect =
+                    Rectangle::new(layout.point(6, y - 11), layout.panel_size(6, 6, 15));
+                let st = if idx == sel {
+                    let _ = rect
+                        .into_styled(PrimitiveStyle::with_fill(pri))
+                        .draw(display);
+                    text_sel
+                } else {
+                    text_sec
+                };
+                let mut line: String<32> = String::new();
+                crate::modules::ext::i2c_scan::format_entry(addr, &mut line);
+                let _ = Text::new(&line, layout.point(12, y), st).draw(display);
+            }
+        }
+
+        let _ = Text::new(
+            "[ENC:Scroll  SEL:Rescan  BACK:Exit]",
+            layout.footer_point(6, 0),
+            text_chg,
+        )
+        .draw(display);
+    }
+
     #[cfg(target_arch = "xtensa")]
     pub(super) async fn draw_script_runner(
         &self,

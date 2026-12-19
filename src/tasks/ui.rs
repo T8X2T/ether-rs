@@ -576,6 +576,11 @@ async fn handle_input_event(
                         });
                     }
                 }
+                ActiveView::ExtI2cScan => {
+                    dash.i2c_scan_selected = 0;
+                    dash.dirty_body = true;
+                    let _ = EXT_COMMANDS.try_send(ExtCommand::StartI2cScan);
+                }
                 ActiveView::ScriptRunner => {
                     let _ = SCRIPT_INPUT.try_send(ScriptInput::Select);
                 }
@@ -1282,6 +1287,9 @@ async fn handle_input_event(
                             MenuAction::ExtSensors => {
                                 let _ = EXT_COMMANDS.try_send(ExtCommand::StartSensors);
                             }
+                            MenuAction::ExtI2cScan => {
+                                let _ = EXT_COMMANDS.try_send(ExtCommand::StartI2cScan);
+                            }
                             MenuAction::ExtCan => {
                                 let _ = EXT_COMMANDS.try_send(ExtCommand::StartCan {
                                     bitrate: dash.can_bitrate,
@@ -1499,7 +1507,7 @@ async fn handle_input_event(
                 ActiveView::Nrf24Scanner | ActiveView::Nrf24Sniffer => {
                     let _ = NRF24_COMMANDS.try_send(Nrf24Command::Stop);
                 }
-                ActiveView::ExtGps | ActiveView::ExtSensors => {
+                ActiveView::ExtGps | ActiveView::ExtSensors | ActiveView::ExtI2cScan => {
                     dash.gps_logging = false;
                     let _ = EXT_COMMANDS.try_send(ExtCommand::Stop);
                 }
@@ -1940,6 +1948,11 @@ async fn handle_app_event(
         }
         AppEvent::ExtSensorsReady => {
             if dash.active_view == ActiveView::ExtSensors {
+                dash.dirty_body = true;
+            }
+        }
+        AppEvent::I2cScanUpdated => {
+            if dash.active_view == ActiveView::ExtI2cScan {
                 dash.dirty_body = true;
             }
         }
