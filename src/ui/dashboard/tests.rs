@@ -298,6 +298,16 @@ fn ir_and_nfc_menus_open_live_and_saved_views() {
     assert!(dash.back());
 
     dash.move_selection(1);
+    assert_eq!(dash.select(), Some(MenuAction::NfcWriteNdefUrl));
+    assert_eq!(dash.active_view, ActiveView::QwertyKeyboard);
+    dash.close_qwerty();
+
+    dash.move_selection(1);
+    assert_eq!(dash.select(), Some(MenuAction::NfcWriteNdefText));
+    assert_eq!(dash.active_view, ActiveView::QwertyKeyboard);
+    dash.close_qwerty();
+
+    dash.move_selection(1);
     assert_eq!(dash.select(), Some(MenuAction::NfcSaved));
     assert_eq!(dash.active_view, ActiveView::FileBrowser(EtherFolder::Nfc));
     assert_eq!(dash.dir_path.as_str(), "/ether/nfc");

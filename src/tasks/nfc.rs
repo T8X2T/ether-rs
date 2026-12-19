@@ -6,7 +6,7 @@ use crate::{
         led::Rgb,
     },
     modules::{
-        nfc::protocols::{NfcDeviceType, classify_iso14443a},
+        nfc::protocols::{NfcDeviceType, classify_iso14443a, is_writable_ntag_page},
         pn532_hardware::Pn532,
     },
     sys::{
@@ -14,7 +14,7 @@ use crate::{
             APP_EVENTS, AppEvent, LED_COMMANDS, LedCommand, NFC_COMMANDS, NFC_SLEEP_DONE,
             NfcCommand,
         },
-        staging::{NFC_CUSTOM_KEYS, NFC_SAVE_STAGING},
+        staging::{NFC_CUSTOM_KEYS, NFC_NDEF_TX_STAGING, NFC_SAVE_STAGING},
     },
 };
 use embassy_futures::select::{Either, select};
@@ -30,6 +30,7 @@ enum NfcMode {
     Srix,
     SrixWrite,
     Write,
+    WriteNdef,
     Emulate,
 }
 
@@ -167,6 +168,20 @@ pub async fn nfc_task(dev: Pn532Device) {
                             && pn532.start_passive_target_detection().await.is_ok();
                         mode = NfcMode::Write;
                     }
+                }
+                NfcCommand::StartWriteNdef => {
+                    if fw_info.is_none() || pn532.sam_configuration().await.is_err() {
+                        fw_info = probe_and_configure_pn532(&mut pn532).await;
+                    }
+                    let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
+                        r: 255,
+                        g: 120,
+                        b: 0,
+                    }));
+                    idle_ticks = 0;
+                    armed = fw_info.is_some()
+                        && pn532.start_passive_target_detection().await.is_ok();
+                    mode = NfcMode::WriteNdef;
                 }
                 NfcCommand::StartEmulate => {
                     if fw_info.is_none() || pn532.sam_configuration().await.is_err() {
@@ -343,7 +358,7 @@ pub async fn nfc_task(dev: Pn532Device) {
                     }
                 }
             }
-            NfcMode::Poll { .. } | NfcMode::Emv | NfcMode::Write => {
+            NfcMode::Poll { .. } | NfcMode::Emv | NfcMode::Write | NfcMode::WriteNdef => {
                 if !armed {
                     match select(
                         NFC_COMMANDS.receive(),
@@ -357,6 +372,10 @@ pub async fn nfc_task(dev: Pn532Device) {
                             NfcCommand::StartSrix => mode = NfcMode::Srix,
                             NfcCommand::StartWrite => {
                                 pending_cmd = Some(NfcCommand::StartWrite);
+                                mode = NfcMode::Idle;
+                            }
+                            NfcCommand::StartWriteNdef => {
+                                pending_cmd = Some(NfcCommand::StartWriteNdef);
                                 mode = NfcMode::Idle;
                             }
                             NfcCommand::StartEmulate => {
@@ -417,6 +436,11 @@ pub async fn nfc_task(dev: Pn532Device) {
                         NfcCommand::StartWrite => {
                             armed = false;
                             pending_cmd = Some(NfcCommand::StartWrite);
+                            mode = NfcMode::Idle;
+                        }
+                        NfcCommand::StartWriteNdef => {
+                            armed = false;
+                            pending_cmd = Some(NfcCommand::StartWriteNdef);
                             mode = NfcMode::Idle;
                         }
                         NfcCommand::StartEmulate => {
@@ -599,6 +623,94 @@ pub async fn nfc_task(dev: Pn532Device) {
                                         ));
                                         flash_nfc_led_and_restore(
                                             if written > 0 {
+                                                Rgb {
+                                                    r: 0,
+                                                    g: 220,
+                                                    b: 48,
+                                                }
+                                            } else {
+                                                Rgb { r: 220, g: 0, b: 0 }
+                                            },
+                                            &mut pending_cmd,
+                                        )
+                                        .await;
+                                        mode = NfcMode::Idle;
+                                    }
+                                    NfcMode::WriteNdef => {
+                                        drop(custom_keys);
+                                        let payload = { NFC_NDEF_TX_STAGING.lock().await.clone() };
+                                        let cc_size = if tag.sak == 0x00 {
+                                            pn532
+                                                .mifare_read_block(tag.target_num, 0)
+                                                .await
+                                                .ok()
+                                                .map(|hdr| hdr[14])
+                                        } else {
+                                            None
+                                        };
+                                        let exact_type =
+                                            classify_iso14443a(tag.atqa, tag.sak, cc_size);
+                                        let is_ntag = matches!(
+                                            exact_type,
+                                            NfcDeviceType::Ntag213
+                                                | NfcDeviceType::Ntag215
+                                                | NfcDeviceType::Ntag216
+                                                | NfcDeviceType::Ultralight
+                                        );
+                                        let mut status_msg = "NDEF WRITE ERR";
+                                        let mut ok = false;
+                                        if !is_ntag {
+                                            status_msg = "NOT NTAG TAG";
+                                        } else if payload.is_empty() || !payload.len().is_multiple_of(4)
+                                        {
+                                            status_msg = "NDEF EMPTY";
+                                        } else {
+                                            let pages_needed = payload.len() / 4;
+                                            let fits = (0..pages_needed).all(|i| {
+                                                is_writable_ntag_page(exact_type, 4 + i as u8)
+                                            });
+                                            if !fits {
+                                                status_msg = "NDEF TOO BIG";
+                                            } else {
+                                                let mut all_ok = true;
+                                                let mut cancelled = false;
+                                                for (i, chunk) in payload.chunks_exact(4).enumerate()
+                                                {
+                                                    if let Ok(cmd) = NFC_COMMANDS.try_receive() {
+                                                        pending_cmd = Some(cmd);
+                                                        cancelled = true;
+                                                        break;
+                                                    }
+                                                    let page = 4 + i as u8;
+                                                    let pg4 =
+                                                        [chunk[0], chunk[1], chunk[2], chunk[3]];
+                                                    if pn532
+                                                        .ntag_write_page(
+                                                            tag.target_num,
+                                                            page,
+                                                            &pg4,
+                                                        )
+                                                        .await
+                                                        .is_err()
+                                                    {
+                                                        all_ok = false;
+                                                        break;
+                                                    }
+                                                }
+                                                if cancelled {
+                                                    mode = NfcMode::Idle;
+                                                    continue;
+                                                }
+                                                if all_ok {
+                                                    ok = true;
+                                                    status_msg = "NDEF WRITTEN";
+                                                }
+                                            }
+                                        }
+                                        let _ =
+                                            APP_EVENTS.try_send(AppEvent::SavedFile(status_msg));
+                                        flash_nfc_led_and_restore(
+                                            if ok {
                                                 Rgb {
                                                     r: 0,
                                                     g: 220,

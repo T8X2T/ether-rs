@@ -56,6 +56,10 @@ pub enum KeyboardPurpose {
     SubGhzHex,
     /// Sub-GHz Custom TX user preset/burst label (`1..=12` printable ASCII).
     SubGhzLabel,
+    /// NFC NDEF URI payload (`1..=63` printable ASCII).
+    NfcNdefUrl,
+    /// NFC NDEF Text payload (`1..=63` printable ASCII).
+    NfcNdefText,
 }
 
 impl KeyboardPurpose {
@@ -69,6 +73,8 @@ impl KeyboardPurpose {
             Self::WifiStaPass => "Wi-Fi STA Pass",
             Self::SubGhzHex => "Sub-GHz Hex Data",
             Self::SubGhzLabel => "Sub-GHz TX Label",
+            Self::NfcNdefUrl => "NDEF URL",
+            Self::NfcNdefText => "NDEF Text",
         }
     }
 
@@ -82,6 +88,8 @@ impl KeyboardPurpose {
             Self::WifiStaPass => 63,
             Self::SubGhzHex => 6,
             Self::SubGhzLabel => 12,
+            Self::NfcNdefUrl => 63,
+            Self::NfcNdefText => 63,
         }
     }
 
@@ -312,6 +320,10 @@ impl QwertyState {
                 let b = s.as_bytes();
                 !b.is_empty() && b.len() <= 12 && b.iter().all(|&c| (0x20..=0x7E).contains(&c))
             }
+            KeyboardPurpose::NfcNdefUrl | KeyboardPurpose::NfcNdefText => {
+                let b = s.as_bytes();
+                !b.is_empty() && b.len() <= 63 && b.iter().all(|&c| (0x20..=0x7E).contains(&c))
+            }
         };
 
         if valid {
@@ -325,6 +337,8 @@ impl QwertyState {
                 KeyboardPurpose::WifiStaPass => "Empty (open) or 8-63",
                 KeyboardPurpose::SubGhzHex => "Need 1-6 hex digits",
                 KeyboardPurpose::SubGhzLabel => "Need 1-12 chars",
+                KeyboardPurpose::NfcNdefUrl => "Need 1-63 char URL",
+                KeyboardPurpose::NfcNdefText => "Need 1-63 char text",
             };
             QwertyOutcome::Editing
         }

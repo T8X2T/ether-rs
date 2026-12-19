@@ -103,6 +103,7 @@ pub enum NfcCommand {
     StartEmv,
     StartSrix,
     StartWrite,
+    StartWriteNdef,
     StartEmulate,
     StopPoll,
     PowerDown,

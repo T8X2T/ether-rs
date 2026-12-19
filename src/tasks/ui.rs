@@ -13,6 +13,7 @@ use crate::{
     modules::{
         audio::rtttl::BUILTIN_RTTTLS,
         ir::protocols::TVBGONE_CODES,
+        nfc::ndef::{MAX_NDEF_WRITE_BYTES, encode_ndef_text, encode_ndef_uri},
         script::api::ScriptInput,
         usb::ducky::{
             CONSUMER_MUTE, CONSUMER_NEXT_TRACK, CONSUMER_PLAY_PAUSE, CONSUMER_PREV_TRACK,
@@ -44,7 +45,7 @@ use crate::{
         },
         staging::{
             DEVICE_CONFIG_STAGING, DIR_PAGE_STAGING, FILE_PREVIEW_STAGING, FILE_VIEWER_STAGING,
-            SCRIPT_CANVAS_STAGING,
+            NFC_NDEF_TX_STAGING, SCRIPT_CANVAS_STAGING,
         },
     },
     ui::{
@@ -223,6 +224,33 @@ async fn handle_qwerty_submit(purpose: KeyboardPurpose, dash: &mut DashboardStat
                 let _ = dash.custom_tx_label.push(ch);
             }
             dash.close_qwerty();
+        }
+        KeyboardPurpose::NfcNdefUrl | KeyboardPurpose::NfcNdefText => {
+            let mut raw = [0u8; MAX_NDEF_WRITE_BYTES];
+            let encoded = if purpose == KeyboardPurpose::NfcNdefUrl {
+                encode_ndef_uri(dash.qwerty.buf.as_str(), &mut raw)
+            } else {
+                encode_ndef_text(dash.qwerty.buf.as_str(), &mut raw)
+            };
+            dash.close_qwerty();
+            if let Ok(len) = encoded {
+                {
+                    let mut slot = NFC_NDEF_TX_STAGING.lock().await;
+                    slot.clear();
+                    let _ = slot.extend_from_slice(&raw[..len]);
+                }
+                dash.active_view = ActiveView::NfcLive;
+                dash.active_title = if purpose == KeyboardPurpose::NfcNdefUrl {
+                    "Tap NTAG: Write URL"
+                } else {
+                    "Tap NTAG: Write Text"
+                };
+                dash.dirty_status = true;
+                dash.dirty_body = true;
+                let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
+                let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
+                let _ = NFC_COMMANDS.try_send(NfcCommand::StartWriteNdef);
+            }
         }
     }
 }

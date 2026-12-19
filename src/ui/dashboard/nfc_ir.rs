@@ -443,13 +443,30 @@ impl DashboardState {
                     let _ = Text::new(&line, layout.point(6, y), style).draw(display);
                 }
             } else if !dump.pages.is_empty() {
+                let is_srix = dump.device_type == NfcDeviceType::Srix4k;
+                let is_amiibo = dump.amiibo_info().is_some();
+                let ndef_opt = if !is_srix {
+                    crate::modules::nfc::ndef::parse_ndef_from_ntag_pages(dump.pages.as_slice())
+                        .ok()
+                } else {
+                    None
+                };
+                let (y_base, page_rows) = if let Some(ref ndef) = ndef_opt {
+                    let mut nline: String<52> = String::new();
+                    let _ = write!(nline, "NDEF {}: ", ndef.kind.short_label());
+                    for ch in ndef.payload.as_str().chars().take(40) {
+                        let _ = nline.push(ch);
+                    }
+                    let _ = Text::new(&nline, layout.point(6, 58), text_chg).draw(display);
+                    (73i32, visible_rows.saturating_sub(1).max(1))
+                } else {
+                    (60i32, visible_rows)
+                };
                 let total_rows = dump.pages.len();
                 let start = self
                     .nfc_inspect_offset
-                    .min(total_rows.saturating_sub(visible_rows));
-                let is_srix = dump.device_type == NfcDeviceType::Srix4k;
-                let is_amiibo = dump.amiibo_info().is_some();
-                for i in 0..visible_rows {
+                    .min(total_rows.saturating_sub(page_rows));
+                for i in 0..page_rows {
                     let pg_i = start + i;
                     if pg_i >= total_rows {
                         break;
@@ -487,7 +504,7 @@ impl DashboardState {
                         }
                     };
                     let _ = line.push_str(note);
-                    let y = 60 + (i as i32) * 15;
+                    let y = y_base + (i as i32) * 15;
                     let protected = !crate::modules::nfc::protocols::is_writable_ntag_page(
                         dump.device_type,
                         pg_i as u8,

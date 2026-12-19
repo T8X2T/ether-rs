@@ -277,6 +277,24 @@ impl DashboardState {
                 self.dirty_body = true;
                 Some(entry.action)
             }
+            MenuAction::NfcWriteNdefUrl => {
+                self.open_qwerty(
+                    KeyboardPurpose::NfcNdefUrl,
+                    "https://",
+                    ActiveView::Menu,
+                    self.nav.current.title(),
+                );
+                Some(entry.action)
+            }
+            MenuAction::NfcWriteNdefText => {
+                self.open_qwerty(
+                    KeyboardPurpose::NfcNdefText,
+                    "",
+                    ActiveView::Menu,
+                    self.nav.current.title(),
+                );
+                Some(entry.action)
+            }
             MenuAction::NfcSaved => {
                 self.enter_file_browser(
                     EtherFolder::Nfc,

@@ -10,7 +10,7 @@ use crate::{
     boards::api::strip_buffer_bytes,
     modules::{
         ir::types::MAX_IR_TIMINGS,
-        nfc::protocols::NfcDump,
+        nfc::{ndef::MAX_NDEF_WRITE_BYTES, protocols::NfcDump},
         rf::protocols::MAX_PULSE_TIMINGS,
         script::{
             api::{ScriptCanvas, ScriptSourceBuf},
@@ -282,6 +282,8 @@ pub static IR_RAW_STAGING: Mutex<CriticalSectionRawMutex, Vec<i32, MAX_IR_TIMING
     Mutex::new(Vec::new());
 pub static NFC_SAVE_STAGING: NfcStagingSlot = NfcStagingSlot::new();
 pub static NFC_CUSTOM_KEYS: Mutex<CriticalSectionRawMutex, Vec<[u8; 6], MAX_CUSTOM_MIFARE_KEYS>> =
+    Mutex::new(Vec::new());
+pub static NFC_NDEF_TX_STAGING: Mutex<CriticalSectionRawMutex, Vec<u8, MAX_NDEF_WRITE_BYTES>> =
     Mutex::new(Vec::new());
 pub static WEBUI_SD_BUF: Mutex<CriticalSectionRawMutex, [u8; 512]> = Mutex::new([0u8; 512]);
 pub static WEBUI_DIR_STAGING: StagingSlot<DirPage> = StagingSlot::new();

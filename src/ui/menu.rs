@@ -54,6 +54,8 @@ pub enum MenuAction {
     NfcMifareDump,
     NfcEmvRead,
     NfcSrixRead,
+    NfcWriteNdefUrl,
+    NfcWriteNdefText,
     NfcSaved,
     WifiScanAps,
     WifiToggleHopMode,
@@ -199,7 +201,9 @@ pub fn build_menu(id: MenuId) -> OptionList<16> {
             list.push("Read Tag", MenuAction::NfcReadTag)
                 .push("MIFARE / NTAG Dump", MenuAction::NfcMifareDump)
                 .push("EMV Card Reader", MenuAction::NfcEmvRead)
-                .push("SRIX4K / ST25TB", MenuAction::NfcSrixRead);
+                .push("SRIX4K / ST25TB", MenuAction::NfcSrixRead)
+                .push("Write NDEF URL", MenuAction::NfcWriteNdefUrl)
+                .push("Write NDEF Text", MenuAction::NfcWriteNdefText);
             #[cfg(all(feature = "has-pn532", feature = "has-sd"))]
             list.push("Saved .nfc Files", MenuAction::NfcSaved);
         }
@@ -445,12 +449,14 @@ mod tests {
         assert_eq!(ir.as_slice()[4].action, MenuAction::IrSaved);
 
         let nfc = build_menu(MenuId::Nfc);
-        assert_eq!(nfc.as_slice().len(), 5);
+        assert_eq!(nfc.as_slice().len(), 7);
         assert_eq!(nfc.as_slice()[0].action, MenuAction::NfcReadTag);
         assert_eq!(nfc.as_slice()[1].action, MenuAction::NfcMifareDump);
         assert_eq!(nfc.as_slice()[2].action, MenuAction::NfcEmvRead);
         assert_eq!(nfc.as_slice()[3].action, MenuAction::NfcSrixRead);
-        assert_eq!(nfc.as_slice()[4].action, MenuAction::NfcSaved);
+        assert_eq!(nfc.as_slice()[4].action, MenuAction::NfcWriteNdefUrl);
+        assert_eq!(nfc.as_slice()[5].action, MenuAction::NfcWriteNdefText);
+        assert_eq!(nfc.as_slice()[6].action, MenuAction::NfcSaved);
 
         let wifi = build_menu(MenuId::Wifi);
         assert_eq!(wifi.as_slice().len(), 9);
