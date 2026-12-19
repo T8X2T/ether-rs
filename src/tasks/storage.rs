@@ -55,7 +55,16 @@ use crate::{
     },
 };
 #[cfg(feature = "has-gps")]
-use crate::{modules::ext::gps::format_gps_tag_comment, sys::staging::GPS_FIX_STAGING};
+use crate::{
+    modules::ext::{
+        gps::format_gps_tag_comment,
+        wigle::{
+            WIGLE_HEADER, WIGLE_SEEN_CAPACITY, WigleSeenSet, format_wigle_ble_row,
+            format_wigle_filename, format_wigle_wifi_row,
+        },
+    },
+    sys::staging::GPS_FIX_STAGING,
+};
 use core::fmt::Write as _;
 use core::sync::atomic::Ordering;
 use embassy_futures::{
@@ -103,6 +112,113 @@ impl CopyMoveScratch {
 static COPY_MOVE_SCRATCH_PTR: Mutex<CriticalSectionRawMutex, Option<&'static mut CopyMoveScratch>> =
     Mutex::new(None);
 static COPY_MOVE_SCRATCH_CELL: StaticCell<CopyMoveScratch> = StaticCell::new();
+
+#[cfg(feature = "has-gps")]
+struct WardriveSession {
+    seen: WigleSeenSet<WIGLE_SEEN_CAPACITY>,
+    buf: [u8; SD_CHUNK_BYTES],
+    buf_len: usize,
+    filename: String<16>,
+    active: bool,
+    wifi_logged: u32,
+    ble_logged: u32,
+    rows_written: u32,
+    pending_rows: u32,
+}
+
+#[cfg(feature = "has-gps")]
+impl WardriveSession {
+    const fn new() -> Self {
+        Self {
+            seen: WigleSeenSet::new(),
+            buf: [0u8; SD_CHUNK_BYTES],
+            buf_len: 0,
+            filename: String::new(),
+            active: false,
+            wifi_logged: 0,
+            ble_logged: 0,
+            rows_written: 0,
+            pending_rows: 0,
+        }
+    }
+
+    fn reset(&mut self, filename: String<16>) {
+        self.seen.clear();
+        self.buf_len = 0;
+        self.filename = filename;
+        self.active = true;
+        self.wifi_logged = 0;
+        self.ble_logged = 0;
+        self.rows_written = 0;
+        self.pending_rows = 0;
+    }
+
+    fn emit_status(&self) {
+        let _ = APP_EVENTS.try_send(AppEvent::WardriveStatus {
+            active: self.active,
+            wifi_logged: self.wifi_logged,
+            ble_logged: self.ble_logged,
+            rows_written: self.rows_written,
+            filename: self.filename.clone(),
+        });
+    }
+}
+
+#[cfg(feature = "has-gps")]
+static WARDRIVE_SESSION_CELL: StaticCell<WardriveSession> = StaticCell::new();
+
+#[cfg(feature = "has-gps")]
+async fn wardrive_flush_buf(
+    storage: &mut StorageManager,
+    spi_bus: SdSpiBus,
+    session: &mut WardriveSession,
+) -> bool {
+    if session.buf_len == 0 || session.filename.is_empty() {
+        return true;
+    }
+    let data = &session.buf[..session.buf_len];
+    let fname = session.filename.as_str();
+    let res = sd_step(spi_bus, spi_bus.profile.data_khz, || {
+        storage.write_file_chunk_at_path("/ether/gps", fname, data, false)
+    })
+    .await;
+    match res {
+        Ok(()) => {
+            session.rows_written = session.rows_written.saturating_add(session.pending_rows);
+            session.pending_rows = 0;
+            session.buf_len = 0;
+            true
+        }
+        Err(ref e) => {
+            if is_sd_device_error(e) {
+                mark_sd_unmounted(storage).await;
+            }
+            false
+        }
+    }
+}
+
+#[cfg(feature = "has-gps")]
+async fn wardrive_append_row(
+    storage: &mut StorageManager,
+    spi_bus: SdSpiBus,
+    session: &mut WardriveSession,
+    row: &str,
+) -> bool {
+    let bytes = row.as_bytes();
+    if bytes.is_empty() || bytes.len() > SD_CHUNK_BYTES {
+        return false;
+    }
+    if session.buf_len + bytes.len() > SD_CHUNK_BYTES
+        && !wardrive_flush_buf(storage, spi_bus, session).await
+    {
+        return false;
+    }
+    session.buf[session.buf_len..session.buf_len + bytes.len()].copy_from_slice(bytes);
+    session.buf_len += bytes.len();
+    session.pending_rows = session.pending_rows.saturating_add(1);
+    true
+}
 
 /// Executes a single bounded SD operation under `SPI_TRANSACTION_GATE`, then releases
 /// the bus and yields cooperatively to other Thread-Mode tasks.
@@ -1091,6 +1207,8 @@ pub async fn storage_task(dev: SdCardDevice) {
         profile: dev.spi_profile,
     };
     let mut storage = StorageManager::new(dev);
+    #[cfg(feature = "has-gps")]
+    let wardrive = WARDRIVE_SESSION_CELL.init(WardriveSession::new());
     let mut sub_seq: Option<u16> = None;
     let mut ir_seq: Option<u16> = None;
     let mut nfc_seq: Option<u16> = None;
@@ -1167,6 +1285,11 @@ pub async fn storage_task(dev: SdCardDevice) {
         }
         match cmd {
             StorageCommand::Quiesce { generation } => {
+                #[cfg(feature = "has-gps")]
+                if wardrive.active {
+                    let _ = wardrive_flush_buf(&mut storage, spi_bus, wardrive).await;
+                    wardrive.active = false;
+                }
                 while let Ok(req) = MSC_SD_REQ.try_receive() {
                     handle_msc_sd_req(&mut storage, spi_bus, req).await;
                 }
@@ -1953,6 +2076,93 @@ pub async fn storage_task(dev: SdCardDevice) {
                         storage.save_config(&cfg)
                     })
                     .await;
+                }
+            }
+            StorageCommand::WardriveStart => {
+                #[cfg(feature = "has-gps")]
+                {
+                    let seq_res = sd_step(spi_bus, spi_bus.profile.data_khz, || {
+                        storage.ensure_gps_dir_and_next_seq()
+                    })
+                    .await;
+                    match seq_res {
+                        Ok(seq) => {
+                            let fname = format_wigle_filename(seq);
+                            let hdr_res = sd_step(spi_bus, spi_bus.profile.data_khz, || {
+                                storage.write_file_chunk_at_path(
+                                    "/ether/gps",
+                                    fname.as_str(),
+                                    WIGLE_HEADER.as_bytes(),
+                                    true,
+                                )
+                            })
+                            .await;
+                            if hdr_res.is_ok() {
+                                wardrive.reset(fname);
+                                wardrive.emit_status();
+                                let _ = APP_EVENTS.try_send(AppEvent::SavedFile("WIGLE LOG START"));
+                            } else {
+                                wardrive.active = false;
+                                wardrive.emit_status();
+                                let _ = APP_EVENTS.try_send(AppEvent::SavedFile("WIGLE SD ERR"));
+                            }
+                        }
+                        Err(ref e) => {
+                            if is_sd_device_error(e) {
+                                mark_sd_unmounted(&mut storage).await;
+                            }
+                            wardrive.active = false;
+                            wardrive.emit_status();
+                            let _ = APP_EVENTS.try_send(AppEvent::SavedFile("NO SD FOR WIGLE"));
+                        }
+                    }
+                }
+            }
+            StorageCommand::WardriveLogWifi(ap) => {
+                #[cfg(feature = "has-gps")]
+                if wardrive.active {
+                    let fix = *GPS_FIX_STAGING.lock().await;
+                    if fix.valid && wardrive.seen.insert(ap.bssid) {
+                        let mut row: String<256> = String::new();
+                        format_wigle_wifi_row(&ap, &fix, &mut row);
+                        if wardrive_append_row(&mut storage, spi_bus, wardrive, row.as_str()).await
+                        {
+                            wardrive.wifi_logged = wardrive.wifi_logged.saturating_add(1);
+                            wardrive.emit_status();
+                        }
+                    }
+                }
+                #[cfg(not(feature = "has-gps"))]
+                let _ = ap;
+            }
+            StorageCommand::WardriveLogBle(dev) => {
+                #[cfg(feature = "has-gps")]
+                if wardrive.active {
+                    let fix = *GPS_FIX_STAGING.lock().await;
+                    if fix.valid && wardrive.seen.insert(dev.mac) {
+                        let mut row: String<256> = String::new();
+                        format_wigle_ble_row(&dev, &fix, &mut row);
+                        if wardrive_append_row(&mut storage, spi_bus, wardrive, row.as_str()).await
+                        {
+                            wardrive.ble_logged = wardrive.ble_logged.saturating_add(1);
+                            wardrive.emit_status();
+                        }
+                    }
+                }
+                #[cfg(not(feature = "has-gps"))]
+                let _ = dev;
+            }
+            StorageCommand::WardriveStop => {
+                #[cfg(feature = "has-gps")]
+                if wardrive.active {
+                    let ok = wardrive_flush_buf(&mut storage, spi_bus, wardrive).await;
+                    wardrive.active = false;
+                    wardrive.emit_status();
+                    let _ = APP_EVENTS.try_send(AppEvent::SavedFile(if ok {
+                        "WIGLE CSV SAVED"
+                    } else {
+                        "WIGLE SAVE ERR"
+                    }));
                 }
             }
         }

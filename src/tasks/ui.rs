@@ -1002,6 +1002,20 @@ async fn handle_input_event(
                                     hop_all: dash.wifi_hop_all,
                                 });
                             }
+                            MenuAction::WifiWardriving => {
+                                let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
+                                let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
+                                let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
+                                let _ = EXT_COMMANDS.try_send(ExtCommand::StartGps {
+                                    baud: dash.gps_baud,
+                                });
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::StartScan {
+                                    hop_all: true,
+                                });
+                                #[cfg(feature = "has-ble")]
+                                let _ = BLE_COMMANDS.try_send(BleCommand::StartScan);
+                                let _ = STORAGE_COMMANDS.try_send(StorageCommand::WardriveStart);
+                            }
                             MenuAction::WifiDeauthSelected => {
                                 if let Some((bssid, channel)) = dash.selected_wifi_ap() {
                                     let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
@@ -1370,6 +1384,14 @@ async fn handle_input_event(
                 ActiveView::WifiWebUi => {
                     let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
                 }
+                ActiveView::Wardriving => {
+                    let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
+                    #[cfg(feature = "has-ble")]
+                    let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
+                    let _ = EXT_COMMANDS.try_send(ExtCommand::Stop);
+                    let _ = STORAGE_COMMANDS.try_send(StorageCommand::WardriveStop);
+                    dash.wardrive_active = false;
+                }
                 ActiveView::FilePreview => {
                     if matches_ext(dash.file_preview.name.as_str(), "NFC") {
                         let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
@@ -1710,6 +1732,9 @@ async fn handle_app_event(
             }
         }
         AppEvent::WifiAp(ap) => {
+            if dash.active_view == ActiveView::Wardriving {
+                let _ = STORAGE_COMMANDS.try_send(StorageCommand::WardriveLogWifi(ap.clone()));
+            }
             dash.wifi_aps.upsert(ap);
             dash.wifi_aps.sort_by_rssi();
             if matches!(
@@ -1732,6 +1757,9 @@ async fn handle_app_event(
             }
         }
         AppEvent::BleDevice(dev) => {
+            if dash.active_view == ActiveView::Wardriving {
+                let _ = STORAGE_COMMANDS.try_send(StorageCommand::WardriveLogBle(dev.clone()));
+            }
             dash.ble_devices.upsert(dev);
             dash.ble_devices.sort_by_rssi();
             if matches!(
@@ -1792,7 +1820,23 @@ async fn handle_app_event(
         AppEvent::GpsUpdate { logging, points } => {
             dash.gps_logging = logging;
             dash.gps_points = points;
-            if dash.active_view == ActiveView::ExtGps {
+            if matches!(dash.active_view, ActiveView::ExtGps | ActiveView::Wardriving) {
+                dash.dirty_body = true;
+            }
+        }
+        AppEvent::WardriveStatus {
+            active,
+            wifi_logged,
+            ble_logged,
+            rows_written,
+            filename,
+        } => {
+            dash.wardrive_active = active;
+            dash.wardrive_wifi_logged = wifi_logged;
+            dash.wardrive_ble_logged = ble_logged;
+            dash.wardrive_rows_written = rows_written;
+            dash.wardrive_filename = filename;
+            if dash.active_view == ActiveView::Wardriving {
                 dash.dirty_body = true;
             }
         }

@@ -119,6 +119,7 @@ pub enum ActiveView {
     WifiDetail,
     WifiAttack,
     WifiWebUi,
+    Wardriving,
     BleLive { advert_mode: bool },
     BleDetail,
     UsbDucky,
@@ -389,6 +390,11 @@ pub struct DashboardState {
     pub gps_baud: GpsBaud,
     pub gps_logging: bool,
     pub gps_points: u32,
+    pub wardrive_active: bool,
+    pub wardrive_wifi_logged: u32,
+    pub wardrive_ble_logged: u32,
+    pub wardrive_rows_written: u32,
+    pub wardrive_filename: String<16>,
     pub ir_signal_selected: usize,
     pub analyzer_rssi: [i16; 7],
     pub analyzer_peak_idx: usize,
@@ -596,6 +602,11 @@ impl DashboardState {
             gps_baud: GpsBaud::B9600,
             gps_logging: false,
             gps_points: 0,
+            wardrive_active: false,
+            wardrive_wifi_logged: 0,
+            wardrive_ble_logged: 0,
+            wardrive_rows_written: 0,
+            wardrive_filename: String::new(),
             ir_signal_selected: 0,
             analyzer_rssi: [-120; 7],
             analyzer_peak_idx: 4,
@@ -728,6 +739,7 @@ impl DashboardState {
                 ActiveView::Nrf24Scanner
                     | ActiveView::Nrf24Sniffer
                     | ActiveView::ExtGps
+                    | ActiveView::Wardriving
                     | ActiveView::ExtSensors
                     | ActiveView::ScriptRunner
             ) {
@@ -795,6 +807,7 @@ impl DashboardState {
             ActiveView::Nrf24Scanner
             | ActiveView::Nrf24Sniffer
             | ActiveView::ExtGps
+            | ActiveView::Wardriving
             | ActiveView::ExtSensors
             | ActiveView::ScriptRunner => {}
         }
@@ -811,6 +824,8 @@ impl DashboardState {
             ActiveView::Nrf24Sniffer => self.draw_nrf24_sniffer(display, layout, &p).await,
             #[cfg(feature = "has-gps")]
             ActiveView::ExtGps => self.draw_ext_gps(display, layout, &p).await,
+            #[cfg(feature = "has-gps")]
+            ActiveView::Wardriving => self.draw_wardriving(display, layout, &p).await,
             #[cfg(feature = "has-grove-sensors")]
             ActiveView::ExtSensors => self.draw_ext_sensors(display, layout, &p).await,
             ActiveView::ScriptRunner => self.draw_script_runner(display, layout, &p).await,

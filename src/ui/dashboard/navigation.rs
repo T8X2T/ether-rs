@@ -338,6 +338,18 @@ impl DashboardState {
                 self.open_wifi_attack(WifiOpMode::PcapCapture, [0; 6], 0);
                 Some(entry.action)
             }
+            MenuAction::WifiWardriving => {
+                self.wardrive_active = false;
+                self.wardrive_wifi_logged = 0;
+                self.wardrive_ble_logged = 0;
+                self.wardrive_rows_written = 0;
+                self.wardrive_filename.clear();
+                self.active_view = ActiveView::Wardriving;
+                self.active_title = "Wardriving (WiGLE)";
+                self.dirty_status = true;
+                self.dirty_body = true;
+                Some(entry.action)
+            }
             MenuAction::WifiDeauthSelected => {
                 if let Some((bssid, channel)) = self.selected_wifi_ap() {
                     self.open_wifi_attack(WifiOpMode::Deauth, bssid, channel);

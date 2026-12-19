@@ -687,6 +687,60 @@ impl DashboardState {
         .draw(display);
     }
 
+    #[cfg(all(target_arch = "xtensa", feature = "has-gps"))]
+    pub(super) async fn draw_wardriving(
+        &self,
+        display: &mut impl DisplayPort,
+        layout: &Layout,
+        p: &DrawPalette,
+    ) {
+        let (text_pri, text_sec, text_warn, text_chg) =
+            (p.text_pri, p.text_sec, p.text_warn, p.text_chg);
+        let fix = *crate::sys::staging::GPS_FIX_STAGING.lock().await;
+        let mut l1: String<52> = String::new();
+        let mut l2: String<52> = String::new();
+        let mut l3: String<52> = String::new();
+        let mut l4: String<52> = String::new();
+        let _ = write!(
+            l1,
+            "GPS: {}   Sats: {}   Log: {}",
+            if fix.valid { "FIX" } else { "NO FIX" },
+            fix.sats,
+            if self.wardrive_active { "REC" } else { "WAIT" }
+        );
+        let _ = write!(l2, "Lat: {:.5}   Lon: {:.5}", fix.lat_deg, fix.lon_deg);
+        #[cfg(feature = "has-ble")]
+        let _ = write!(
+            l3,
+            "Wi-Fi: {}  BLE: {}  Rows: {}",
+            self.wardrive_wifi_logged, self.wardrive_ble_logged, self.wardrive_rows_written
+        );
+        #[cfg(not(feature = "has-ble"))]
+        let _ = write!(
+            l3,
+            "Wi-Fi: {}  Rows: {}",
+            self.wardrive_wifi_logged, self.wardrive_rows_written
+        );
+        if !self.wardrive_filename.is_empty() {
+            let _ = write!(l4, "File: /ether/gps/{}", self.wardrive_filename.as_str());
+        } else if self.sd_mounted {
+            let _ = l4.push_str("File: opening WiGLE CSV...");
+        } else {
+            let _ = l4.push_str("File: NO SD CARD");
+        }
+        let st1 = if fix.valid { text_pri } else { text_warn };
+        let _ = Text::new(&l1, layout.point(8, 42), st1).draw(display);
+        let _ = Text::new(&l2, layout.point(8, 66), text_sec).draw(display);
+        let _ = Text::new(&l3, layout.point(8, 90), text_chg).draw(display);
+        let _ = Text::new(&l4, layout.point(8, 116), text_sec).draw(display);
+        let _ = Text::new(
+            "[BACK: Stop & Save]",
+            layout.footer_point(8, 0),
+            text_sec,
+        )
+        .draw(display);
+    }
+
     #[cfg(all(target_arch = "xtensa", feature = "has-grove-sensors"))]
     pub(super) async fn draw_ext_sensors(
         &self,

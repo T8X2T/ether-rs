@@ -409,6 +409,10 @@ pub enum StorageCommand {
         page: usize,
     },
     SaveConfig,
+    WardriveStart,
+    WardriveLogWifi(WifiApRecord),
+    WardriveLogBle(BleScanRecord),
+    WardriveStop,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -475,6 +479,13 @@ pub enum AppEvent {
     GpsUpdate {
         logging: bool,
         points: u32,
+    },
+    WardriveStatus {
+        active: bool,
+        wifi_logged: u32,
+        ble_logged: u32,
+        rows_written: u32,
+        filename: String<16>,
     },
     ExtSensorsReady,
     ScriptUpdated,
