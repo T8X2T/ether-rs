@@ -142,6 +142,7 @@ pub enum WifiCommand {
         hop_all: bool,
     },
     StartMonitor,
+    StartProbeSniffer,
     StartEvilPortal,
     Stop,
 }
@@ -467,6 +468,7 @@ pub enum AppEvent {
     },
     WifiAp(WifiApRecord),
     WifiMonitorUpdated,
+    WifiProbesUpdated,
     WifiOpError(&'static str),
     WebUiStatus {
         running: bool,

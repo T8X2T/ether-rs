@@ -8,12 +8,12 @@ use crate::{
         dhcp::run_dhcp_server,
         dns::run_dns_server,
         net::{WIFI_NET_RESOURCES, WifiMode, WifiNetSession},
-        monitor, pcap,
+        monitor, pcap, probe,
         scan::{WIFI_ALL_CHANNELS, WIFI_PRIORITY_CHANNELS},
         portal,
         webui::{WEBUI_CHANNEL, load_ap_config_from_sd, run_webui_server},
     },
-    modules::wifi_sniffer::{WIFI_SNIFFER_QUEUE, WifiScanner},
+    modules::wifi_sniffer::{WIFI_PROBE_QUEUE, WIFI_SNIFFER_QUEUE, WifiScanner},
     sys::bus::{
         APP_EVENTS, AppEvent, LED_COMMANDS, LedCommand, WIFI_COMMANDS, WIFI_PCAP_ACTIVE_CHANNEL,
         WIFI_PCAP_BEACON_COUNT, WIFI_PCAP_EAPOL_COUNT, WIFI_TX_BEACON_COUNT, WIFI_TX_DEAUTH_COUNT,
@@ -614,6 +614,73 @@ pub async fn wifi_task(
                         monitor::set_active(false);
                         println!("[wifi] monitor start error: {:?}", e);
                         let _ = APP_EVENTS.try_send(AppEvent::WifiOpError("MON INIT ERR"));
+                    }
+                }
+            }
+            WifiCommand::StartProbeSniffer => {
+                while WIFI_SNIFFER_QUEUE.try_receive().is_ok() {}
+                while WIFI_PROBE_QUEUE.try_receive().is_ok() {}
+                {
+                    let mut tbl = crate::sys::staging::WIFI_PROBE_STAGING.lock().await;
+                    tbl.clear();
+                    tbl.active_channel = 1;
+                }
+                probe::set_active(true);
+                match WifiScanner::start(wifi_ctrl, wifi.reborrow()).await {
+                    Ok(mut scanner) => {
+                        _active_mode = WifiMode::Sniffer;
+                        #[cfg(feature = "has-led")]
+                        let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
+                            r: 0,
+                            g: 160,
+                            b: 255,
+                        }));
+                        let mut ch_idx: usize = 0;
+                        'probe: loop {
+                            let ch = WIFI_ALL_CHANNELS[ch_idx % WIFI_ALL_CHANNELS.len()];
+                            ch_idx = ch_idx.wrapping_add(1);
+                            match select(scanner.dwell_channel_ms(ch, 150), WIFI_COMMANDS.receive())
+                                .await
+                            {
+                                Either::First(()) => {
+                                    while WIFI_SNIFFER_QUEUE.try_receive().is_ok() {}
+                                    let mut changed = false;
+                                    {
+                                        let mut tbl =
+                                            crate::sys::staging::WIFI_PROBE_STAGING.lock().await;
+                                        if tbl.active_channel != ch {
+                                            tbl.active_channel = ch;
+                                            changed = true;
+                                        }
+                                        while let Ok(hit) = WIFI_PROBE_QUEUE.try_receive() {
+                                            let _ = tbl.upsert(&hit);
+                                            changed = true;
+                                        }
+                                    }
+                                    if changed {
+                                        let _ = APP_EVENTS.try_send(AppEvent::WifiProbesUpdated);
+                                    }
+                                }
+                                Either::Second(next) => match next {
+                                    WifiCommand::Stop | WifiCommand::StopScan => break 'probe,
+                                    WifiCommand::StartProbeSniffer => {}
+                                    other => {
+                                        pending_cmd = Some(other);
+                                        break 'probe;
+                                    }
+                                },
+                            }
+                        }
+                        probe::set_active(false);
+                        scanner.stop().await;
+                        _active_mode = WifiMode::Idle;
+                        #[cfg(feature = "has-led")]
+                        let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
+                    }
+                    Err(e) => {
+                        probe::set_active(false);
+                        println!("[wifi] probe sniffer start error: {:?}", e);
+                        let _ = APP_EVENTS.try_send(AppEvent::WifiOpError("PROBE INIT ERR"));
                     }
                 }
             }

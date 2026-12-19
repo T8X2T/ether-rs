@@ -2,7 +2,7 @@
 
 Bare-metal (`no_std`) Rust multi-tool firmware for the **LilyGO T-Embed CC1101 Plus (ESP32-S3)** built on `esp-hal`, `embassy-executor`, and `embassy-usb`.
 
-> **Design goals:** deterministic dual-core ESP32-S3 execution (Core 0 real-time radio/RF/input + Core 1 UI/storage/script), hardware-offloaded peripherals (PCNT, TSENS, I2C0 filter/recovery, RMT glitch filter, GP-SPI2 timing compensation), zero-stack-overflow `.bss` staging for large buffers and GDMA transfers, Embassy task-arena discipline (`Arena<98304>`), and full host-side unit testability (`154` tests on `aarch64-apple-darwin` without hardware).
+> **Design goals:** deterministic dual-core ESP32-S3 execution (Core 0 real-time radio/RF/input + Core 1 UI/storage/script), hardware-offloaded peripherals (PIE 128-bit SIMD display fills, PCNT 4x encoder, TSENS, I2C0 filter/recovery, RMT glitch filter, GP-SPI2 timing compensation, TWAI® CAN), zero-stack-overflow `.bss` staging & Octal PSRAM burst buffers, Embassy task-arena discipline (`Arena<98304>`), and full host-side unit testability (`179` tests on `aarch64-apple-darwin` without hardware).
 
 See [`doc/ETHER_RS_ARCHITECTURE_AND_FEATURES.md`](doc/ETHER_RS_ARCHITECTURE_AND_FEATURES.md) for the complete programmatic architecture reference, symbol tables, and file inventory.
 
@@ -16,9 +16,9 @@ See [`doc/ETHER_RS_ARCHITECTURE_AND_FEATURES.md`](doc/ETHER_RS_ARCHITECTURE_AND_
 | **Secondary Target** | Minimal ESP32-S3 (`board-minimal-esp32s3`: USB, Wi-Fi, BLE) |
 | **SoC / Toolchain** | Dual-Core ESP32-S3 (`xtensa-esp32s3-none-elf`), Rust Edition 2024, Octal PSRAM (8 MiB), On-Chip `SENS` TSENS |
 | **Core Runtime** | `esp-hal 1.0.0-rc.0`, `embassy-executor 0.7.0` (`task-arena-size-98304`), `esp-hal-embassy 0.9.1`, `esp-wifi 0.15.0`, `embassy-usb 0.4.0`, `embassy-net 0.7.1` |
-| **Display** | ST7789 320×170 RGB565 (`10`-line strip renderer, `40 MHz` SPI2 DMA, LEDC backlight) |
-| **Shared SPI2 Bus** | `SCK=GPIO11`, `MISO=GPIO10`, `MOSI=GPIO9` with GP-SPI2 `SPI_DIN_MODE` timing compensation (`>= 20 MHz`) — ST7789 (`CS=GPIO41`, `DC=GPIO16`, `RST/I2S_WS=GPIO40`, `BL=GPIO21`), SD (`CS=GPIO13`, 400 kHz init / 16 MHz Main Menu / adaptive `24→20→16 MHz` USB MSC), CC1101 (`CS=GPIO12`, 4 MHz), optional nRF24 (`CS=GPIO44`, `CE=GPIO43`, 4 MHz) |
-| **Shared I2C0 Bus** | `SDA=GPIO8`, `SCL=GPIO18` (`100 kHz`, HW glitch filter `7` APB ticks = `87.5 ns`, non-destructive 9-pulse idle SCL recovery) — PN532 (`0x24`, `IRQ=GPIO17`, `RST=GPIO45`), BQ25896 PMIC (`0x6B`), BQ27220 Fuel Gauge (`0x55`, 1300 mAh), optional Grove sensors (BME/BMP280, BH1750, INA219) |
+| **Display** | ST7789 320×170 RGB565 (`10`-line 16-byte aligned PIE 128-bit SIMD strip renderer, `40 MHz` SPI2 DMA, LEDC backlight) |
+| **Shared SPI2 Bus** | `SCK=GPIO11`, `MISO=GPIO10`, `MOSI=GPIO9` with GP-SPI2 `SPI_DIN_MODE` timing compensation (`>= 20 MHz`) — ST7789 (`CS=GPIO41`, `DC=GPIO16`, `RST/I2S_WS=GPIO40`, `BL=GPIO21`), SD (`CS=GPIO13`, 400 kHz init / adaptive `20→16 MHz` Main Menu / adaptive `24→20→16 MHz` USB MSC), CC1101 (`CS=GPIO12`, 4 MHz), optional nRF24 (`CS=GPIO44`, `CE=GPIO43`, 4 MHz) |
+| **Shared I2C0 Bus** | `SDA=GPIO8`, `SCL=GPIO18` (`100 kHz`, HW glitch filter `7` APB ticks = `87.5 ns`, non-destructive 9-pulse idle SCL recovery, built-in `0x08..=0x77` Bus Scanner) — PN532 (`0x24`, `IRQ=GPIO17`, `RST=GPIO45`), BQ25896 PMIC (`0x6B`), BQ27220 Fuel Gauge (`0x55`, 1300 mAh), optional Grove sensors (BME/BMP280, BH1750, INA219) |
 | **RF / IR / LED** | CC1101 (`GDO0=GPIO3` -> RMT CH6 2-block RX, `GDO2=GPIO38`, `SW1=GPIO47`, `SW0=GPIO48`), RMT IR (`TX=GPIO2`, `RX=GPIO1` -> RMT CH4 2-block RX, 80 MHz APB `3.187 µs` HW glitch filter, alt Grove `GPIO43`/`GPIO44`), 8× WS2812 RGB Ring (`GPIO14`, RMT CH0 4-block TX) |
 | **Audio / Input / Power** | I2S0 Speaker (`BCLK=GPIO46`, `WS/TFT_RST=GPIO40`, `DOUT=GPIO7`), PDM Mic (`CLK=GPIO39`, `DATA=GPIO42`), Rotary Encoder (`A=GPIO4`, `B=GPIO5` via HW PCNT Unit 0 4x quadrature + `10 µs` filter, `KEY=GPIO0`), Back Button (`GPIO6`), Power Hold (`GPIO15`) |
 | **USB** | Hardware `USB-Serial/JTAG` in Main Menu / CLI mode; full-speed `USB0` OTG (`D+=GPIO20`, `D-=GPIO19`) for Dedicated USB Mass Storage & BadUSB HID |
@@ -69,10 +69,10 @@ flowchart TB
 - **`src/modules/`** — Protocol and feature engines:
   - `usb/` — USB MSC BOT 1.0 + SCSI engine (`msc.rs`), USB HID / BadUSB (`hid.rs`, `ducky.rs`, `keymap.rs`).
   - `rf/` — CC1101 driver with single-lock `tune_and_rx_fast` (`cc1101.rs`), OOK/Sub-GHz decoders (`protocols.rs`), RMT CH6 2-block Sub-GHz RX with HW glitch filter (`rmt_subghz.rs`), PSRAM waterfall (`waterfall.rs`).
-  - `nfc/` — PN532 I2C driver with cooperative dump cancellation (`pn532.rs`), MIFARE/NTAG/SRIX4K structures (`protocols.rs`), EMV APDU/TLV parser (`emv.rs`).
+  - `nfc/` — PN532 I2C driver with cooperative dump cancellation (`pn532.rs`), MIFARE/NTAG/SRIX4K structures (`protocols.rs`), EMV APDU/TLV parser (`emv.rs`), NTAG21x NDEF reader/writer (`ndef.rs`).
   - `ir/` — RMT CH4 2-block IR transceiver with HW glitch filter (`rmt_ir.rs`), protocol encoders/decoders (`protocols.rs`), TV-B-Gone & universal sweeps (`universal.rs`).
-  - `wifi/` — Scan, raw TX/deauth/beacon/PCAP, DHCP (`dhcp.rs`), DNS (`dns.rs`), WebUI (`webui.rs`), Evil Portal (`portal.rs`).
-  - `ble/`, `nrf24/`, `ext/` (GPS + Grove sensors), `audio/` (WAV/RTTTL/PDM mic), `script/` (VM/lexer/API), and `cli.rs` (serial command parser).
+  - `wifi/` — Scan, raw TX/deauth/beacon, 256-slot PSRAM PCAP (`pcap.rs`), 2.4 GHz Channel/Jam Monitor (`monitor.rs`), Passive Probe Request Sniffer (`probe.rs`), DHCP (`dhcp.rs`), DNS (`dns.rs`), WebUI (`webui.rs`), Evil Portal (`portal.rs`).
+  - `ble/`, `nrf24/`, `ext/` (GPS NMEA, WiGLE CSV v1.4 wardriving `wigle.rs`, Grove sensors, I2C0 Bus Scanner `i2c_scan.rs`, ESP32-S3 TWAI® CAN Bus `can.rs`), `audio/` (WAV, RTTTL, PDM mic, 64-pt Q15 FFT spectrum `fft.rs`), `script/` (VM/lexer/API), and `cli.rs` (serial command parser).
 - **`src/tasks/`** — 14 Embassy async tasks split across Core 0 (`input.rs`, `rf.rs`, `system.rs`, `nfc.rs`, `ir.rs`, `wifi.rs`, `ble.rs`, `usb.rs`, `audio.rs`, `ext.rs`, `cli.rs`) and Core 1 (`ui.rs`, `storage.rs`, `script.rs`).
 - **`src/ui/`** — Modular dashboard (`dashboard/` — 8 submodules: `mod.rs`, `navigation.rs`, `rf.rs`, `nfc_ir.rs`, `wifi_ble.rs`, `files.rs`, `system.rs`, `tests.rs`), responsive layout scaling (`layout.rs`), menu tree (`menu.rs`), on-screen QWERTY keyboard (`keyboard.rs`).
 - **`doc/`** — Full programmatic architecture and symbol reference ([`doc/ETHER_RS_ARCHITECTURE_AND_FEATURES.md`](doc/ETHER_RS_ARCHITECTURE_AND_FEATURES.md)).
@@ -103,18 +103,20 @@ flowchart TB
 
 ### ESP32-S3 Silicon-Level Optimizations
 - **Dual-Core Execution (`src/main.rs`):** Core 0 (`PRO_CPU`) runs Priority-2 `input_task` & `rf_task` plus all radio/peripheral tasks, while Core 1 (`APP_CPU`, `8 KiB` `.bss` stack) offloads `ui_task`, `storage_task`, and `script_task` with automatic Core 0 fallback and race-free deep-sleep quiescing.
+- **ESP32-S3 PIE 128-bit SIMD `StripCanvas` (`src/hal/display.rs`, `src/core/staging.rs`):** 16-byte aligned `.bss` `DISPLAY_STRIP_BUF` + inline Xtensa PIE assembly (`ee.movi.32.q`, `ee.vst.128.ip`) writing 8 RGB565 pixels per instruction across aligned spans for frame clears and solid fills.
 - **Hardware PCNT Rotary Encoder (`src/boards/t_embed_cc1101/mod.rs`, `src/hal/input.rs`):** PCNT Unit 0 decodes 4x quadrature edges in silicon with a `10 µs` (`800` APB ticks) hardware glitch filter; `PcntDetentTracker` handles full `i16` wraparound, velocity acceleration, stale partial-step flushing, and button-press lockout.
 - **On-Chip SoC Temperature Telemetry (`src/tasks/system.rs`, `src/core/bus_logic.rs`):** `SocTempSensor` reads `SENS.SAR_TSENS_CTRL` every 2 s with a cancel-safe RAII power-down/clock-gating guard (`TsensPowerGuard`), feeding the dashboard System Info / Battery views and CLI `status`.
 - **I2C0 Hardware Noise Filter & Idle SCL Recovery (`src/boards/t_embed_cc1101/mod.rs`, `src/hal/bus.rs`):** Enables `I2C_FILTER_CFG_REG` (`7` APB ticks ≈ `87.5 ns` on SCL/SDA) and attempts non-destructive 9-pulse hardware idle SCL recovery (`I2C_SCL_SP_CONF_REG`) before escalating to GPIO bit-bang + peripheral rebuild.
 - **RMT RX Hardware Glitch Filter & Multi-Block Capture (`src/modules/ir/rmt_ir.rs`, `src/modules/rf/rmt_subghz.rs`):** Enables the 80 MHz APB glitch filter (`255` ticks = `3.187 µs`) and compile-time verified disjoint 2-block RX RAM allocations (`CH4` blocks `4..6` for IR, `CH6` blocks `6..8` for Sub-GHz; `CH0` blocks `0..4` for borrowable TX).
-- **GP-SPI2 Input Timing Compensation (`src/hal/bus.rs`, `src/core/bus_logic.rs`):** Dynamically sets `SPI_DIN_MODE_REG` / `SPI_DIN_NUM_REG` + `SPI_CMD_REG.update` at `>= 20 MHz` (`40 MHz` ST7789, `24/20 MHz` USB MSC SD) and clears compensation below `20 MHz` (`16 MHz` SD, `4 MHz` CC1101/nRF24, `400 kHz` SD init).
+- **GP-SPI2 Input Timing Compensation & Adaptive SD Clocks (`src/hal/bus.rs`, `src/core/bus_logic.rs`):** Dynamically sets `SPI_DIN_MODE_REG` / `SPI_DIN_NUM_REG` + `SPI_CMD_REG.update` at `>= 20 MHz` (`40 MHz` ST7789, adaptive `24→20→16 MHz` USB MSC SD, adaptive `20→16 MHz` Main Menu SD) and clears compensation below `20 MHz` (`16 MHz` SD fallback, `4 MHz` CC1101/nRF24, `400 kHz` SD init).
+- **Octal PSRAM 256-Slot Wi-Fi PCAP Ring Buffer (`src/modules/wifi/pcap.rs`):** Dynamically allocates a 256-slot (`~84 KiB`) burst capture ring in Octal PSRAM while active (freeing ~8.1 KiB of internal DRAM `.bss`, with automatic 16-slot DRAM fallback when PSRAM is absent).
 
 ### Radio, Peripherals, UI & Power
 - **Sub-GHz RF (`src/tasks/rf.rs`, `src/modules/rf/cc1101.rs`):** CC1101 OOK/2-FSK/GFSK RX/TX, `.sub` capture save/replay, 57-frequency Analyzer, and PSRAM Spectrum Waterfall. Uses a single-lock `Cc1101::tune_and_rx_fast(freq_mhz)` (relying on `MCSM0=0x18` auto-calibration and a contiguous `FREQ2..FREQ0` burst write) and a 35 ms throttled RSSI sampler so Priority-2 RF polling never stutters ST7789/SD SPI2 transfers.
-- **Infrared & Grove Arbitration (`src/tasks/ir.rs`, `src/tasks/ext.rs`):** RMT IR RX/TX, TV-B-Gone, universal sweeps, and onboard/Grove pin switching (`GPIO43`/`GPIO44`) arbitrated via non-starving `GROVE_PINS_LOCK.try_lock()` and `IR_ALT_PINS_ACTIVE`. Grove I2C sensor polling (`run_sensors_monitor`) only locks `GROVE_PINS_LOCK` around non-blocking `sample_levels()`.
-- **NFC (`src/tasks/nfc.rs`, `src/modules/nfc/pn532.rs`):** PN532 ISO14443A (MIFARE Classic 1K/4K, NTAG213/215/216, Ultralight), EMV contactless APDU/TLV reader, ST25TB/SRIX4K read/write, and UID emulation. Cooperative cancellation between sector/page reads prevents mid-byte I2C0 cancellation and protects BQ27220 on the shared I2C0 bus.
-- **BLE & Wi-Fi (`src/tasks/ble.rs`, `src/tasks/wifi.rs`):** BLE scanner and beacon/advertiser (iBeacon, SwiftPair, Apple, FastPair, Samsung); Wi-Fi AP/STA, WebUI file manager, Evil Portal (concurrent runner/DHCP/DNS/HTTP), and raw TX/PCAP tools.
-- **UI, Audio, Scripting & Power:** Clipped `StripCanvas::fill_solid` + off-strip header skipping in `src/ui/dashboard/`; I2S WAV/RTTTL playback and PDM mic (`src/tasks/audio.rs`); BadUSB DuckyScript streaming (`src/tasks/storage.rs`, `src/modules/usb/ducky.rs`) and built-in script VM (`src/tasks/script.rs`); BQ25896/BQ27220 + SoC TSENS telemetry with watchdog-guarded I2C0 recovery (`src/tasks/system.rs`, `src/hal/power.rs`) and clean cross-core deep-sleep parking (`src/tasks/ui.rs`, `src/core/power_ctl.rs`).
+- **Infrared, TWAI® CAN, I2C0 Scanner & Grove Arbitration (`src/tasks/ir.rs`, `src/tasks/ext.rs`):** RMT IR RX/TX, TV-B-Gone, universal sweeps, and onboard/Grove pin switching (`GPIO43`/`GPIO44`) arbitrated via non-starving `GROVE_PINS_LOCK.try_lock()` and `IR_ALT_PINS_ACTIVE`. Includes ESP32-S3 hardware **TWAI® CAN 2.0B** sniffer & frame replay (`src/modules/ext/can.rs`, `125k`–`1M` bps, Listen-Only/Normal), **I2C0 Bus Scanner** (`src/modules/ext/i2c_scan.rs`, `0x08..=0x77` + known-chip lookup), GPS NMEA + GPX logging, and Grove I2C sensor polling.
+- **NFC (`src/tasks/nfc.rs`, `src/modules/nfc/`):** PN532 ISO14443A (MIFARE Classic 1K/4K, NTAG213/215/216, Ultralight), **NTAG21x NDEF Reader & Writer** (`ndef.rs` — URI/Text/MIME decoding in NFC Inspector + QWERTY URL/Text page-by-page writer), EMV contactless APDU/TLV reader, ST25TB/SRIX4K read/write, and UID emulation. Cooperative cancellation between sector/page reads protects BQ27220 on the shared I2C0 bus.
+- **BLE, Wi-Fi & Wardriving (`src/tasks/ble.rs`, `src/tasks/wifi.rs`, `src/modules/ext/wigle.rs`):** BLE scanner and beacon/advertiser (iBeacon, SwiftPair, Apple, FastPair, Samsung); Wi-Fi AP/STA, WebUI file manager, Evil Portal (concurrent runner/DHCP/DNS/HTTP), raw TX/256-slot PSRAM PCAP, **2.4 GHz Channel Utilization & Deauth/Jam Monitor** (`monitor.rs`), **Passive Wi-Fi Probe Request Sniffer** (`probe.rs`), and **Wi-Fi + BLE Wardriving** streaming standard **WiGLE CSV v1.4** to `/ether/gps/WIGLE###.CSV`.
+- **UI, Audio FFT, Scripting & Power:** PIE-accelerated `StripCanvas` + off-strip header skipping in `src/ui/dashboard/`; I2S WAV/RTTTL playback, PDM mic recorder, and live **PDM Microphone 64-pt Q15 Fixed-Point FFT Spectrum Analyzer** (`src/modules/audio/fft.rs`, input-only I2S0 RX with zero display mux contention); BadUSB DuckyScript streaming (`src/tasks/storage.rs`, `src/modules/usb/ducky.rs`) and built-in script VM (`src/tasks/script.rs`); BQ25896/BQ27220 + SoC TSENS telemetry with watchdog-guarded I2C0 recovery (`src/tasks/system.rs`, `src/hal/power.rs`) and clean cross-core deep-sleep parking (`src/tasks/ui.rs`, `src/core/power_ctl.rs`).
 
 ---
 
@@ -128,7 +130,7 @@ flowchart TB
 ### Commands
 
 ```bash
-# 1. Run all host unit tests (154 tests, no hardware required)
+# 1. Run all host unit tests (179 tests, no hardware required)
 cargo +stable test --target aarch64-apple-darwin
 
 # 2. Type-check / compile ESP32-S3 release firmware (default: board-t-embed-cc1101)
@@ -165,7 +167,7 @@ When booted into the Main Menu with Serial CLI enabled (`serial_cli_enabled = tr
 | Command | Action |
 | --- | --- |
 | `help` | Print command list |
-| `status` | Print device telemetry/status (`ether-rs OK cores=<1\|2> soc_temp=<XX.XC\|n/a>`) |
+| `status` | Print device telemetry/status (`ether-rs OK cores=<1\|2> soc_temp=<XX.XC\|n/a> sd_khz=<0\|16000\|20000>`) |
 | `wifi scan` | Start Wi-Fi AP scan |
 | `wifi portal` | Start Wi-Fi captive portal |
 | `wifi stop` | Stop active Wi-Fi task |

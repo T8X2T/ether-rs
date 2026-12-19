@@ -14,13 +14,13 @@
 | `(root)` | 1 | 17 | 0 | 0 |
 | `src/ (root)` | 1 | 441 | 0 | 0 |
 | `src/boards/` | 6 | 1,968 | 149 | 0 |
-| `src/core/` | 6 | 2,418 | 243 | 18 |
+| `src/core/` | 6 | 2,426 | 244 | 18 |
 | `src/hal/` | 7 | 1,658 | 83 | 11 |
 | `src/storage/` | 5 | 5,428 | 194 | 27 |
-| `src/modules/` | 54 | 20,494 | 851 | 103 |
-| `src/tasks/` | 15 | 10,662 | 36 | 0 |
-| `src/ui/` | 12 | 6,947 | 128 | 17 |
-| **Total** | **107** | **50,033** | **1,684** | **176** |
+| `src/modules/` | 55 | 20,788 | 869 | 106 |
+| `src/tasks/` | 15 | 10,750 | 36 | 0 |
+| `src/ui/` | 12 | 7,043 | 128 | 17 |
+| **Total** | **108** | **50,519** | **1,703** | **179** |
 
 ---
 
@@ -81,7 +81,7 @@ ether-rs/
     │   ├── rf/                    # CC1101 driver, OOK/Sub-GHz decoders, RMT CH6 RX, PSRAM waterfall
     │   ├── script/                # Zero-heap Bruce-compatible .js/.bjs lexer, VM, host API
     │   ├── usb/                   # USB MSC BOT 1.0 + SCSI, BadUSB HID, DuckyScript, keymaps
-    │   └── wifi/                  # Scan, sniffer, raw TX, attacks, DHCP, DNS, PSRAM PCAP, Ch/Jam Monitor (monitor.rs), Evil Portal, WebUI
+    │   └── wifi/                  # Scan, sniffer, raw TX, attacks, DHCP, DNS, PSRAM PCAP, Ch/Jam Monitor (monitor.rs), Probe Sniffer (probe.rs), Evil Portal, WebUI
     ├── tasks/                     # 14 Embassy async tasks (Core 0 Priority2, Core 0 Thread-Mode, Core 1)
     └── ui/                        # Responsive layout, menu tree, QWERTY keyboard, modular dashboard
         └── dashboard/             # 8 modular dashboard submodules (mod, navigation, rf, nfc_ir, wifi_ble, files, system, tests)
@@ -145,11 +145,11 @@ Houses all cross-core Embassy channels, signals, mutexes, lock-free telemetry (`
 
 | File | Lines | `pub` | Tests | Key `pub` Symbols (with Line Numbers) |
 | --- | ---: | ---: | ---: | --- |
-| `src/core/bus.rs` | 909 | 115 | 0 | `LedCommand` (L33), `RfCommand` (L44), `RfTelemetry` (L69), `IrCommand` (L87), `IrTelemetry` (L98), `NfcCommand` (L104), `WifiCommand` (L117), `WebUiSdRequest` (L150), `WebUiSdResponse` (L183), `TaggedWebUiSdRequest` (L192), `TaggedWebUiSdResponse` (L198), `DeviceTelemetrySnapshot` (L203), `new` (L214), `BleCommand` (L228), `UsbCommand` (L239), `MscSdRequest` (L253), *+99 more* |
+| `src/core/bus.rs` | 911 | 115 | 0 | `LedCommand` (L33), `RfCommand` (L44), `RfTelemetry` (L69), `IrCommand` (L87), `IrTelemetry` (L98), `NfcCommand` (L104), `WifiCommand` (L117), `WebUiSdRequest` (L150), `WebUiSdResponse` (L183), `TaggedWebUiSdRequest` (L192), `TaggedWebUiSdResponse` (L198), `DeviceTelemetrySnapshot` (L203), `new` (L214), `BleCommand` (L228), `UsbCommand` (L239), `MscSdRequest` (L253), *+99 more* |
 | `src/core/bus_logic.rs` | 809 | 49 | 13 | `bus_timeout_backoff_ms` (L5), `i2c_recovery_backoff_ticks` (L18), `match_rpc_response` (L32), `sd_rpc_allowed` (L44), `RmtBorrowState` (L50), `begin_request` (L58), `try_grant` (L63), `cancel_or_timeout` (L74), `release` (L81), `AudioDisplayMuxState` (L89), `new` (L96), `begin_speaker` (L103), `end_speaker` (L107), `can_render_display` (L112), `consume_display_reinit` (L116), `next_idle_stage` (L124), *+33 more* |
 | `src/core/mod.rs` | 8 | 5 | 0 | `bus` (L2), `bus_logic` (L3), `power_ctl` (L5), `staging` (L7), `usb_config` (L8) |
 | `src/core/power_ctl.rs` | 34 | 2 | 0 | `power_cut_immediate` (L13), `enter_deep_sleep_rtc` (L28) |
-| `src/core/staging.rs` | 346 | 55 | 0 | `DISPLAY_STRIP_BUF_BYTES` (L44), `StagingSlot` (L54), `StagingGuard` (L59), `new` (L84), `lock` (L91), `AlignedBytes` (L102), `init_zeroed_aligned_array` (L106), `init_zeroed_array` (L120), `init_zeroed_blocks` (L132), `NfcStagingSlot` (L146), `NfcStagingGuard` (L151), `as_ref` (L156), `as_mut` (L164), `is_none` (L172), `reset_in_place` (L176), `new` (L193), *+39 more* |
+| `src/core/staging.rs` | 352 | 56 | 0 | `DISPLAY_STRIP_BUF_BYTES` (L44), `StagingSlot` (L54), `StagingGuard` (L59), `new` (L84), `lock` (L91), `AlignedBytes` (L102), `init_zeroed_aligned_array` (L106), `init_zeroed_array` (L120), `init_zeroed_blocks` (L132), `NfcStagingSlot` (L146), `NfcStagingGuard` (L151), `as_ref` (L156), `as_mut` (L164), `is_none` (L172), `reset_in_place` (L176), `new` (L193), *+40 more* |
 | `src/core/usb_config.rs` | 312 | 17 | 5 | `USB_CONFIG_MAGIC` (L7), `USB_CONFIG_VERSION` (L8), `USB_CONFIG_BYTES` (L9), `SKIP_MSC_ONCE_MAGIC` (L10), `should_enter_dedicated_msc` (L17), `take_skip_msc_once_from_reg` (L22), `UsbConfig` (L32), `new` (L47), `to_bytes` (L64), `from_bytes` (L85), `set_skip_msc_once` (L124), `clear_skip_msc_once` (L133), `take_skip_msc_once_with_raw` (L142), `soft_disconnect_usb_otg` (L157), `restore_usb_serial_jtag_phy` (L166), `load_from_flash` (L183), *+1 more* |
 
 ---
@@ -222,14 +222,15 @@ Implements the pure-async continuous-CS GDMA SD SPI driver (`sd_spi.rs`), host-t
 | `src/modules/wifi/attacks.rs` | 330 | 14 | 2 | `DEAUTH_FRAME_LEN` (L15), `DEAUTH_REASON_UNSPECIFIED` (L16), `BEACON_FRAME_MAX_LEN` (L17), `BROADCAST_MAC` (L18), `BEACON_CHANNELS` (L19), `BeaconSpamMode` (L64), `ApTarget` (L73), `build_deauth_frame` (L98), `send_deauth_targeted` (L137), `send_deauth_broadcast` (L149), `send_deauth_cycle` (L162), `random_local_bssid` (L176), `build_beacon_frame` (L185), `run_beacon_spam` (L231) |
 | `src/modules/wifi/dhcp.rs` | 303 | 2 | 0 | `ACTIVE_DHCP_LEASES` (L42), `run_dhcp_server` (L257) |
 | `src/modules/wifi/dns.rs` | 264 | 2 | 3 | `build_dns_response` (L12), `run_dns_server` (L118) |
-| `src/modules/wifi/mod.rs` | 16 | 11 | 0 | `attacks` (L1), `dns` (L2), `dhcp` (L4), `net` (L6), `monitor` (L7), `pcap` (L8), `raw_tx` (L10), `scan` (L11), `sniffer` (L13), `webui` (L15), `portal` (L16) |
+| `src/modules/wifi/mod.rs` | 17 | 12 | 0 | `attacks` (L1), `dns` (L2), `dhcp` (L4), `net` (L6), `monitor` (L7), `pcap` (L8), `probe` (L9), `raw_tx` (L11), `scan` (L12), `sniffer` (L14), `webui` (L16), `portal` (L17) |
 | `src/modules/wifi/monitor.rs` | 244 | 14 | 3 | `WIFI_MONITOR_CHANNELS` (L8), `DEAUTH_ALERT_THRESHOLD_PER_SEC` (L11), `is_deauth_or_disassoc` (L16), `WifiMonitorSnapshot` (L28), `new` (L39), `reset` (L51), `record_dwell` (L57), `update_deauth_rate` (L77), `busiest_channel` (L90), `bar_height` (L103), `set_active` (L127), `is_active` (L141), `on_rx_frame` (L148), `take_dwell_counts` (L162) |
 | `src/modules/wifi/net.rs` | 130 | 8 | 0 | `NET_SOCKET_COUNT` (L21), `AP_IP` (L24), `WIFI_NET_RESOURCES` (L27), `WifiMode` (L32), `WifiNetSession` (L43), `start_ap` (L52), `start_sta` (L92), `stop` (L126) |
 | `src/modules/wifi/pcap.rs` | 898 | 34 | 4 | `RING_SLOTS` (L41), `FALLBACK_RING_SLOTS` (L43), `SLOT_BYTES` (L44), `FLUSH_THRESHOLD_SLOTS` (L46), `PCAP_DIR` (L50), `PCAP_MAGIC` (L51), `PCAP_VERSION_MAJOR` (L52), `PCAP_VERSION_MINOR` (L53), `PCAP_SNAPLEN` (L54), `LINKTYPE_IEEE802_11` (L55), `GLOBAL_HDR_LEN` (L56), `REC_HDR_LEN` (L57), `SD_CHUNK_BYTES` (L58), `CaptureKind` (L62), `PcapStats` (L69), `flush_threshold_for_capacity` (L95), *+18 more* |
 | `src/modules/wifi/portal.rs` | 396 | 7 | 5 | `PORTAL_CAPTURED_COUNT` (L8), `parse_portal_http_header` (L15), `portal_parse_content_length` (L28), `is_captive_probe` (L40), `parse_portal_creds` (L56), `format_cred_line` (L131), `run_portal_server` (L150) |
+| `src/modules/wifi/probe.rs` | 280 | 15 | 3 | `PROBE_TABLE_CAPACITY` (L9), `is_active` (L13), `set_active` (L17), `ProbeRequestHit` (L22), `parse_probe_request` (L32), `ProbeRecord` (L77), `empty` (L85), `ProbeTable` (L97), `new` (L111), `clear` (L120), `len` (L129), `is_empty` (L134), `as_slice` (L138), `upsert` (L144), `format_probe_line` (L168) |
 | `src/modules/wifi/raw_tx.rs` | 109 | 7 | 0 | `MIN_RAW_80211_LEN` (L13), `MAX_RAW_80211_LEN` (L14), `RawTxInterface` (L19), `RawTxError` (L27), `set_channel` (L49), `send_raw_80211` (L68), `send_raw_80211_sniffer` (L99) |
 | `src/modules/wifi/scan.rs` | 341 | 12 | 2 | `WIFI_PRIORITY_CHANNELS` (L4), `WIFI_ALL_CHANNELS` (L6), `WifiAuthMode` (L28), `as_str` (L38), `WifiApRecord` (L51), `parse_mgmt_frame` (L61), `WifiApTable` (L167), `new` (L178), `clear` (L182), `as_slice` (L186), `upsert` (L190), `sort_by_rssi` (L217) |
-| `src/modules/wifi/sniffer.rs` | 111 | 7 | 0 | `WIFI_SNIFFER_QUEUE` (L18), `WifiScanner` (L41), `start` (L48), `start_tx_only` (L69), `dwell_channel` (L85), `send_raw` (L93), `stop` (L102) |
+| `src/modules/wifi/sniffer.rs` | 124 | 9 | 0 | `WIFI_SNIFFER_QUEUE` (L19), `WIFI_PROBE_QUEUE` (L20), `WifiScanner` (L49), `start` (L56), `start_tx_only` (L77), `dwell_channel` (L93), `dwell_channel_ms` (L98), `send_raw` (L106), `stop` (L115) |
 | `src/modules/wifi/webui.rs` | 908 | 10 | 0 | `WEBUI_CHANNEL` (L42), `WEBUI_PORT` (L43), `init_auth_token` (L54), `init_default_ap_config` (L59), `format_auth_token` (L72), `get_ap_config` (L111), `set_ap_config` (L118), `load_ap_config_from_sd` (L125), `save_ap_config_to_sd` (L156), `run_webui_server` (L756) |
 
 ### 9.3 Bluetooth Low Energy (`src/modules/ble/`)
@@ -283,29 +284,29 @@ Fourteen Embassy tasks partitioned across Core 0 (`Priority2` interrupt executor
 | `src/tasks/script.rs` | 516 | 1 | 0 | `script_task` (L436) |
 | `src/tasks/storage.rs` | 2420 | 1 | 0 | `storage_task` (L1203) |
 | `src/tasks/system.rs` | 325 | 6 | 0 | `SocTempSensor` (L37), `new` (L42), `sample_c_x10` (L63), `soc_temp_task` (L112), `power_gauge_task` (L126), `rgb_led_task` (L252) |
-| `src/tasks/ui.rs` | 2316 | 1 | 0 | `ui_task` (L1973) |
+| `src/tasks/ui.rs` | 2337 | 1 | 0 | `ui_task` (L1994) |
 | `src/tasks/usb.rs` | 804 | 3 | 0 | `DEDICATED_MSC_SD_KHZ` (L68), `dedicated_usb_storage_task` (L193), `usb_hid_task` (L564) |
-| `src/tasks/wifi.rs` | 623 | 1 | 0 | `wifi_task` (L34) |
+| `src/tasks/wifi.rs` | 690 | 1 | 0 | `wifi_task` (L34) |
 
 ---
 
 ## 12. User Interface & Modular Dashboard (`src/ui/`)
 
-Responsive layout scaling (`layout.rs`), capability-filtered menu tree (`menu.rs`), on-screen QWERTY keyboard (`keyboard.rs` — including NDEF URL/Text entry), and the modular 8-file `src/ui/dashboard/` renderer and state machine (including `ActiveView::Wardriving`, `ActiveView::WifiMonitor`, `ActiveView::AudioSpectrum`, `ActiveView::ExtI2cScan`, `ActiveView::ExtCan`, and NFC Inspector NDEF decoding).
+Responsive layout scaling (`layout.rs`), capability-filtered menu tree (`menu.rs`), on-screen QWERTY keyboard (`keyboard.rs` — including NDEF URL/Text entry), and the modular 8-file `src/ui/dashboard/` renderer and state machine (including `ActiveView::Wardriving`, `ActiveView::WifiMonitor`, `ActiveView::WifiProbeSniffer`, `ActiveView::AudioSpectrum`, `ActiveView::ExtI2cScan`, `ActiveView::ExtCan`, and NFC Inspector NDEF decoding).
 
 | File | Lines | `pub` | Tests | Key `pub` Symbols (with Line Numbers) |
 | --- | ---: | ---: | ---: | --- |
 | `src/ui/dashboard/files.rs` | 614 | 13 | 0 | `set_dir_page` (L4), `set_file_preview` (L15), `selected_dir_entry` (L24), `navigate_selected_dir` (L28), `enter_file_browser` (L47), `available_file_actions` (L65), `open_file_actions` (L99), `open_file_actions_with_display` (L103), `open_file_viewer` (L121), `toggle_viewer_mode` (L132), `open_confirm_delete` (L138), `open_qwerty` (L146), `close_qwerty` (L162) |
-| `src/ui/dashboard/mod.rs` | 866 | 24 | 0 | `visible_window_start` (L72), `format_battery_status` (L81), `waterfall_cell_rect` (L94), `ActiveView` (L110), `CustomTxMod` (L154), `label` (L160), `next` (L167), `profile` (L174), `CustomTxProtocol` (L183), `label` (L191), `next` (L200), `step_valid_cc1101_freq` (L212), `WifiOpMode` (L248), `ClipboardEntry` (L256), `FileActionItem` (L264), `label` (L278), *+8 more* |
-| `src/ui/dashboard/navigation.rs` | 785 | 4 | 0 | `record_input` (L4), `move_selection` (L12), `select` (L165), `back` (L704) |
+| `src/ui/dashboard/mod.rs` | 873 | 24 | 0 | `visible_window_start` (L72), `format_battery_status` (L81), `waterfall_cell_rect` (L94), `ActiveView` (L110), `CustomTxMod` (L155), `label` (L161), `next` (L168), `profile` (L175), `CustomTxProtocol` (L184), `label` (L192), `next` (L201), `step_valid_cc1101_freq` (L213), `WifiOpMode` (L249), `ClipboardEntry` (L257), `FileActionItem` (L265), `label` (L279), *+8 more* |
+| `src/ui/dashboard/navigation.rs` | 800 | 4 | 0 | `record_input` (L4), `move_selection` (L12), `select` (L172), `back` (L719) |
 | `src/ui/dashboard/nfc_ir.rs` | 531 | 1 | 0 | `open_nfc_inspector` (L4) |
 | `src/ui/dashboard/rf.rs` | 614 | 8 | 0 | `open_subghz_hex_qwerty` (L4), `open_subghz_label_qwerty` (L16), `waterfall_cursor_freq_mhz` (L27), `waterfall_cycle_band` (L32), `waterfall_jump_to_rx` (L41), `custom_tx_press_select` (L54), `custom_tx_hold_select` (L86), `build_custom_tx_frame` (L108) |
 | `src/ui/dashboard/system.rs` | 1124 | 2 | 0 | `enter_ducky_view` (L4), `enter_script_runner` (L17) |
 | `src/ui/dashboard/tests.rs` | 552 | 0 | 11 | *(none)* |
-| `src/ui/dashboard/wifi_ble.rs` | 556 | 5 | 0 | `open_wifi_detail` (L4), `selected_wifi_ap` (L17), `open_wifi_attack` (L30), `clear_wifi_op` (L50), `open_ble_detail` (L59) |
+| `src/ui/dashboard/wifi_ble.rs` | 627 | 5 | 0 | `open_wifi_detail` (L4), `selected_wifi_ap` (L17), `open_wifi_attack` (L30), `clear_wifi_op` (L50), `open_ble_detail` (L59) |
 | `src/ui/keyboard.rs` | 437 | 24 | 2 | `QWERTY_KEY_COUNT` (L16), `QWERTY_MAX_LEN` (L17), `KEY_SHIFT` (L19), `KEY_BKSP` (L20), `KEY_SYM` (L21), `KEY_SPACE` (L22), `KEY_OK` (L23), `KEY_CANCEL` (L24), `KeyboardPurpose` (L42), `title` (L66), `max_len` (L81), `default_shifted` (L96), `force_uppercase` (L103), `QwertyKey` (L109), `QwertyOutcome` (L120), `QwertyState` (L127), *+8 more* |
 | `src/ui/layout.rs` | 310 | 28 | 2 | `DESIGN_WIDTH` (L6), `DESIGN_HEIGHT` (L7), `FontMetrics` (L10), `Region` (L16), `right` (L24), `bottom` (L28), `inset` (L32), `Layout` (L44), `new` (L54), `active` (L101), `height` (L122), `safe_bounds` (L126), `font` (L135), `header` (L139), `body` (L143), `footer` (L147), *+12 more* |
-| `src/ui/menu.rs` | 554 | 15 | 2 | `MenuId` (L5), `title` (L21), `MenuAction` (L40), `OptionItem` (L118), `OptionList` (L125), `new` (L131), `push` (L138), `as_slice` (L147), `build_menu` (L152), `MenuNavigator` (L311), `new` (L319), `move_by` (L328), `selected_item` (L336), `enter_submenu` (L341), `pop` (L348) |
+| `src/ui/menu.rs` | 557 | 15 | 2 | `MenuId` (L5), `title` (L21), `MenuAction` (L40), `OptionItem` (L119), `OptionList` (L126), `new` (L132), `push` (L139), `as_slice` (L148), `build_menu` (L153), `MenuNavigator` (L313), `new` (L321), `move_by` (L330), `selected_item` (L338), `enter_submenu` (L343), `pop` (L350) |
 | `src/ui/mod.rs` | 4 | 4 | 0 | `dashboard` (L1), `keyboard` (L2), `layout` (L3), `menu` (L4) |
 
 ---
@@ -400,7 +401,7 @@ GROVE_PINS_LOCK (GPIO43/44: GPS/nRF24/TWAI0/Alt IR) | AUDIO_DISPLAY_LOCK (GPIO40
 ## 15. Verification, Testing & Audit Findings
 
 ### Verification Status
-- **Host Unit Tests (`cargo +stable test --target aarch64-apple-darwin`):** `176` passed, `0` failed.
+- **Host Unit Tests (`cargo +stable test --target aarch64-apple-darwin`):** `179` passed, `0` failed.
 - **ESP32-S3 Release Check & Clippy (`-D warnings`):** `0` errors, `0` warnings on both `board-t-embed-cc1101` and `board-minimal-esp32s3`.
 
 ### Recent Upgrades & Audit Fixes
@@ -415,6 +416,7 @@ GROVE_PINS_LOCK (GPIO43/44: GPS/nRF24/TWAI0/Alt IR) | AUDIO_DISPLAY_LOCK (GPIO40
 9. **2.4 GHz Wi-Fi Channel Utilization & Deauth/Jam Detector:** `src/modules/wifi/monitor.rs` (lock-free promiscuous RX frame & Deauth/Disassoc counters, peak-hold decay, `DEAUTH_ALERT_THRESHOLD_PER_SEC = 5`), `.bss` `WIFI_MONITOR_STAGING`, red LED alert feedback, and 13-channel bar chart in `ActiveView::WifiMonitor`.
 10. **Live PDM Microphone Fixed-Point FFT Spectrum Analyzer:** `src/modules/audio/fft.rs` (zero-heap Q15 64-point Radix-2 DIT FFT with Hann window, 16 frequency bands, decaying peak-hold caps, dominant frequency & VU meter), input-only I2S0 PDM RX on `GPIO39`/`GPIO42` (zero display mux contention), `.bss` `AUDIO_SPECTRUM_STAGING`, and `ActiveView::AudioSpectrum`.
 11. **I2C0 Bus Scanner (`0x08..=0x77` + Known Chip Lookup):** `src/modules/ext/i2c_scan.rs` (`known_i2c_chip_name` for on-board PN532/BQ27220/BQ25896 and Grove chips, sorted deduplicated `I2cScanResult`), bounded 20 ms per-address probes on `I2C_BUS` with cooperative yields, `.bss` `I2C_SCAN_STAGING`, and `ActiveView::ExtI2cScan`.
+12. **Passive Wi-Fi Probe Request Sniffer:** `src/modules/wifi/probe.rs` (zero-heap 802.11 Probe Request parser filtering wildcard/empty/control SSIDs, `ProbeTable<32>` deduplicating by `(client_mac, ssid)`), non-blocking `WIFI_PROBE_QUEUE`, `.bss` `WIFI_PROBE_STAGING`, and `ActiveView::WifiProbeSniffer`.
 
 ---
 
@@ -429,11 +431,11 @@ GROVE_PINS_LOCK (GPIO43/44: GPS/nRF24/TWAI0/Alt IR) | AUDIO_DISPLAY_LOCK (GPIO40
 | `src/boards/mod.rs` | 55 | 3 | 0 |
 | `src/boards/t_embed_cc1101/mod.rs` | 936 | 68 | 0 |
 | `src/boards/t_embed_cc1101/xtensa_impl/led.rs` | 139 | 9 | 0 |
-| `src/core/bus.rs` | 909 | 115 | 0 |
+| `src/core/bus.rs` | 911 | 115 | 0 |
 | `src/core/bus_logic.rs` | 809 | 49 | 13 |
 | `src/core/mod.rs` | 8 | 5 | 0 |
 | `src/core/power_ctl.rs` | 34 | 2 | 0 |
-| `src/core/staging.rs` | 346 | 55 | 0 |
+| `src/core/staging.rs` | 352 | 56 | 0 |
 | `src/core/usb_config.rs` | 312 | 17 | 5 |
 | `src/hal/board.rs` | 4 | 0 | 0 |
 | `src/hal/bus.rs` | 195 | 14 | 0 |
@@ -488,14 +490,15 @@ GROVE_PINS_LOCK (GPIO43/44: GPS/nRF24/TWAI0/Alt IR) | AUDIO_DISPLAY_LOCK (GPIO40
 | `src/modules/wifi/attacks.rs` | 330 | 14 | 2 |
 | `src/modules/wifi/dhcp.rs` | 303 | 2 | 0 |
 | `src/modules/wifi/dns.rs` | 264 | 2 | 3 |
-| `src/modules/wifi/mod.rs` | 16 | 11 | 0 |
+| `src/modules/wifi/mod.rs` | 17 | 12 | 0 |
 | `src/modules/wifi/monitor.rs` | 244 | 14 | 3 |
 | `src/modules/wifi/net.rs` | 130 | 8 | 0 |
 | `src/modules/wifi/pcap.rs` | 898 | 34 | 4 |
 | `src/modules/wifi/portal.rs` | 396 | 7 | 5 |
+| `src/modules/wifi/probe.rs` | 280 | 15 | 3 |
 | `src/modules/wifi/raw_tx.rs` | 109 | 7 | 0 |
 | `src/modules/wifi/scan.rs` | 341 | 12 | 2 |
-| `src/modules/wifi/sniffer.rs` | 111 | 7 | 0 |
+| `src/modules/wifi/sniffer.rs` | 124 | 9 | 0 |
 | `src/modules/wifi/webui.rs` | 908 | 10 | 0 |
 | `src/storage/fat32_clean.rs` | 359 | 11 | 3 |
 | `src/storage/flipper_fs.rs` | 3209 | 121 | 15 |
@@ -514,19 +517,19 @@ GROVE_PINS_LOCK (GPIO43/44: GPS/nRF24/TWAI0/Alt IR) | AUDIO_DISPLAY_LOCK (GPIO40
 | `src/tasks/script.rs` | 516 | 1 | 0 |
 | `src/tasks/storage.rs` | 2420 | 1 | 0 |
 | `src/tasks/system.rs` | 325 | 6 | 0 |
-| `src/tasks/ui.rs` | 2316 | 1 | 0 |
+| `src/tasks/ui.rs` | 2337 | 1 | 0 |
 | `src/tasks/usb.rs` | 804 | 3 | 0 |
-| `src/tasks/wifi.rs` | 623 | 1 | 0 |
+| `src/tasks/wifi.rs` | 690 | 1 | 0 |
 | `src/ui/dashboard/files.rs` | 614 | 13 | 0 |
-| `src/ui/dashboard/mod.rs` | 866 | 24 | 0 |
-| `src/ui/dashboard/navigation.rs` | 785 | 4 | 0 |
+| `src/ui/dashboard/mod.rs` | 873 | 24 | 0 |
+| `src/ui/dashboard/navigation.rs` | 800 | 4 | 0 |
 | `src/ui/dashboard/nfc_ir.rs` | 531 | 1 | 0 |
 | `src/ui/dashboard/rf.rs` | 614 | 8 | 0 |
 | `src/ui/dashboard/system.rs` | 1124 | 2 | 0 |
 | `src/ui/dashboard/tests.rs` | 552 | 0 | 11 |
-| `src/ui/dashboard/wifi_ble.rs` | 556 | 5 | 0 |
+| `src/ui/dashboard/wifi_ble.rs` | 627 | 5 | 0 |
 | `src/ui/keyboard.rs` | 437 | 24 | 2 |
 | `src/ui/layout.rs` | 310 | 28 | 2 |
-| `src/ui/menu.rs` | 554 | 15 | 2 |
+| `src/ui/menu.rs` | 557 | 15 | 2 |
 | `src/ui/mod.rs` | 4 | 4 | 0 |
-| **Total (107 files)** | **50,033** | **1,684** | **176** |
+| **Total (108 files)** | **50,519** | **1,703** | **179** |

@@ -73,6 +73,13 @@ impl DashboardState {
                 self.i2c_scan_selected = next;
                 self.dirty_body = true;
             }
+            ActiveView::WifiProbeSniffer => {
+                let cap = crate::modules::wifi::probe::PROBE_TABLE_CAPACITY as isize;
+                let next =
+                    (self.probe_selected as isize + delta as isize).clamp(0, cap - 1) as usize;
+                self.probe_selected = next;
+                self.dirty_body = true;
+            }
             ActiveView::FilePreview if self.file_preview.ir_signals.len() > 1 => {
                 wrap_index(
                     &mut self.ir_signal_selected,
@@ -372,6 +379,14 @@ impl DashboardState {
             MenuAction::WifiMonitor => {
                 self.active_view = ActiveView::WifiMonitor;
                 self.active_title = "Wi-Fi Ch / Jam Mon";
+                self.dirty_status = true;
+                self.dirty_body = true;
+                Some(entry.action)
+            }
+            MenuAction::WifiProbeSniffer => {
+                self.active_view = ActiveView::WifiProbeSniffer;
+                self.active_title = "Probe Sniffer";
+                self.probe_selected = 0;
                 self.dirty_status = true;
                 self.dirty_body = true;
                 Some(entry.action)

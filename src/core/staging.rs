@@ -3,7 +3,10 @@
 #[cfg(feature = "has-audio")]
 use crate::modules::audio::fft::AudioSpectrumSnapshot;
 #[cfg(feature = "has-wifi")]
-use crate::modules::wifi::monitor::WifiMonitorSnapshot;
+use crate::modules::wifi::{
+    monitor::WifiMonitorSnapshot,
+    probe::{PROBE_TABLE_CAPACITY, ProbeTable},
+};
 #[cfg(feature = "has-gps")]
 use crate::modules::ext::gps::GpsFix;
 #[cfg(feature = "has-grove-sensors")]
@@ -308,6 +311,9 @@ pub static AUDIO_SPECTRUM_STAGING: Mutex<CriticalSectionRawMutex, AudioSpectrumS
 #[cfg(feature = "has-wifi")]
 pub static WIFI_MONITOR_STAGING: Mutex<CriticalSectionRawMutex, WifiMonitorSnapshot> =
     Mutex::new(WifiMonitorSnapshot::new());
+#[cfg(feature = "has-wifi")]
+pub static WIFI_PROBE_STAGING: Mutex<CriticalSectionRawMutex, ProbeTable<PROBE_TABLE_CAPACITY>> =
+    Mutex::new(ProbeTable::new());
 #[cfg(feature = "has-nrf24")]
 pub static NRF24_SPECTRUM_STAGING: Mutex<CriticalSectionRawMutex, Nrf24Spectrum> =
     Mutex::new(Nrf24Spectrum::new());

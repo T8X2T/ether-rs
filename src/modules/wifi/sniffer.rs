@@ -1,5 +1,6 @@
 use super::{
     monitor, pcap,
+    probe::{self, ProbeRequestHit},
     raw_tx::{self, RawTxInterface},
     scan::{WifiApRecord, parse_mgmt_frame},
 };
@@ -16,11 +17,18 @@ use esp_wifi::{
 
 static ACTIVE_WIFI_CH: AtomicU8 = AtomicU8::new(1);
 pub static WIFI_SNIFFER_QUEUE: Channel<CriticalSectionRawMutex, WifiApRecord, 16> = Channel::new();
+pub static WIFI_PROBE_QUEUE: Channel<CriticalSectionRawMutex, ProbeRequestHit, 16> = Channel::new();
 
 fn wifi_sniffer_cb(pkt: PromiscuousPkt<'_>) {
     let ch = ACTIVE_WIFI_CH.load(Ordering::Relaxed);
     if let Some(ap) = parse_mgmt_frame(pkt.data, pkt.rx_cntl.rssi as i8, ch) {
         let _ = WIFI_SNIFFER_QUEUE.try_send(ap);
+    }
+    // Zero-heap, non-blocking: parse non-wildcard Probe Request frames when Probe Sniffer is active.
+    if probe::is_active()
+        && let Some(hit) = probe::parse_probe_request(pkt.data, pkt.rx_cntl.rssi as i8)
+    {
+        let _ = WIFI_PROBE_QUEUE.try_send(hit);
     }
     // Zero-heap, non-blocking: count raw frames + Deauth/Disassoc when Channel/Jam Monitor is active.
     if monitor::is_active() {
@@ -83,9 +91,14 @@ impl<'d> WifiScanner<'d> {
 
     /// Switches directly to `channel` (`1..=14`) via `esp_wifi_set_channel` and dwells passively.
     pub async fn dwell_channel(&mut self, channel: u8) {
+        self.dwell_channel_ms(channel, 120).await;
+    }
+
+    /// Switches directly to `channel` (`1..=14`) and dwells passively for `ms` milliseconds.
+    pub async fn dwell_channel_ms(&mut self, channel: u8, ms: u64) {
         ACTIVE_WIFI_CH.store(channel, Ordering::Relaxed);
         let _ = raw_tx::set_channel(channel);
-        Timer::after(Duration::from_millis(120)).await;
+        Timer::after(Duration::from_millis(ms)).await;
     }
 
     /// Injects a raw IEEE 802.11 management frame while the sniffer is active.

@@ -6,6 +6,7 @@ pub mod dhcp;
 pub mod net;
 pub mod monitor;
 pub mod pcap;
+pub mod probe;
 #[cfg(target_arch = "xtensa")]
 pub mod raw_tx;
 pub mod scan;

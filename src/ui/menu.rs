@@ -66,6 +66,7 @@ pub enum MenuAction {
     WifiBeaconSpam,
     WifiPcapCapture,
     WifiMonitor,
+    WifiProbeSniffer,
     WifiWardriving,
     #[allow(dead_code)]
     WifiDeauthSelected,
@@ -219,7 +220,8 @@ pub fn build_menu(id: MenuId) -> OptionList<16> {
                 .push("Evil Portal", MenuAction::WifiEvilPortal)
                 .push("Beacon Spam", MenuAction::WifiBeaconSpam)
                 .push("PCAP Capture", MenuAction::WifiPcapCapture)
-                .push("Channel / Jam Mon", MenuAction::WifiMonitor);
+                .push("Channel / Jam Mon", MenuAction::WifiMonitor)
+                .push("Probe Sniffer", MenuAction::WifiProbeSniffer);
             #[cfg(all(feature = "has-wifi", feature = "has-gps", feature = "has-sd"))]
             list.push("Wardriving (WiGLE)", MenuAction::WifiWardriving);
             #[cfg(feature = "has-wifi")]
@@ -468,7 +470,7 @@ mod tests {
         assert_eq!(nfc.as_slice()[6].action, MenuAction::NfcSaved);
 
         let wifi = build_menu(MenuId::Wifi);
-        assert_eq!(wifi.as_slice().len(), 10);
+        assert_eq!(wifi.as_slice().len(), 11);
         assert_eq!(wifi.as_slice()[0].action, MenuAction::WifiScanAps);
         assert_eq!(wifi.as_slice()[1].action, MenuAction::WifiToggleHopMode);
         assert_eq!(wifi.as_slice()[2].action, MenuAction::WifiWebUi);
@@ -476,9 +478,10 @@ mod tests {
         assert_eq!(wifi.as_slice()[4].action, MenuAction::WifiBeaconSpam);
         assert_eq!(wifi.as_slice()[5].action, MenuAction::WifiPcapCapture);
         assert_eq!(wifi.as_slice()[6].action, MenuAction::WifiMonitor);
-        assert_eq!(wifi.as_slice()[7].action, MenuAction::WifiWardriving);
-        assert_eq!(wifi.as_slice()[8].action, MenuAction::WifiEditApConfig);
-        assert_eq!(wifi.as_slice()[9].action, MenuAction::WifiStaConnect);
+        assert_eq!(wifi.as_slice()[7].action, MenuAction::WifiProbeSniffer);
+        assert_eq!(wifi.as_slice()[8].action, MenuAction::WifiWardriving);
+        assert_eq!(wifi.as_slice()[9].action, MenuAction::WifiEditApConfig);
+        assert_eq!(wifi.as_slice()[10].action, MenuAction::WifiStaConnect);
 
         let ble = build_menu(MenuId::Ble);
         assert_eq!(ble.as_slice().len(), 6);

@@ -553,4 +553,75 @@ impl DashboardState {
         );
         let _ = Text::new(&ftr, layout.footer_point(6, 0), text_sec).draw(display);
     }
+
+    #[cfg(all(target_arch = "xtensa", feature = "has-wifi"))]
+    pub(super) async fn draw_wifi_probe_sniffer(
+        &self,
+        display: &mut impl DisplayPort,
+        layout: &Layout,
+        p: &DrawPalette,
+    ) {
+        let (pri, text_pri, text_sec, text_sel, text_chg) =
+            (p.pri, p.text_pri, p.text_sec, p.text_sel, p.text_chg);
+        let tbl = crate::sys::staging::WIFI_PROBE_STAGING.lock().await;
+        let recs = tbl.as_slice();
+
+        let mut hdr: String<48> = String::new();
+        let _ = write!(
+            hdr,
+            "Uniq:{}/{}  Tot:{}  Ch:{:02}",
+            recs.len(),
+            crate::modules::wifi::probe::PROBE_TABLE_CAPACITY,
+            tbl.total_probes,
+            tbl.active_channel
+        );
+        let _ = Text::new(&hdr, layout.point(6, 35), text_pri).draw(display);
+
+        let mut sel_mac: Option<[u8; 6]> = None;
+        if recs.is_empty() {
+            let _ = Text::new(
+                "Listening for non-wildcard Wi-Fi probes...",
+                layout.point(10, 74),
+                text_sec,
+            )
+            .draw(display);
+        } else {
+            let rows = layout.visible_rows(52, 17, 0, true).min(5);
+            let sel = self.probe_selected.min(recs.len() - 1);
+            sel_mac = Some(recs[sel].client_mac);
+            let start = visible_window_start(sel, rows);
+            for (idx, rec) in recs.iter().enumerate().skip(start).take(rows) {
+                let y = 52 + ((idx - start) as i32 * 17);
+                let rect =
+                    Rectangle::new(layout.point(6, y - 11), layout.panel_size(6, 6, 15));
+                let st = if idx == sel {
+                    let _ = rect
+                        .into_styled(PrimitiveStyle::with_fill(pri))
+                        .draw(display);
+                    text_sel
+                } else {
+                    text_sec
+                };
+                let mut line: String<64> = String::new();
+                crate::modules::wifi::probe::format_probe_line(rec, &mut line);
+                let mut trunc: String<50> = String::new();
+                for ch in line.as_str().chars().take(50) {
+                    let _ = trunc.push(ch);
+                }
+                let _ = Text::new(&trunc, layout.point(10, y), st).draw(display);
+            }
+        }
+
+        let mut ftr: String<52> = String::new();
+        if let Some(m) = sel_mac {
+            let _ = write!(
+                ftr,
+                "STA:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X} [SEL:Clr BACK:Stop]",
+                m[0], m[1], m[2], m[3], m[4], m[5]
+            );
+        } else {
+            let _ = ftr.push_str("[ENC:Scroll  SEL:Clear  BACK:Stop]");
+        }
+        let _ = Text::new(&ftr, layout.footer_point(6, 0), text_chg).draw(display);
+    }
 }

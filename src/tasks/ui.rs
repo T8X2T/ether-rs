@@ -502,6 +502,15 @@ async fn handle_input_event(
                     dash.clear_wifi_op();
                     dash.back();
                 }
+                ActiveView::WifiProbeSniffer => {
+                    #[cfg(feature = "has-wifi")]
+                    {
+                        let mut tbl = crate::sys::staging::WIFI_PROBE_STAGING.lock().await;
+                        tbl.clear();
+                    }
+                    dash.probe_selected = 0;
+                    dash.dirty_body = true;
+                }
                 ActiveView::AudioPlayer => {
                     if dash.audio_selected < BUILTIN_RTTTLS.len() {
                         let _ = AUDIO_COMMANDS.try_send(AudioCommand::SetVolume(dash.volume));
@@ -1075,6 +1084,13 @@ async fn handle_input_event(
                                 let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
                                 let _ = WIFI_COMMANDS.try_send(WifiCommand::StartMonitor);
                             }
+                            MenuAction::WifiProbeSniffer => {
+                                let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
+                                let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
+                                let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
+                                let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::StartProbeSniffer);
+                            }
                             MenuAction::WifiWardriving => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                                 let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
@@ -1474,7 +1490,7 @@ async fn handle_input_event(
                     let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
                     dash.clear_wifi_op();
                 }
-                ActiveView::WifiWebUi | ActiveView::WifiMonitor => {
+                ActiveView::WifiWebUi | ActiveView::WifiMonitor | ActiveView::WifiProbeSniffer => {
                     let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
                 }
                 ActiveView::Wardriving => {
@@ -1847,6 +1863,11 @@ async fn handle_app_event(
         }
         AppEvent::WifiMonitorUpdated => {
             if dash.active_view == ActiveView::WifiMonitor {
+                dash.dirty_body = true;
+            }
+        }
+        AppEvent::WifiProbesUpdated => {
+            if dash.active_view == ActiveView::WifiProbeSniffer {
                 dash.dirty_body = true;
             }
         }
