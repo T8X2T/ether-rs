@@ -141,6 +141,7 @@ pub enum WifiCommand {
     StartPcapCapture {
         hop_all: bool,
     },
+    StartMonitor,
     StartEvilPortal,
     Stop,
 }
@@ -463,6 +464,7 @@ pub enum AppEvent {
         pages: u16,
     },
     WifiAp(WifiApRecord),
+    WifiMonitorUpdated,
     WifiOpError(&'static str),
     WebUiStatus {
         running: bool,

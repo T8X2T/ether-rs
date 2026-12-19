@@ -8,7 +8,7 @@ use crate::{
         dhcp::run_dhcp_server,
         dns::run_dns_server,
         net::{WIFI_NET_RESOURCES, WifiMode, WifiNetSession},
-        pcap,
+        monitor, pcap,
         scan::{WIFI_ALL_CHANNELS, WIFI_PRIORITY_CHANNELS},
         portal,
         webui::{WEBUI_CHANNEL, load_ap_config_from_sd, run_webui_server},
@@ -533,6 +533,87 @@ pub async fn wifi_task(
                         pcap::close_pcap_ring();
                         println!("[wifi] pcap capture start error: {:?}", e);
                         let _ = APP_EVENTS.try_send(AppEvent::WifiOpError("PCAP INIT ERR"));
+                    }
+                }
+            }
+            WifiCommand::StartMonitor => {
+                while WIFI_SNIFFER_QUEUE.try_receive().is_ok() {}
+                {
+                    let mut mon = crate::sys::staging::WIFI_MONITOR_STAGING.lock().await;
+                    mon.reset();
+                }
+                monitor::set_active(true);
+                match WifiScanner::start(wifi_ctrl, wifi.reborrow()).await {
+                    Ok(mut scanner) => {
+                        _active_mode = WifiMode::Sniffer;
+                        let mut prev_alert = false;
+                        #[cfg(feature = "has-led")]
+                        let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
+                            r: 0,
+                            g: 180,
+                            b: 220,
+                        }));
+                        let mut ch_idx: usize = 0;
+                        let mut window_deauth: u16 = 0;
+                        let mut window_start = embassy_time::Instant::now();
+                        'mon: loop {
+                            let ch = WIFI_ALL_CHANNELS[ch_idx % WIFI_ALL_CHANNELS.len()];
+                            ch_idx = ch_idx.wrapping_add(1);
+                            let _ = monitor::take_dwell_counts();
+                            match select(scanner.dwell_channel(ch), WIFI_COMMANDS.receive()).await {
+                                Either::First(()) => {
+                                    while WIFI_SNIFFER_QUEUE.try_receive().is_ok() {}
+                                    let (pkts, deauth) = monitor::take_dwell_counts();
+                                    window_deauth = window_deauth.saturating_add(deauth);
+                                    let elapsed_ms = window_start.elapsed().as_millis() as u32;
+                                    let alert_now = {
+                                        let mut mon =
+                                            crate::sys::staging::WIFI_MONITOR_STAGING.lock().await;
+                                        mon.record_dwell(ch, pkts, deauth);
+                                        if elapsed_ms >= 960 {
+                                            mon.update_deauth_rate(window_deauth, elapsed_ms);
+                                            window_deauth = 0;
+                                            window_start = embassy_time::Instant::now();
+                                        }
+                                        mon.alert_active
+                                    };
+                                    if alert_now != prev_alert {
+                                        prev_alert = alert_now;
+                                        #[cfg(feature = "has-led")]
+                                        let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(
+                                            if alert_now {
+                                                Rgb { r: 255, g: 0, b: 0 }
+                                            } else {
+                                                Rgb {
+                                                    r: 0,
+                                                    g: 180,
+                                                    b: 220,
+                                                }
+                                            },
+                                        ));
+                                    }
+                                    let _ = APP_EVENTS.try_send(AppEvent::WifiMonitorUpdated);
+                                }
+                                Either::Second(next) => match next {
+                                    WifiCommand::Stop | WifiCommand::StopScan => break 'mon,
+                                    WifiCommand::StartMonitor => {}
+                                    other => {
+                                        pending_cmd = Some(other);
+                                        break 'mon;
+                                    }
+                                },
+                            }
+                        }
+                        monitor::set_active(false);
+                        scanner.stop().await;
+                        _active_mode = WifiMode::Idle;
+                        #[cfg(feature = "has-led")]
+                        let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
+                    }
+                    Err(e) => {
+                        monitor::set_active(false);
+                        println!("[wifi] monitor start error: {:?}", e);
+                        let _ = APP_EVENTS.try_send(AppEvent::WifiOpError("MON INIT ERR"));
                     }
                 }
             }

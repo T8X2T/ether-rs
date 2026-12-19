@@ -1,5 +1,5 @@
 use super::{
-    pcap,
+    monitor, pcap,
     raw_tx::{self, RawTxInterface},
     scan::{WifiApRecord, parse_mgmt_frame},
 };
@@ -21,6 +21,10 @@ fn wifi_sniffer_cb(pkt: PromiscuousPkt<'_>) {
     let ch = ACTIVE_WIFI_CH.load(Ordering::Relaxed);
     if let Some(ap) = parse_mgmt_frame(pkt.data, pkt.rx_cntl.rssi as i8, ch) {
         let _ = WIFI_SNIFFER_QUEUE.try_send(ap);
+    }
+    // Zero-heap, non-blocking: count raw frames + Deauth/Disassoc when Channel/Jam Monitor is active.
+    if monitor::is_active() {
+        monitor::on_rx_frame(pkt.data);
     }
     // Zero-heap, non-blocking: classify + try-push into the PCAP ring only when active.
     if pcap::is_active() {

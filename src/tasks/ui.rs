@@ -1063,6 +1063,13 @@ async fn handle_input_event(
                                     hop_all: dash.wifi_hop_all,
                                 });
                             }
+                            MenuAction::WifiMonitor => {
+                                let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
+                                let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
+                                let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
+                                let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
+                                let _ = WIFI_COMMANDS.try_send(WifiCommand::StartMonitor);
+                            }
                             MenuAction::WifiWardriving => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                                 let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
@@ -1456,7 +1463,7 @@ async fn handle_input_event(
                     let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
                     dash.clear_wifi_op();
                 }
-                ActiveView::WifiWebUi => {
+                ActiveView::WifiWebUi | ActiveView::WifiMonitor => {
                     let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
                 }
                 ActiveView::Wardriving => {
@@ -1819,6 +1826,11 @@ async fn handle_app_event(
                 dash.active_view,
                 ActiveView::WifiScan | ActiveView::WifiDetail
             ) {
+                dash.dirty_body = true;
+            }
+        }
+        AppEvent::WifiMonitorUpdated => {
+            if dash.active_view == ActiveView::WifiMonitor {
                 dash.dirty_body = true;
             }
         }

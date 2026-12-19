@@ -122,6 +122,7 @@ pub enum ActiveView {
     WifiDetail,
     WifiAttack,
     WifiWebUi,
+    WifiMonitor,
     Wardriving,
     BleLive { advert_mode: bool },
     BleDetail,
@@ -750,6 +751,7 @@ impl DashboardState {
                     | ActiveView::Nrf24Sniffer
                     | ActiveView::ExtGps
                     | ActiveView::Wardriving
+                    | ActiveView::WifiMonitor
                     | ActiveView::ExtSensors
                     | ActiveView::ExtCan
                     | ActiveView::ScriptRunner
@@ -819,6 +821,7 @@ impl DashboardState {
             | ActiveView::Nrf24Sniffer
             | ActiveView::ExtGps
             | ActiveView::Wardriving
+            | ActiveView::WifiMonitor
             | ActiveView::ExtSensors
             | ActiveView::ExtCan
             | ActiveView::ScriptRunner => {}
@@ -838,6 +841,8 @@ impl DashboardState {
             ActiveView::ExtGps => self.draw_ext_gps(display, layout, &p).await,
             #[cfg(feature = "has-gps")]
             ActiveView::Wardriving => self.draw_wardriving(display, layout, &p).await,
+            #[cfg(feature = "has-wifi")]
+            ActiveView::WifiMonitor => self.draw_wifi_monitor(display, layout, &p).await,
             #[cfg(feature = "has-grove-sensors")]
             ActiveView::ExtSensors => self.draw_ext_sensors(display, layout, &p).await,
             #[cfg(feature = "has-grove-sensors")]

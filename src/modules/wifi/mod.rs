@@ -4,6 +4,7 @@ pub mod dns;
 pub mod dhcp;
 #[cfg(target_arch = "xtensa")]
 pub mod net;
+pub mod monitor;
 pub mod pcap;
 #[cfg(target_arch = "xtensa")]
 pub mod raw_tx;

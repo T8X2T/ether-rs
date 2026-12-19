@@ -362,6 +362,13 @@ impl DashboardState {
                 self.open_wifi_attack(WifiOpMode::PcapCapture, [0; 6], 0);
                 Some(entry.action)
             }
+            MenuAction::WifiMonitor => {
+                self.active_view = ActiveView::WifiMonitor;
+                self.active_title = "Wi-Fi Ch / Jam Mon";
+                self.dirty_status = true;
+                self.dirty_body = true;
+                Some(entry.action)
+            }
             MenuAction::WifiWardriving => {
                 self.wardrive_active = false;
                 self.wardrive_wifi_logged = 0;

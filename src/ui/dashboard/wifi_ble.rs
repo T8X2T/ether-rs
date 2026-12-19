@@ -462,4 +462,95 @@ impl DashboardState {
         let _ = Text::new("[BACK: Return to Scan]", layout.point(10, 150), text_sec)
             .draw(display);
     }
+
+    #[cfg(all(target_arch = "xtensa", feature = "has-wifi"))]
+    pub(super) async fn draw_wifi_monitor(
+        &self,
+        display: &mut impl DisplayPort,
+        layout: &Layout,
+        p: &DrawPalette,
+    ) {
+        let (pri, dim, warn, chg, text_pri, text_sec, text_warn, text_chg) = (
+            p.pri,
+            p.dim,
+            p.warn,
+            p.chg,
+            p.text_pri,
+            p.text_sec,
+            p.text_warn,
+            p.text_chg,
+        );
+        let mon = *crate::sys::staging::WIFI_MONITOR_STAGING.lock().await;
+        let (busy_ch, busy_pkts) = mon.busiest_channel();
+        let mut hdr: String<52> = String::new();
+        let _ = write!(
+            hdr,
+            "Peak:Ch{}({})  Deauth:{}/s (Tot:{})",
+            busy_ch, busy_pkts, mon.deauth_per_sec, mon.total_deauth
+        );
+        let _ = Text::new(
+            &hdr,
+            layout.point(6, 34),
+            if mon.alert_active { text_warn } else { text_pri },
+        )
+        .draw(display);
+
+        if mon.alert_active {
+            let _ = Rectangle::new(layout.point(6, 38), layout.panel_size(6, 6, 15))
+                .into_styled(PrimitiveStyle::with_fill(warn))
+                .draw(display);
+            let _ = Text::new("!! DEAUTH / JAM FLOOD ALERT !!", layout.point(28, 49), p.text_sel)
+                .draw(display);
+        }
+
+        // 13-channel vertical bar chart within safe layout bounds.
+        let chart_top: i32 = if mon.alert_active { 58 } else { 46 };
+        let chart_bottom: i32 = 132;
+        let max_h = (chart_bottom - chart_top).max(16) as u16;
+        let _ = Rectangle::new(
+            layout.point(6, chart_top - 2),
+            layout.panel_size(6, 6, (max_h + 4) as u32),
+        )
+        .into_styled(PrimitiveStyle::with_stroke(dim, 1))
+        .draw(display);
+
+        for ch_idx in 0..crate::modules::wifi::monitor::WIFI_MONITOR_CHANNELS {
+            let ch = (ch_idx + 1) as u8;
+            let x = 12 + (ch_idx as i32) * 23;
+            let bar_h = mon.bar_height(ch_idx, max_h);
+            let fill = if ch == mon.active_channel {
+                chg
+            } else if ch == busy_ch && busy_pkts > 0 {
+                warn
+            } else {
+                pri
+            };
+            if bar_h > 0 {
+                let y_top = chart_bottom - bar_h as i32;
+                let _ = Rectangle::new(layout.point(x, y_top), layout.size(16, bar_h as u32))
+                    .into_styled(PrimitiveStyle::with_fill(fill))
+                    .draw(display);
+            }
+            let mut lbl: String<4> = String::new();
+            let _ = write!(lbl, "{}", ch);
+            let _ = Text::new(
+                &lbl,
+                layout.point(x + if ch < 10 { 4 } else { 1 }, 144),
+                if ch == mon.active_channel {
+                    text_chg
+                } else {
+                    text_sec
+                },
+            )
+            .draw(display);
+        }
+
+        let mut ftr: String<48> = String::new();
+        let _ = write!(
+            ftr,
+            "Ch:{:02}  Pkts:{}  [BACK: Exit]",
+            mon.active_channel, mon.total_packets
+        );
+        let _ = Text::new(&ftr, layout.footer_point(6, 0), text_sec).draw(display);
+    }
 }
