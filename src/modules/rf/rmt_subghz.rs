@@ -1,6 +1,7 @@
 use super::protocols::MAX_PULSE_TIMINGS;
 #[cfg(target_arch = "xtensa")]
 use crate::boards::board::{Cc1101RxChannel, LedTxChannel, RfGdoPin};
+use crate::sys::bus_logic::{RMT_FILTER_CLK_HZ, compute_rmt_filter_threshold_ticks};
 #[cfg(target_arch = "xtensa")]
 use embassy_time::{Duration, Timer};
 #[cfg(target_arch = "xtensa")]
@@ -15,8 +16,13 @@ use esp_hal::{
 use heapless::Vec;
 
 const GLITCH_THRESHOLD_US: i32 = 100;
+/// Hardware RMT RX glitch filter target (~3.2 us -> clamps to max 255 APB ticks = 3.187 us at 80 MHz,
+/// well below the ~200 us minimum valid OOK pulse width for Princeton/CAME/KeeLoq/Somfy).
+pub const SUBGHZ_HW_FILTER_TICKS: u8 = compute_rmt_filter_threshold_ticks(RMT_FILTER_CLK_HZ, 3_200);
 #[cfg(target_arch = "xtensa")]
-const RMT_RX_CODES: usize = 96;
+const RMT_RX_MEM_BLOCKS: u8 = 2;
+#[cfg(target_arch = "xtensa")]
+const RMT_RX_CODES: usize = (RMT_RX_MEM_BLOCKS as usize) * 48;
 #[cfg(target_arch = "xtensa")]
 const RX_IDLE_THRESHOLD_US: u16 = 12_000;
 
@@ -137,6 +143,16 @@ impl RmtSubGhz {
         Some(unsafe { Cc1101RxChannel::steal() })
     }
 
+    fn rx_config() -> RxChannelConfig {
+        // Blocks 6..=7 (memsize = 2 = 96 RX words at 1 MHz = 1 us/tick), disjoint from LED CH0 (0..=3)
+        // and IR RX CH4 (4..=5). `filter_threshold` counts APB_CLK (80 MHz) ticks per TRM 37.3.5.3.
+        RxChannelConfig::default()
+            .with_clk_divider(80)
+            .with_filter_threshold(SUBGHZ_HW_FILTER_TICKS)
+            .with_idle_threshold(RX_IDLE_THRESHOLD_US)
+            .with_memsize(RMT_RX_MEM_BLOCKS)
+    }
+
     pub fn reattach_rx(&mut self, rx_creator: Cc1101RxChannel) {
         {
             let mut flex = Flex::new(self.gdo0_pin.reborrow());
@@ -144,15 +160,8 @@ impl RmtSubGhz {
             flex.set_input_enable(true);
         }
 
-        // Blocks 6..=7 (memsize = 2 = 96 RX words at 1 MHz = 1 us/tick), disjoint from LED CH0 (0..=3).
-        let rx_cfg = RxChannelConfig::default()
-            .with_clk_divider(80)
-            .with_filter_threshold(GLITCH_THRESHOLD_US as u8)
-            .with_idle_threshold(RX_IDLE_THRESHOLD_US)
-            .with_memsize(2);
-
         self.rx = rx_creator
-            .configure_rx(self.gdo0_pin.reborrow(), rx_cfg)
+            .configure_rx(self.gdo0_pin.reborrow(), Self::rx_config())
             .ok()
             .map(|ch| ch.degrade());
     }
@@ -309,5 +318,14 @@ mod tests {
         let count = decode_rmt_frames(&encoded, &mut decoded);
         assert_eq!(count, 3);
         assert_eq!(decoded.as_slice(), &timings);
+    }
+
+    #[test]
+    fn subghz_hw_filter_stays_far_below_min_ook_pulse() {
+        let effective_ns =
+            crate::sys::bus_logic::rmt_filter_ticks_to_ns(RMT_FILTER_CLK_HZ, SUBGHZ_HW_FILTER_TICKS);
+        assert_eq!(SUBGHZ_HW_FILTER_TICKS, u8::MAX);
+        // 3.187 us << 200 us minimum valid OOK pulse width
+        assert!(effective_ns > 0 && effective_ns < 200_000);
     }
 }

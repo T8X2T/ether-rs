@@ -4,6 +4,7 @@ pub use super::types::IrPinMode;
 use super::types::MAX_IR_TIMINGS;
 #[cfg(target_arch = "xtensa")]
 use crate::boards::board::{GrovePinA, GrovePinB, IrRxChannel, IrRxPin, IrTxPin, LedTxChannel};
+use crate::sys::bus_logic::{RMT_FILTER_CLK_HZ, compute_rmt_filter_threshold_ticks};
 #[cfg(target_arch = "xtensa")]
 use esp_hal::{
     Async,
@@ -15,8 +16,13 @@ use esp_hal::{
 };
 use heapless::Vec;
 const IR_GLITCH_THRESHOLD_US: u16 = 100;
+/// Hardware RMT RX glitch filter target (~3.2 us -> clamps to max 255 APB ticks = 3.187 us at 80 MHz,
+/// well below the ~300 us minimum valid IR pulse width for NEC/RC5/RC6/Sony/Samsung).
+pub const IR_HW_FILTER_TICKS: u8 = compute_rmt_filter_threshold_ticks(RMT_FILTER_CLK_HZ, 3_200);
 #[cfg(target_arch = "xtensa")]
-const RMT_IR_CODES: usize = 96;
+const RMT_IR_MEM_BLOCKS: u8 = 2;
+#[cfg(target_arch = "xtensa")]
+const RMT_IR_CODES: usize = (RMT_IR_MEM_BLOCKS as usize) * 48;
 
 /// Encodes one RMT pulse from an active-LOW IR demodulator (LOW = carrier mark `+`,
 /// HIGH = space `-`), rejecting `< 100 us` glitches and merging consecutive same-polarity pulses.
@@ -53,12 +59,13 @@ unsafe impl Send for IrTransceiver {}
 #[cfg(target_arch = "xtensa")]
 impl IrTransceiver {
     fn rx_config() -> RxChannelConfig {
-        // Blocks 4..=5 (memsize = 2 = 96 RX words at 1 MHz = 1 us/tick), disjoint from LED CH0 & RF RX CH6.
+        // Blocks 4..=5 (memsize = 2 = 96 RX words at 1 MHz = 1 us/tick), disjoint from LED CH0 (0..=3)
+        // and RF RX CH6 (6..=7). `filter_threshold` counts APB_CLK (80 MHz) ticks per TRM 37.3.5.3.
         RxChannelConfig::default()
             .with_clk_divider(80)
-            .with_filter_threshold(100)
+            .with_filter_threshold(IR_HW_FILTER_TICKS)
             .with_idle_threshold(15_000)
-            .with_memsize(2)
+            .with_memsize(RMT_IR_MEM_BLOCKS)
     }
 
     pub fn new(
@@ -331,5 +338,14 @@ mod tests {
             }
             assert_eq!(decode_ir(&rx_captured), Some(frame));
         }
+    }
+
+    #[test]
+    fn ir_hw_filter_stays_far_below_min_ir_pulse() {
+        let effective_ns =
+            crate::sys::bus_logic::rmt_filter_ticks_to_ns(RMT_FILTER_CLK_HZ, IR_HW_FILTER_TICKS);
+        assert_eq!(IR_HW_FILTER_TICKS, u8::MAX);
+        // 3.187 us << 300 us minimum valid IR pulse width
+        assert!(effective_ns > 0 && effective_ns < 300_000);
     }
 }

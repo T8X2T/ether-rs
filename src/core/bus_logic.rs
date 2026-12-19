@@ -256,6 +256,62 @@ pub const fn escalate_after_hw_scl_pulse(pulse_completed: bool, bus_busy: bool) 
     }
 }
 
+/// ESP32-S3 RMT RX glitch filter clock (`APB_CLK` = 80 MHz, TRM Section 37.3.5.3).
+pub const RMT_FILTER_CLK_HZ: u32 = 80_000_000;
+/// Maximum 8-bit `RMT_RX_FILTER_THRES_CHn` register value (`255` APB ticks = 3,187 ns at 80 MHz).
+pub const RMT_FILTER_MAX_TICKS: u8 = u8::MAX;
+
+/// Converts a desired RMT RX hardware glitch filter width (nanoseconds) into `APB_CLK` ticks,
+/// clamped to the 8-bit hardware register range `0..=255` (TRM Section 37.3.5.3).
+#[inline]
+pub const fn compute_rmt_filter_threshold_ticks(apb_clk_hz: u32, glitch_ns: u32) -> u8 {
+    if apb_clk_hz == 0 || glitch_ns == 0 {
+        return 0;
+    }
+    let ticks = ((glitch_ns as u64).saturating_mul(apb_clk_hz as u64)) / 1_000_000_000;
+    if ticks > RMT_FILTER_MAX_TICKS as u64 {
+        RMT_FILTER_MAX_TICKS
+    } else {
+        ticks as u8
+    }
+}
+
+/// Converts a desired RMT RX hardware glitch filter width (microseconds) into `APB_CLK` ticks,
+/// clamped to `0..=255`.
+#[cfg(test)]
+#[inline]
+pub const fn compute_rmt_filter_threshold_us(apb_clk_hz: u32, glitch_us: u32) -> u8 {
+    compute_rmt_filter_threshold_ticks(apb_clk_hz, glitch_us.saturating_mul(1_000))
+}
+
+/// Returns the effective hardware glitch rejection width in nanoseconds for `ticks` APB cycles.
+#[cfg(test)]
+#[inline]
+pub const fn rmt_filter_ticks_to_ns(apb_clk_hz: u32, ticks: u8) -> u32 {
+    if apb_clk_hz == 0 {
+        return 0;
+    }
+    (((ticks as u64) * 1_000_000_000) / (apb_clk_hz as u64)) as u32
+}
+
+/// Validates that two ESP32-S3 RMT RX channel block allocations (`4..8`) are non-empty,
+/// stay within the 4 RX blocks (`4..=7`), and do not overlap.
+#[inline]
+pub const fn rmt_rx_blocks_disjoint(ch_a: u8, mem_a: u8, ch_b: u8, mem_b: u8) -> bool {
+    if mem_a == 0 || mem_b == 0 || ch_a < 4 || ch_b < 4 {
+        return false;
+    }
+    let end_a = ch_a.saturating_add(mem_a);
+    let end_b = ch_b.saturating_add(mem_b);
+    if end_a > 8 || end_b > 8 {
+        return false;
+    }
+    end_a <= ch_b || end_b <= ch_a
+}
+
+// Compile-time guarantee that IR RX (CH4, 2 blocks) and Sub-GHz RX (CH6, 2 blocks) never overlap.
+const _: () = assert!(rmt_rx_blocks_disjoint(4, 2, 6, 2));
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -470,5 +526,39 @@ mod tests {
             escalate_after_hw_scl_pulse(false, false),
             I2cRecoveryAction::BitBangRebuild
         );
+    }
+
+    #[test]
+    fn rmt_rx_filter_ticks_clamping_and_disjoint_blocks() {
+        assert_eq!(compute_rmt_filter_threshold_ticks(RMT_FILTER_CLK_HZ, 0), 0);
+        assert_eq!(compute_rmt_filter_threshold_ticks(0, 1_000), 0);
+        // At 80 MHz APB: 1 us = 80 ticks, 2 us = 160 ticks, 3 us = 240 ticks
+        assert_eq!(
+            compute_rmt_filter_threshold_ticks(RMT_FILTER_CLK_HZ, 1_000),
+            80
+        );
+        assert_eq!(
+            compute_rmt_filter_threshold_us(RMT_FILTER_CLK_HZ, 2),
+            160
+        );
+        assert_eq!(
+            compute_rmt_filter_threshold_us(RMT_FILTER_CLK_HZ, 3),
+            240
+        );
+        // Anything >= 3.2 us clamps cleanly to u8::MAX (255 APB ticks = 3,187 ns)
+        assert_eq!(
+            compute_rmt_filter_threshold_us(RMT_FILTER_CLK_HZ, 100),
+            RMT_FILTER_MAX_TICKS
+        );
+        assert_eq!(
+            rmt_filter_ticks_to_ns(RMT_FILTER_CLK_HZ, RMT_FILTER_MAX_TICKS),
+            3_187
+        );
+
+        // CH4 (IR, memsize=2 -> blocks 4..6) and CH6 (Sub-GHz, memsize=2 -> blocks 6..8) are disjoint
+        assert!(rmt_rx_blocks_disjoint(4, 2, 6, 2));
+        assert!(!rmt_rx_blocks_disjoint(4, 3, 6, 2));
+        assert!(!rmt_rx_blocks_disjoint(6, 3, 4, 2));
+        assert!(!rmt_rx_blocks_disjoint(0, 2, 6, 2));
     }
 }
