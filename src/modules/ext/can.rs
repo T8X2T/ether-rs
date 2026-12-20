@@ -5,7 +5,7 @@ use core::fmt::Write;
 use heapless::String;
 
 /// Default bounded capacity for the live CAN sniffer table.
-pub const CAN_TABLE_CAPACITY: usize = 32;
+pub const CAN_TABLE_CAPACITY: usize = 24;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CanBitrate {

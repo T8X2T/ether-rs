@@ -6,7 +6,7 @@ use core::{
 };
 use heapless::String;
 
-pub const PROBE_TABLE_CAPACITY: usize = 32;
+pub const PROBE_TABLE_CAPACITY: usize = 24;
 
 static PROBE_SNIFFER_ACTIVE: AtomicBool = AtomicBool::new(false);
 

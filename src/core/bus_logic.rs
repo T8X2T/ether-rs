@@ -411,8 +411,8 @@ pub const fn should_step_down_main_menu_sd_freq(
 }
 
 /// Core 1 (`APP_CPU`) thread-mode executor stack size in bytes (16-byte aligned; async tasks live
-/// in the shared Embassy arena, so 8 KiB is ample for polling frames without shrinking DRAM heap).
-pub const CORE1_STACK_BYTES: usize = 8192;
+/// in the shared Embassy arena and large buffers live in `.bss`, so 5 KiB is ample for polling frames).
+pub const CORE1_STACK_BYTES: usize = 5120;
 const _: () = assert!(CORE1_STACK_BYTES.is_multiple_of(16));
 
 #[cfg(test)]

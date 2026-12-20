@@ -17,7 +17,7 @@ use esp_wifi::{
 
 static ACTIVE_WIFI_CH: AtomicU8 = AtomicU8::new(1);
 pub static WIFI_SNIFFER_QUEUE: Channel<CriticalSectionRawMutex, WifiApRecord, 16> = Channel::new();
-pub static WIFI_PROBE_QUEUE: Channel<CriticalSectionRawMutex, ProbeRequestHit, 16> = Channel::new();
+pub static WIFI_PROBE_QUEUE: Channel<CriticalSectionRawMutex, ProbeRequestHit, 8> = Channel::new();
 
 fn wifi_sniffer_cb(pkt: PromiscuousPkt<'_>) {
     let ch = ACTIVE_WIFI_CH.load(Ordering::Relaxed);
