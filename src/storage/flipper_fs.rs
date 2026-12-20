@@ -21,9 +21,7 @@ use core::fmt::Write;
 #[cfg(target_arch = "xtensa")]
 use core::sync::atomic::{AtomicU32, Ordering};
 #[cfg(target_arch = "xtensa")]
-use embassy_futures::block_on;
-#[cfg(target_arch = "xtensa")]
-use embassy_time::{Delay, Duration, Instant, with_timeout};
+use embassy_time::{Delay, Duration, Instant};
 #[cfg(target_arch = "xtensa")]
 use embedded_hal::{
     delay::DelayNs,
@@ -111,19 +109,42 @@ impl ErrorType for AsyncSpiBridge {
     type Error = AsyncSpiBridgeError;
 }
 
+/// Polls `fut` to completion with a noop waker until `timeout` elapses, checking
+/// `Instant::now()` directly so no `embassy_time::Timer` / executor waker is ever registered.
+#[cfg(target_arch = "xtensa")]
+fn block_on_with_deadline<F: core::future::Future>(
+    fut: F,
+    timeout: Duration,
+) -> Result<F::Output, ()> {
+    let deadline = Instant::now() + timeout;
+    let mut fut = core::pin::pin!(fut);
+    let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+    loop {
+        match fut.as_mut().poll(&mut cx) {
+            core::task::Poll::Ready(out) => return Ok(out),
+            core::task::Poll::Pending => {
+                if Instant::now() >= deadline {
+                    return Err(());
+                }
+                core::hint::spin_loop();
+            }
+        }
+    }
+}
+
 #[cfg(target_arch = "xtensa")]
 impl BlockingSpiDevice for AsyncSpiBridge {
     fn transaction(&mut self, operations: &mut [Operation<'_, u8>]) -> Result<(), Self::Error> {
         if is_sd_step_expired() {
             return Err(AsyncSpiBridgeError::Timeout);
         }
-        match block_on(with_timeout(
-            Duration::from_millis(SD_BRIDGE_TX_TIMEOUT_MS),
+        match block_on_with_deadline(
             self.0.transaction(operations),
-        )) {
+            Duration::from_millis(SD_BRIDGE_TX_TIMEOUT_MS),
+        ) {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => Err(AsyncSpiBridgeError::Spi(e)),
-            Err(_) => Err(AsyncSpiBridgeError::Timeout),
+            Err(()) => Err(AsyncSpiBridgeError::Timeout),
         }
     }
 }
