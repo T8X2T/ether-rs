@@ -20,11 +20,15 @@ pub struct BatteryTelemetry {
 
 pub struct BatteryMonitor {
     devs: PowerGaugeDevices,
+    last_valid: Option<BatteryTelemetry>,
 }
 
 impl BatteryMonitor {
     pub fn new(devs: PowerGaugeDevices) -> Self {
-        Self { devs }
+        Self {
+            devs,
+            last_valid: None,
+        }
     }
 
     pub fn i2c_bus(&self) -> &'static SharedI2cBus {
@@ -76,7 +80,7 @@ impl BatteryMonitor {
 
     pub async fn read_telemetry(&mut self) -> Result<BatteryTelemetry, ()> {
         let gauge_mv = self.read_gauge_u16(0x08).await;
-        let current_ma = self.read_gauge_u16(0x0C).await.unwrap_or(0) as i16;
+        let gauge_ma = self.read_gauge_u16(0x0C).await;
         let gauge_soc = self.read_gauge_u16(0x2C).await;
 
         let pmic_vbat = self.read_pmic_vbat_mv().await;
@@ -87,29 +91,53 @@ impl BatteryMonitor {
             return Err(());
         }
 
+        let prev = self.last_valid;
+
         let g_mv = gauge_mv.unwrap_or(0);
         let p_mv = pmic_vbat.unwrap_or(0);
         let voltage_mv = if (2500..=4500).contains(&g_mv) {
             g_mv
+        } else if let Some(last) = prev {
+            // Preserve last valid BQ27220 voltage across a transient single-chip NACK instead of
+            // jumping to BQ25896 ADC or 0 mV.
+            last.voltage_mv
         } else {
             p_mv
+        };
+
+        let current_ma = match gauge_ma {
+            Ok(raw) => raw as i16,
+            Err(()) => prev.map_or(0, |last| last.current_ma),
         };
 
         let soc_raw = gauge_soc.unwrap_or(0xFFFF);
         let soc_pct = if soc_raw <= 100 {
             soc_raw as u8
+        } else if let Some(last) = prev {
+            // Preserve last valid BQ27220 SoC across a transient NACK instead of jumping to a
+            // coarse linear voltage estimate.
+            last.soc_pct
         } else if voltage_mv >= 3300 {
             (((voltage_mv.clamp(3300, 4200) - 3300) as u32 * 100) / 900) as u8
         } else {
             0
         };
 
-        Ok(BatteryTelemetry {
+        let resolved_charge_state = match charge_state {
+            Ok(st) => st,
+            Err(()) => prev.map_or(ChargeState::NotCharging, |last| last.charge_state),
+        };
+
+        let telem = BatteryTelemetry {
             voltage_mv,
             current_ma,
             soc_pct,
-            charge_state: charge_state.unwrap_or(ChargeState::NotCharging),
-        })
+            charge_state: resolved_charge_state,
+        };
+        if (2500..=4500).contains(&telem.voltage_mv) {
+            self.last_valid = Some(telem);
+        }
+        Ok(telem)
     }
 
     async fn pmic_read_reg(&mut self, reg: u8) -> Result<u8, ()> {

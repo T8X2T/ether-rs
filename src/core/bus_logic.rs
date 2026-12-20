@@ -410,6 +410,25 @@ pub const fn should_step_down_main_menu_sd_freq(
     }
 }
 
+/// Minimum battery voltage delta (mV) required to trigger a status-bar redraw when SoC and
+/// charging state are unchanged, preventing FastCharging ADC jitter from flickering the header.
+pub const BATTERY_STATUS_MV_DEADBAND: u16 = 20;
+
+/// Returns `true` when the top status-bar battery display should be updated and redrawn.
+#[inline]
+pub const fn should_update_status_battery(
+    prev_soc: u8,
+    prev_mv: u16,
+    prev_charging: bool,
+    new_soc: u8,
+    new_mv: u16,
+    new_charging: bool,
+) -> bool {
+    new_soc != prev_soc
+        || new_charging != prev_charging
+        || prev_mv.abs_diff(new_mv) >= BATTERY_STATUS_MV_DEADBAND
+}
+
 /// Core 1 (`APP_CPU`) thread-mode executor stack size in bytes (16-byte aligned; async tasks live
 /// in the shared Embassy arena and large buffers live in `.bss`, so 5 KiB is ample for polling frames).
 pub const CORE1_STACK_BYTES: usize = 5120;
@@ -805,5 +824,27 @@ mod tests {
         ] {
             assert_eq!(task_core_affinity(task), CoreAffinity::Core0Pro);
         }
+    }
+
+    #[test]
+    fn battery_status_hysteresis_filters_small_mv_jitter() {
+        // Identical or sub-deadband (< 20 mV) jitter during FastCharging must not redraw status bar.
+        assert!(!should_update_status_battery(
+            86, 4134, true, 86, 4134, true
+        ));
+        assert!(!should_update_status_battery(
+            86, 4134, true, 86, 4120, true
+        ));
+        assert!(!should_update_status_battery(
+            86, 4134, true, 86, 4153, true
+        ));
+
+        // >= 20 mV change, SoC change, or charging-state change must trigger status-bar redraw.
+        assert!(should_update_status_battery(86, 4134, true, 86, 4154, true));
+        assert!(should_update_status_battery(86, 4134, true, 86, 4114, true));
+        assert!(should_update_status_battery(86, 4134, true, 87, 4134, true));
+        assert!(should_update_status_battery(
+            86, 4134, true, 86, 4134, false
+        ));
     }
 }

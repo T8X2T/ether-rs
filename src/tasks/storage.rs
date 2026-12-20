@@ -40,7 +40,8 @@ use crate::{
             APP_EVENTS, AppEvent, DUCKY_ABORT, DUCKY_STREAM, DuckyStreamMsg, IR_COMMANDS,
             IrCommand, LED_CONFIG_READY, MAIN_MENU_SD_KHZ, MSC_SD_REQ, MSC_SD_RESP, MscSdRequest,
             MscSdResponse, NFC_COMMANDS, NfcCommand, RF_COMMANDS, RfCommand, SCRIPT_COMMANDS,
-            SD_STATUS, STORAGE_COMMANDS, STORAGE_SLEEP_DONE, ScriptCommand, StorageCommand,
+            SD_MOUNTED, SD_STATUS, STORAGE_COMMANDS, STORAGE_SLEEP_DONE, ScriptCommand,
+            StorageCommand,
             TELEMETRY_SNAPSHOT, TaggedMscSdRequest, TaggedMscSdResponse, TaggedWebUiSdRequest,
             TaggedWebUiSdResponse, UI_CONFIG_READY, USB_COMMANDS, USB_MSC_ACTIVE, UsbCommand,
             WEBUI_SD_REQ, WEBUI_SD_RESP, WebUiSdRequest, WebUiSdResponse, active_keymap,
@@ -1191,6 +1192,7 @@ fn is_sd_device_error(err: &StorageError) -> bool {
 async fn mark_sd_unmounted(storage: &mut StorageManager) {
     storage.mark_uninit();
     MAIN_MENU_SD_KHZ.store(0, Ordering::Release);
+    SD_MOUNTED.store(false, Ordering::Release);
     {
         let mut snap = TELEMETRY_SNAPSHOT.lock().await;
         snap.sd_mounted = false;
@@ -1231,6 +1233,7 @@ pub async fn storage_task(dev: SdCardDevice) {
             snap.sd_mounted = true;
             snap.sd_capacity_bytes = cap;
         }
+        SD_MOUNTED.store(true, Ordering::Release);
         SD_STATUS.signal(true);
         let _ = APP_EVENTS.try_send(AppEvent::SdCapacity(cap));
         let led_pair = (cfg.led_color, cfg.led_brightness);
@@ -1243,6 +1246,7 @@ pub async fn storage_task(dev: SdCardDevice) {
     } else {
         println!("[sd] not mounted");
         MAIN_MENU_SD_KHZ.store(0, Ordering::Release);
+        SD_MOUNTED.store(false, Ordering::Release);
         {
             let mut snap = TELEMETRY_SNAPSHOT.lock().await;
             snap.sd_mounted = false;
@@ -1318,6 +1322,7 @@ pub async fn storage_task(dev: SdCardDevice) {
                         snap.sd_mounted = true;
                         snap.sd_capacity_bytes = cap;
                     }
+                    SD_MOUNTED.store(true, Ordering::Release);
                     SD_STATUS.signal(true);
                     let _ = APP_EVENTS.try_send(AppEvent::SdCapacity(cap));
                     {
@@ -1340,6 +1345,7 @@ pub async fn storage_task(dev: SdCardDevice) {
                     let mut slot = DIR_PAGE_STAGING.lock().await;
                     *slot = Some(match page_res {
                         Ok(p) => {
+                            SD_MOUNTED.store(true, Ordering::Release);
                             SD_STATUS.signal(true);
                             p
                         }

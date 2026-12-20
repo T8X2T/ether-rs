@@ -34,7 +34,7 @@ use crate::{
             IR_TELEMETRY, IrCommand, LED_COMMANDS, LedCommand, MSC_SD_RPC_GATE, NFC_COMMANDS,
             NFC_SLEEP_DONE, NRF24_COMMANDS, NfcCommand, Nrf24Command, POWER_COMMANDS, PowerCommand,
             RF_COMMANDS, RF_SLEEP_DONE, RF_TELEMETRY, RfCommand, RfTelemetry, SCRIPT_CANCEL_EPOCH,
-            SCRIPT_COMMANDS, SCRIPT_INPUT, SCRIPT_RUNNING, SD_QUIESCING, SD_STATUS,
+            SCRIPT_COMMANDS, SCRIPT_INPUT, SCRIPT_RUNNING, SD_MOUNTED, SD_QUIESCING, SD_STATUS,
             SLEEP_QUIESCE_SEQ, SLEEP_READY,
             STORAGE_COMMANDS, STORAGE_SLEEP_DONE, ScriptCommand, StorageCommand, UI_CONFIG_READY,
             UI_FIRST_FRAME_EXT, UI_FIRST_FRAME_USB, USB_COMMANDS, USB_JIGGLER_ACTIVE,
@@ -1738,6 +1738,11 @@ async fn handle_app_event(
             }
         }
         AppEvent::SdCapacity(bytes) => {
+            let mounted = SD_MOUNTED.load(Ordering::Acquire);
+            if dash.sd_mounted != mounted {
+                dash.sd_mounted = mounted;
+                dash.dirty_status = true;
+            }
             dash.set_sd_capacity(bytes);
         }
         AppEvent::ConfigLoaded => {
@@ -2025,6 +2030,21 @@ pub async fn ui_task(
     dash.usb_msc_enabled = usb_cfg.usb_msc_enabled;
     dash.serial_cli_enabled = usb_cfg.serial_cli_enabled;
 
+    // Sync authoritative SD mount state and any already-available battery reading before
+    // illuminating the backlight so the very first frame never flashes "NO SD" or "100% 4.20V".
+    dash.sd_mounted = SD_MOUNTED.load(Ordering::Acquire);
+    let mut battery_initialized = false;
+    while let Ok(bat) = BATTERY_TELEMETRY.try_receive() {
+        dash.battery_soc = bat.soc_pct;
+        dash.battery_mv = bat.voltage_mv;
+        dash.battery_ma = bat.current_ma;
+        dash.battery_charging = matches!(
+            bat.charge_state,
+            ChargeState::PreCharge | ChargeState::FastCharging
+        );
+        battery_initialized = true;
+    }
+
     dash.render_dirty(&mut display).await;
     display.set_brightness(dash.display_brightness);
     UI_FIRST_FRAME_USB.signal(());
@@ -2163,26 +2183,45 @@ pub async fn ui_task(
                 }
             },
             Either3::First(Either6::Third(bat)) => {
-                dash.battery_soc = bat.soc_pct;
-                dash.battery_mv = bat.voltage_mv;
-                dash.battery_ma = bat.current_ma;
-                dash.battery_charging = matches!(
+                let charging = matches!(
                     bat.charge_state,
                     ChargeState::PreCharge | ChargeState::FastCharging
                 );
-                dash.dirty_status = true;
+                let status_changed = !battery_initialized
+                    || crate::sys::bus_logic::should_update_status_battery(
+                        dash.battery_soc,
+                        dash.battery_mv,
+                        dash.battery_charging,
+                        bat.soc_pct,
+                        bat.voltage_mv,
+                        charging,
+                    );
+                dash.battery_ma = bat.current_ma;
+                if status_changed {
+                    dash.battery_soc = bat.soc_pct;
+                    dash.battery_mv = bat.voltage_mv;
+                    dash.battery_charging = charging;
+                    dash.dirty_status = true;
+                    battery_initialized = true;
+                }
                 if dash.active_view == ActiveView::BatteryPmic {
+                    dash.battery_soc = bat.soc_pct;
+                    dash.battery_mv = bat.voltage_mv;
+                    dash.battery_charging = charging;
                     dash.dirty_body = true;
                 }
             }
-            Either3::First(Either6::Fourth(mounted)) => {
-                dash.sd_mounted = mounted;
-                dash.dirty_status = true;
-                if matches!(
-                    dash.active_view,
-                    ActiveView::SdInfo | ActiveView::FileBrowser(_)
-                ) {
-                    dash.dirty_body = true;
+            Either3::First(Either6::Fourth(_mounted)) => {
+                let mounted = SD_MOUNTED.load(Ordering::Acquire);
+                if dash.sd_mounted != mounted {
+                    dash.sd_mounted = mounted;
+                    dash.dirty_status = true;
+                    if matches!(
+                        dash.active_view,
+                        ActiveView::SdInfo | ActiveView::FileBrowser(_)
+                    ) {
+                        dash.dirty_body = true;
+                    }
                 }
             }
             Either3::First(Either6::Fifth(ir_ev)) => {
@@ -2325,6 +2364,18 @@ pub async fn ui_task(
             if matches!(
                 dash.active_view,
                 ActiveView::DeviceInfo | ActiveView::BatteryPmic
+            ) {
+                dash.dirty_body = true;
+            }
+        }
+
+        let sd_now = SD_MOUNTED.load(Ordering::Acquire);
+        if sd_now != dash.sd_mounted {
+            dash.sd_mounted = sd_now;
+            dash.dirty_status = true;
+            if matches!(
+                dash.active_view,
+                ActiveView::SdInfo | ActiveView::FileBrowser(_)
             ) {
                 dash.dirty_body = true;
             }

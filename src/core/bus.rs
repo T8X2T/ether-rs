@@ -796,6 +796,8 @@ pub fn load_soc_temp_c_x10() -> Option<i16> {
     let raw = SOC_TEMP_C_X10.load(Ordering::Acquire);
     (raw != SOC_TEMP_UNAVAILABLE).then_some(raw)
 }
+/// Authoritative cross-core SD card mount status updated by `storage_task` and read by `ui_task`.
+pub static SD_MOUNTED: AtomicBool = AtomicBool::new(false);
 pub static SD_STATUS: Signal<CriticalSectionRawMutex, bool> = Signal::new();
 pub static APP_EVENTS: Channel<CriticalSectionRawMutex, AppEvent, 32> = Channel::new();
 
