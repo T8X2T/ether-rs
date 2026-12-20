@@ -72,6 +72,10 @@ impl<'d> WifiNetSession<'d> {
             ..Default::default()
         };
         controller.set_configuration(&Configuration::AccessPoint(ap_cfg))?;
+        esp_println::println!(
+            "[wifi] start SoftAP (internal_free={} B)",
+            esp_alloc::HEAP.free_caps(esp_alloc::MemoryCapability::Internal.into())
+        );
         controller.start_async().await?;
 
         let net_cfg = NetConfig::ipv4_static(StaticConfigV4 {
@@ -110,6 +114,10 @@ impl<'d> WifiNetSession<'d> {
             ..Default::default()
         };
         controller.set_configuration(&Configuration::Client(sta_cfg))?;
+        esp_println::println!(
+            "[wifi] start STA (internal_free={} B)",
+            esp_alloc::HEAP.free_caps(esp_alloc::MemoryCapability::Internal.into())
+        );
         controller.start_async().await?;
 
         let net_cfg = NetConfig::dhcpv4(Default::default());

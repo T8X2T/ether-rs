@@ -252,15 +252,21 @@ async fn main(spawner: Spawner) {
     #[cfg(feature = "has-battery-gauge")]
     wdt0.feed();
 
-    // 64 KiB in reclaimed .dram2_uninit (dram2_seg is ~72 KiB) + 24 KiB in primary dram_seg = 88 KiB internal DRAM heap
-    // (registered first so esp-wifi / DMA allocations stay in internal RAM), followed by external OPI PSRAM.
-    esp_alloc::heap_allocator!(#[unsafe(link_section = ".dram2_uninit")] size: 64 * 1024);
+    // 71 KiB in reclaimed .dram2_uninit (dram2_seg is 73,744 B) + 24 KiB in primary dram_seg =
+    // 95 KiB internal DRAM heap (registered first so esp-wifi / DMA stay in internal RAM),
+    // followed by external OPI PSRAM.
+    esp_alloc::heap_allocator!(#[unsafe(link_section = ".dram2_uninit")] size: 71 * 1024);
     esp_alloc::heap_allocator!(size: 24 * 1024);
     let (_, psram_bytes) = esp_hal::psram::psram_raw_parts(&psram);
     if psram_bytes > 0 {
         esp_alloc::psram_allocator!(psram, esp_hal::psram);
     }
-    println!("[boot] PSRAM: {} KiB", psram_bytes / 1024);
+    let int_free_boot = esp_alloc::HEAP.free_caps(esp_alloc::MemoryCapability::Internal.into());
+    println!(
+        "[boot] Heap: internal_free={} KiB, PSRAM={} KiB",
+        int_free_boot / 1024,
+        psram_bytes / 1024
+    );
 
     #[cfg(any(feature = "has-wifi", feature = "has-ble"))]
     let timg1 = TimerGroup::new(timg1);
@@ -280,6 +286,11 @@ async fn main(spawner: Spawner) {
     #[cfg(any(feature = "has-wifi", feature = "has-ble"))]
     let wifi_ctrl: &'static EspWifiController<'static> =
         ESP_WIFI_CTRL.init(esp_wifi::init(timg1.timer0, rng).expect("esp-wifi init"));
+    #[cfg(any(feature = "has-wifi", feature = "has-ble"))]
+    println!(
+        "[boot] esp-wifi init ok (internal_free={} B)",
+        esp_alloc::HEAP.free_caps(esp_alloc::MemoryCapability::Internal.into())
+    );
 
     let sw_int = SoftwareInterruptControl::new(sw_interrupt);
     let hp_exec = HP_EXECUTOR.init(InterruptExecutor::new(sw_int.software_interrupt0));

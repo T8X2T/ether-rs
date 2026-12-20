@@ -59,6 +59,10 @@ impl<'d> WifiScanner<'d> {
     ) -> Result<Self, WifiError> {
         let (mut controller, interfaces) = esp_wifi::wifi::new(init, wifi)?;
         controller.set_configuration(&Configuration::Client(ClientConfiguration::default()))?;
+        esp_println::println!(
+            "[wifi] start STA sniffer (internal_free={} B)",
+            esp_alloc::HEAP.free_caps(esp_alloc::MemoryCapability::Internal.into())
+        );
         controller.start_async().await?;
 
         let mut sniffer = interfaces.sniffer;
@@ -80,6 +84,10 @@ impl<'d> WifiScanner<'d> {
     ) -> Result<Self, WifiError> {
         let (mut controller, interfaces) = esp_wifi::wifi::new(init, wifi)?;
         controller.set_configuration(&Configuration::Client(ClientConfiguration::default()))?;
+        esp_println::println!(
+            "[wifi] start TX-only STA (internal_free={} B)",
+            esp_alloc::HEAP.free_caps(esp_alloc::MemoryCapability::Internal.into())
+        );
         controller.start_async().await?;
 
         Ok(Self {
