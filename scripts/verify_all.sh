@@ -4,6 +4,10 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
+if [[ -d "${HOME}/.local/espressif-qemu/qemu/bin" ]]; then
+    export PATH="${HOME}/.local/espressif-qemu/qemu/bin:${PATH}"
+fi
+
 RUN_QEMU="auto"
 for arg in "$@"; do
     case "$arg" in

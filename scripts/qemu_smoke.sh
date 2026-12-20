@@ -2,6 +2,9 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [[ -d "${HOME}/.local/espressif-qemu/qemu/bin" ]]; then
+    export PATH="${HOME}/.local/espressif-qemu/qemu/bin:${PATH}"
+fi
 ELF_PATH="${1:-$ROOT_DIR/target/xtensa-esp32s3-none-elf/release/ether-rs}"
 BOOT_SECS="${QEMU_BOOT_SECS:-6}"
 
