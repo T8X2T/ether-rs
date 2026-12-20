@@ -115,6 +115,7 @@ pub struct ScriptVm {
 }
 
 impl ScriptVm {
+    #[cfg_attr(target_arch = "xtensa", allow(dead_code))]
     pub const fn new() -> Self {
         Self {
             vars: Vec::new(),
@@ -123,6 +124,24 @@ impl ScriptVm {
             scope_depth: 0,
             steps: 0,
             max_steps: DEFAULT_MAX_STEPS,
+        }
+    }
+
+    /// Initializes a `ScriptVm` directly in `.bss` without constructing a ~5.9 KiB temporary on
+    /// Core 0's stack.
+    #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
+    pub fn init_in_place(slot: &mut core::mem::MaybeUninit<Self>) -> &mut Self {
+        let ptr = slot.as_mut_ptr();
+        // SAFETY: Every field of `ScriptVm` is initialized via `addr_of_mut!` + `write` before
+        // returning `&mut Self` from `assume_init_mut()`.
+        unsafe {
+            core::ptr::addr_of_mut!((*ptr).vars).write(Vec::new());
+            core::ptr::addr_of_mut!((*ptr).funcs).write(Vec::new());
+            core::ptr::addr_of_mut!((*ptr).frames).write(Vec::new());
+            core::ptr::addr_of_mut!((*ptr).scope_depth).write(0);
+            core::ptr::addr_of_mut!((*ptr).steps).write(0);
+            core::ptr::addr_of_mut!((*ptr).max_steps).write(DEFAULT_MAX_STEPS);
+            slot.assume_init_mut()
         }
     }
 

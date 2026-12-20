@@ -273,13 +273,50 @@ pub fn init_app_core_stack(
     unsafe { slot.assume_init_mut() }
 }
 
+/// Initializes a `StaticCell<ScriptVm>` directly in `.bss` (zero stack temporary on Core 0).
+#[allow(clippy::mut_from_ref)]
+pub fn init_script_vm(cell: &'static StaticCell<ScriptVm>) -> &'static mut ScriptVm {
+    ScriptVm::init_in_place(cell.uninit())
+}
+
+/// One-time exclusive take cell for large `const`-initialized statics (avoids constructing an
+/// 8+ KiB temporary on Core 0's stack during boot).
+pub struct StaticTake<T> {
+    taken: core::sync::atomic::AtomicBool,
+    value: core::cell::UnsafeCell<T>,
+}
+
+// SAFETY: `StaticTake::take` enforces single-owner transfer via an atomic `swap(true, AcqRel)`.
+unsafe impl<T: Send> Sync for StaticTake<T> {}
+
+impl<T> StaticTake<T> {
+    pub const fn new(value: T) -> Self {
+        Self {
+            taken: core::sync::atomic::AtomicBool::new(false),
+            value: core::cell::UnsafeCell::new(value),
+        }
+    }
+
+    #[allow(clippy::mut_from_ref)]
+    pub fn take(&'static self) -> Option<&'static mut T> {
+        if self
+            .taken
+            .swap(true, core::sync::atomic::Ordering::AcqRel)
+        {
+            return None;
+        }
+        // SAFETY: The atomic `swap` guarantees at most one caller ever obtains `&'static mut T`.
+        Some(unsafe { &mut *self.value.get() })
+    }
+}
+
 pub static HP_EXECUTOR: StaticCell<InterruptExecutor<0>> = StaticCell::new();
 pub static APP_CORE_EXECUTOR: StaticCell<Executor> = StaticCell::new();
 pub static APP_CORE_STACK: StaticCell<Stack<CORE1_STACK_BYTES>> = StaticCell::new();
 #[cfg(any(feature = "has-wifi", feature = "has-ble"))]
 pub static ESP_WIFI_CTRL: StaticCell<EspWifiController<'static>> = StaticCell::new();
 pub static DISPLAY_STRIP_BUF: StaticCell<AlignedBytes<DISPLAY_STRIP_BUF_BYTES>> = StaticCell::new();
-pub static DASHBOARD_STATE: StaticCell<DashboardState> = StaticCell::new();
+pub static DASHBOARD_STATE: StaticTake<DashboardState> = StaticTake::new(DashboardState::new_const());
 
 pub static DIR_PAGE_STAGING: StagingSlot<DirPage> = StagingSlot::new();
 pub static FILE_PREVIEW_STAGING: StagingSlot<FilePreview> = StagingSlot::new();

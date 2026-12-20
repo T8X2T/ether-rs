@@ -318,6 +318,23 @@ pub struct MenuNavigator {
 }
 
 impl MenuNavigator {
+    pub const fn empty_const() -> Self {
+        Self {
+            current: MenuId::Root,
+            list: OptionList::new(MenuId::Root.title()),
+            selected: 0,
+            stack: Vec::new(),
+        }
+    }
+
+    pub fn init_root(&mut self) {
+        self.current = MenuId::Root;
+        self.list = build_menu(MenuId::Root);
+        self.selected = 0;
+        self.stack.clear();
+    }
+
+    #[cfg_attr(target_arch = "xtensa", allow(dead_code))]
     pub fn new() -> Self {
         Self {
             current: MenuId::Root,

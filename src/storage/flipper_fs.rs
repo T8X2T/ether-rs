@@ -580,6 +580,17 @@ pub struct FilePreview {
 }
 
 impl FilePreview {
+    pub const fn empty_const(folder: EtherFolder) -> Self {
+        Self {
+            folder,
+            name: String::new(),
+            size_bytes: 0,
+            line_count: 0,
+            lines: Vec::new(),
+            ir_signals: Vec::new(),
+        }
+    }
+
     pub fn empty(folder: EtherFolder, name: &str) -> Self {
         let mut s = String::new();
         let _ = s.push_str(name);

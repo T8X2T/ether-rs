@@ -498,15 +498,13 @@ impl DrawPalette {
 }
 
 impl DashboardState {
-    pub fn new() -> Self {
-        let mut rssi_history = Deque::new();
-        let _ = rssi_history.push_back(-110);
+    pub const fn new_const() -> Self {
         Self {
-            nav: MenuNavigator::new(),
+            nav: MenuNavigator::empty_const(),
             active_view: ActiveView::Menu,
             active_title: MenuId::Root.title(),
             freq_mhz: 433.92,
-            rssi_history,
+            rssi_history: Deque::new(),
             pulse_count: 0,
             last_decoded: None,
             last_ir: None,
@@ -563,11 +561,7 @@ impl DashboardState {
             usb_msc_mounted: false,
             usb_msc_reads: 0,
             usb_msc_writes: 0,
-            dir_path: {
-                let mut p = String::new();
-                let _ = p.push('/');
-                p
-            },
+            dir_path: String::new(),
             dir_page: DirPage {
                 folder: EtherFolder::SubGhz,
                 entries: Vec::new(),
@@ -580,12 +574,8 @@ impl DashboardState {
             dir_selected: 0,
             dir_loading: false,
             sd_cap_bytes: 0,
-            sd_cap_label: {
-                let mut s = String::new();
-                let _ = s.push_str("0 B");
-                s
-            },
-            file_preview: FilePreview::empty(EtherFolder::SubGhz, ""),
+            sd_cap_label: String::new(),
+            file_preview: FilePreview::empty_const(EtherFolder::SubGhz),
             file_action_selected: 0,
             file_action_target: String::new(),
             file_action_display: String::new(),
@@ -669,6 +659,26 @@ impl DashboardState {
             dirty_status: true,
             dirty_body: true,
         }
+    }
+
+    pub fn init_defaults(&mut self) {
+        self.nav.init_root();
+        if self.rssi_history.is_empty() {
+            let _ = self.rssi_history.push_back(-110);
+        }
+        if self.dir_path.is_empty() {
+            let _ = self.dir_path.push('/');
+        }
+        if self.sd_cap_label.is_empty() {
+            let _ = self.sd_cap_label.push_str("0 B");
+        }
+    }
+
+    #[cfg_attr(target_arch = "xtensa", allow(dead_code))]
+    pub fn new() -> Self {
+        let mut s = Self::new_const();
+        s.init_defaults();
+        s
     }
 
     pub fn show_toast(&mut self, msg: &'static str) {

@@ -12,9 +12,43 @@ use crate::{
     },
 };
 use core::{fmt::Write as _, sync::atomic::Ordering};
-use embedded_io_async::{Read, Write};
+use embassy_time::{Duration, Timer};
+use embedded_io_async::{ErrorType, Write};
 use esp_hal::usb_serial_jtag::UsbSerialJtag;
 use heapless::String;
+
+/// Lightweight async writer that routes CLI replies to `UART0` via `esp_println::print!`
+/// (used when commands arrive over `UART0`, e.g. in QEMU `-nographic` interactive tests).
+struct Uart0CliWriter;
+
+impl ErrorType for Uart0CliWriter {
+    type Error = core::convert::Infallible;
+}
+
+impl Write for Uart0CliWriter {
+    async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+        if let Ok(s) = core::str::from_utf8(buf) {
+            esp_println::print!("{}", s);
+        }
+        Ok(buf.len())
+    }
+
+    async fn flush(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+/// Non-blocking drain of one byte from ESP32-S3 `UART0` RX FIFO without touching GPIO43/GPIO44
+/// pin muxing (idle/empty on physical T-Embed hardware; fed by host stdin in QEMU `-nographic`).
+#[inline]
+fn try_read_uart0_byte() -> Option<u8> {
+    let regs = esp_hal::peripherals::UART0::regs();
+    if regs.status().read().rxfifo_cnt().bits() > 0 {
+        Some(regs.fifo().read().rxfifo_rd_byte().bits())
+    } else {
+        None
+    }
+}
 
 struct StorageRpcSectorIo;
 
@@ -106,26 +140,42 @@ pub async fn dispatch_cli_command<W: Write>(cmd: CliCommand, tx: &mut W) {
 #[embassy_executor::task]
 pub async fn cli_task(usb: esp_hal::peripherals::USB_DEVICE<'static>) {
     let (mut rx, mut tx) = UsbSerialJtag::new(usb).into_async().split();
-    let mut line_buf = LineBuffer::new();
+    let mut usb_line_buf = LineBuffer::new();
+    let mut uart0_line_buf = LineBuffer::new();
+    let mut uart0_tx = Uart0CliWriter;
     let mut rx_buf = [0u8; 32];
 
     let _ = tx.write_all(b"\r\nether> ").await;
     let _ = tx.flush().await;
+    esp_println::println!("ether> ");
 
     loop {
-        let n = match rx.read(&mut rx_buf).await {
-            Ok(0) | Err(_) => continue,
-            Ok(n) => n,
-        };
-
-        for &b in &rx_buf[..n] {
-            let Some(line) = line_buf.push_byte(b) else {
+        let mut active = false;
+        let n = rx.drain_rx_fifo(&mut rx_buf);
+        if n > 0 {
+            active = true;
+            for &b in &rx_buf[..n] {
+                let Some(line) = usb_line_buf.push_byte(b) else {
+                    continue;
+                };
+                let Some(cmd) = parse_cli_line(line) else {
+                    continue;
+                };
+                dispatch_cli_command(cmd, &mut tx).await;
+            }
+        }
+        while let Some(b) = try_read_uart0_byte() {
+            active = true;
+            let Some(line) = uart0_line_buf.push_byte(b) else {
                 continue;
             };
             let Some(cmd) = parse_cli_line(line) else {
                 continue;
             };
-            dispatch_cli_command(cmd, &mut tx).await;
+            dispatch_cli_command(cmd, &mut uart0_tx).await;
+        }
+        if !active {
+            Timer::after(Duration::from_millis(15)).await;
         }
     }
 }

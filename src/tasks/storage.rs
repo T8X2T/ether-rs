@@ -72,16 +72,16 @@ use embassy_futures::{
     select::{Either, Either3, select, select3},
     yield_now,
 };
-use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, mutex::Mutex};
 use embassy_time::{Duration, Timer};
 use esp_println::println;
 use heapless::{String, Vec};
+#[cfg(feature = "has-gps")]
 use static_cell::StaticCell;
 
 const SD_CHUNK_BYTES: usize = 512;
 
-/// `.bss`-backed scratch storage for `copy_or_move_entry_chunked` (~15.1 KiB) so these large
-/// queues and sector buffer are never embedded inside `storage_task`'s Embassy task-arena future.
+/// On-demand heap-allocated scratch storage for `copy_or_move_entry_chunked` (~14.6 KiB) so it
+/// consumes zero permanent `.bss` and is never embedded inside `storage_task`'s task-arena future.
 struct CopyMoveScratch {
     work: Vec<(String<128>, String<128>), 32>,
     dirs_to_delete: Vec<(String<128>, String<16>), 32>,
@@ -90,29 +90,24 @@ struct CopyMoveScratch {
 }
 
 impl CopyMoveScratch {
-    fn init_in_place(slot: &mut core::mem::MaybeUninit<Self>) -> &mut Self {
-        let ptr = slot.as_mut_ptr();
-        // SAFETY: Every field of `CopyMoveScratch` is initialized via `ptr::write` / `write_bytes`
-        // on the aligned `MaybeUninit<CopyMoveScratch>` storage before calling `assume_init_mut()`.
+    fn alloc_boxed() -> Option<alloc::boxed::Box<Self>> {
+        let layout = core::alloc::Layout::new::<Self>();
+        // SAFETY: `layout` has non-zero size (`CopyMoveScratch` > 14 KiB). We check for null
+        // before initializing every field in-place via `addr_of_mut!` + `write` / `write_bytes`
+        // and transferring ownership to `Box::from_raw` matching the global allocator layout.
         unsafe {
-            core::ptr::addr_of_mut!((*ptr).work).write(Vec::new());
-            core::ptr::addr_of_mut!((*ptr).dirs_to_delete).write(Vec::new());
-            core::ptr::addr_of_mut!((*ptr).children).write(Vec::new());
-            core::ptr::write_bytes(core::ptr::addr_of_mut!((*ptr).buf), 0, 1);
-            slot.assume_init_mut()
+            let raw = alloc::alloc::alloc(layout) as *mut Self;
+            if raw.is_null() {
+                return None;
+            }
+            core::ptr::addr_of_mut!((*raw).work).write(Vec::new());
+            core::ptr::addr_of_mut!((*raw).dirs_to_delete).write(Vec::new());
+            core::ptr::addr_of_mut!((*raw).children).write(Vec::new());
+            core::ptr::write_bytes(core::ptr::addr_of_mut!((*raw).buf), 0, 1);
+            Some(alloc::boxed::Box::from_raw(raw))
         }
     }
-
-    fn clear(&mut self) {
-        self.work.clear();
-        self.dirs_to_delete.clear();
-        self.children.clear();
-    }
 }
-
-static COPY_MOVE_SCRATCH_PTR: Mutex<CriticalSectionRawMutex, Option<&'static mut CopyMoveScratch>> =
-    Mutex::new(None);
-static COPY_MOVE_SCRATCH_CELL: StaticCell<CopyMoveScratch> = StaticCell::new();
 
 #[cfg(feature = "has-gps")]
 struct WardriveSession {
@@ -129,17 +124,23 @@ struct WardriveSession {
 
 #[cfg(feature = "has-gps")]
 impl WardriveSession {
-    const fn new() -> Self {
-        Self {
-            seen: WigleSeenSet::new(),
-            buf: [0u8; SD_CHUNK_BYTES],
-            buf_len: 0,
-            filename: String::new(),
-            active: false,
-            wifi_logged: 0,
-            ble_logged: 0,
-            rows_written: 0,
-            pending_rows: 0,
+    #[allow(clippy::mut_from_ref)]
+    fn init_in_place(cell: &'static StaticCell<Self>) -> &'static mut Self {
+        let slot = cell.uninit();
+        let ptr = slot.as_mut_ptr();
+        // SAFETY: `StaticCell::uninit()` guarantees one-time exclusive initialization, and every
+        // field of `WardriveSession` is initialized before `assume_init_mut()`.
+        unsafe {
+            core::ptr::addr_of_mut!((*ptr).seen).write(WigleSeenSet::new());
+            core::ptr::write_bytes(core::ptr::addr_of_mut!((*ptr).buf), 0, 1);
+            core::ptr::addr_of_mut!((*ptr).buf_len).write(0);
+            core::ptr::addr_of_mut!((*ptr).filename).write(String::new());
+            core::ptr::addr_of_mut!((*ptr).active).write(false);
+            core::ptr::addr_of_mut!((*ptr).wifi_logged).write(0);
+            core::ptr::addr_of_mut!((*ptr).ble_logged).write(0);
+            core::ptr::addr_of_mut!((*ptr).rows_written).write(0);
+            core::ptr::addr_of_mut!((*ptr).pending_rows).write(0);
+            slot.assume_init_mut()
         }
     }
 
@@ -371,6 +372,7 @@ async fn ensure_capture_seq(
 /// Performs mount/init sequence across separate SPI-gated steps with cooperative yields,
 /// negotiating an adaptive high-speed SD data clock (`20 -> 16 MHz`) with GP-SPI2 timing
 /// compensation verified via a lightweight LBA 0 read + MBR boot-signature check.
+#[inline(never)]
 async fn mount_and_init_chunked(
     storage: &mut StorageManager,
     spi_bus: &mut SdSpiBus,
@@ -478,6 +480,7 @@ async fn mount_and_init_chunked(
     Some((cap, cfg))
 }
 
+#[inline(never)]
 async fn inspect_path_chunked(
     storage: &mut StorageManager,
     spi_bus: SdSpiBus,
@@ -521,6 +524,7 @@ async fn inspect_path_chunked(
 }
 
 /// Loads up to `VIEWER_WINDOW_BYTES` (2 KiB) at `window_offset` into `FILE_VIEWER_STAGING` in 512 B chunks.
+#[inline(never)]
 async fn load_viewer_window_chunked(
     storage: &mut StorageManager,
     spi_bus: SdSpiBus,
@@ -575,6 +579,7 @@ async fn load_viewer_window_chunked(
     Ok(())
 }
 
+#[inline(never)]
 async fn load_sub_chunked(
     storage: &mut StorageManager,
     spi_bus: SdSpiBus,
@@ -626,6 +631,7 @@ async fn load_sub_chunked(
     Ok(out)
 }
 
+#[inline(never)]
 async fn load_ir_signal_chunked(
     storage: &mut StorageManager,
     spi_bus: SdSpiBus,
@@ -688,6 +694,7 @@ async fn load_ir_signal_chunked(
     Ok(sig)
 }
 
+#[inline(never)]
 async fn load_nfc_chunked(
     storage: &mut StorageManager,
     spi_bus: SdSpiBus,
@@ -733,6 +740,7 @@ async fn load_nfc_chunked(
     Ok(())
 }
 
+#[inline(never)]
 async fn save_sub_raw_chunked(
     storage: &mut StorageManager,
     spi_bus: SdSpiBus,
@@ -778,6 +786,7 @@ async fn save_sub_raw_chunked(
     Ok(())
 }
 
+#[inline(never)]
 async fn save_ir_raw_chunked(
     storage: &mut StorageManager,
     spi_bus: SdSpiBus,
@@ -829,6 +838,7 @@ async fn save_ir_raw_chunked(
     Ok(())
 }
 
+#[inline(never)]
 async fn save_nfc_dump_chunked(
     storage: &mut StorageManager,
     spi_bus: SdSpiBus,
@@ -1008,6 +1018,7 @@ async fn copy_single_file_chunked(
 }
 
 /// Copies or moves a file or directory tree (iterative bounded stack of depth <= 8, 512 B chunks, zero heap).
+#[inline(never)]
 async fn copy_or_move_entry_chunked(
     storage: &mut StorageManager,
     spi_bus: SdSpiBus,
@@ -1035,10 +1046,7 @@ async fn copy_or_move_entry_chunked(
         return Err(StorageError::EndOfFile);
     }
 
-    let mut scratch_guard = COPY_MOVE_SCRATCH_PTR.lock().await;
-    let scratch = scratch_guard
-        .get_or_insert_with(|| CopyMoveScratch::init_in_place(COPY_MOVE_SCRATCH_CELL.uninit()));
-    scratch.clear();
+    let mut scratch = CopyMoveScratch::alloc_boxed().ok_or(StorageError::NotEnoughSpace)?;
 
     if !is_dir {
         dst_short =
@@ -1210,7 +1218,7 @@ pub async fn storage_task(dev: SdCardDevice) {
     };
     let mut storage = StorageManager::new(dev);
     #[cfg(feature = "has-gps")]
-    let wardrive = WARDRIVE_SESSION_CELL.init(WardriveSession::new());
+    let wardrive = WardriveSession::init_in_place(&WARDRIVE_SESSION_CELL);
     let mut sub_seq: Option<u16> = None;
     let mut ir_seq: Option<u16> = None;
     let mut nfc_seq: Option<u16> = None;
@@ -2175,6 +2183,7 @@ pub async fn storage_task(dev: SdCardDevice) {
     }
 }
 
+#[inline(never)]
 async fn handle_msc_sd_req(
     storage: &mut StorageManager,
     spi_bus: SdSpiBus,
@@ -2242,6 +2251,7 @@ async fn handle_msc_sd_req(
     MSC_SD_RESP.signal(TaggedMscSdResponse { req_id, resp });
 }
 
+#[inline(never)]
 async fn handle_webui_sd_req(
     storage: &mut StorageManager,
     spi_bus: SdSpiBus,

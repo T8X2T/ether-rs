@@ -58,16 +58,15 @@ struct AudioScratch {
 }
 
 impl AudioScratch {
-    const fn new() -> Self {
-        Self {
-            dma_buf: [0u8; DMA_CIRCULAR_BYTES],
-            rtttl_buf: [0u8; 1024],
-            sd_chunk: [0u8; 512],
-            stereo_pcm: [0i16; 512],
-            pdm_pop_buf: [0u8; 1024],
-            pdm_rem_buf: [0u8; PDM_BYTES_PER_SAMPLE],
-            mono_pcm: [0i16; 256],
-            wav_sector: [0u8; 512],
+    #[allow(clippy::mut_from_ref)]
+    fn init_in_place(cell: &'static StaticCell<Self>) -> &'static mut Self {
+        let slot = cell.uninit();
+        // SAFETY: `StaticCell::uninit()` enforces one-time exclusive initialization via an atomic
+        // flag, and all fields of `AudioScratch` are primitive byte/i16 arrays for which all-zero
+        // bytes are a valid bit pattern. Initializing in-place avoids a 12.8 KiB stack temporary.
+        unsafe {
+            core::ptr::write_bytes(slot.as_mut_ptr(), 0, 1);
+            slot.assume_init_mut()
         }
     }
 }
@@ -90,7 +89,7 @@ unsafe fn rx_descriptors_exclusive() -> &'static mut [DmaDescriptor] {
 
 #[embassy_executor::task]
 pub async fn audio_task(mut audio: AudioResources) {
-    let scratch = AUDIO_SCRATCH.init(AudioScratch::new());
+    let scratch = AudioScratch::init_in_place(&AUDIO_SCRATCH);
 
     // Let the selected board restore its shared audio/display resources to idle.
     audio.restore_display_idle();
@@ -287,7 +286,6 @@ where
 
         if let Ok(mut transfer) = i2s_tx.write_dma_circular_async(&mut scratch.dma_buf) {
             let mut synth = ToneSynth::new(SYNTH_SAMPLE_RATE_HZ, shape);
-            let mut byte_chunk = [0u8; 1024];
 
             'notes: for note in iter {
                 let total_frames =
@@ -317,7 +315,7 @@ where
                         &mut scratch.stereo_pcm[..batch_frames * 2],
                     );
                     let bytes =
-                        i16_slice_as_le_bytes(&scratch.stereo_pcm[..words], &mut byte_chunk);
+                        i16_slice_as_le_bytes(&scratch.stereo_pcm[..words], &mut scratch.rtttl_buf);
                     let mut sent = 0usize;
                     while sent < bytes.len() {
                         if let Some(next_cmd) = poll_interrupt_cmd() {
@@ -335,8 +333,8 @@ where
             }
 
             // Ramp trailing DMA tail to silence so stopping the Class-D amp produces no click
-            byte_chunk.fill(0);
-            let _ = transfer.push(&byte_chunk).await;
+            scratch.rtttl_buf.fill(0);
+            let _ = transfer.push(&scratch.rtttl_buf).await;
             Timer::after(Duration::from_millis(20)).await;
         }
     }
@@ -421,7 +419,6 @@ async fn play_wav_file(
         if let Ok(mut transfer) = i2s_tx.write_dma_circular_async(&mut scratch.dma_buf) {
             let mut offset = hdr.data_offset;
             let end_offset = hdr.data_offset.saturating_add(hdr.data_bytes);
-            let mut byte_chunk = [0u8; 1024];
             // Ensure read chunk size is an exact multiple of `bytes_per_frame`
             let aligned_read = ((512 / bpf) * bpf).max(bpf) as u16;
 
@@ -462,7 +459,7 @@ async fn play_wav_file(
                     }
                     raw_pos += used;
                     let bytes =
-                        i16_slice_as_le_bytes(&scratch.stereo_pcm[..words], &mut byte_chunk);
+                        i16_slice_as_le_bytes(&scratch.stereo_pcm[..words], &mut scratch.rtttl_buf);
                     let mut sent = 0usize;
                     while sent < bytes.len() {
                         if let Some(next_cmd) = poll_interrupt_cmd() {
@@ -483,8 +480,8 @@ async fn play_wav_file(
                 }
             }
 
-            byte_chunk.fill(0);
-            let _ = transfer.push(&byte_chunk).await;
+            scratch.rtttl_buf.fill(0);
+            let _ = transfer.push(&scratch.rtttl_buf).await;
             Timer::after(Duration::from_millis(20)).await;
         }
     }

@@ -40,7 +40,7 @@ use {
             power_ctl::enter_deep_sleep_rtc,
             staging::{
                 APP_CORE_EXECUTOR, APP_CORE_STACK, DASHBOARD_STATE, DISPLAY_STRIP_BUF,
-                HP_EXECUTOR, SCRIPT_VM_STAGING, init_app_core_stack,
+                HP_EXECUTOR, SCRIPT_VM_STAGING, init_app_core_stack, init_script_vm,
             },
         },
         tasks::{cli::cli_task, input::input_task, script::script_task, system, ui::ui_task},
@@ -136,6 +136,21 @@ use esp_wifi::EspWifiController;
 
 #[cfg(all(target_arch = "xtensa", has_board_feature))]
 esp_bootloader_esp_idf::esp_app_desc!();
+
+/// Custom halt hook invoked by `esp-backtrace` after printing any Rust panic or Xtensa CPU
+/// exception backtrace. Reclaims `USB-Serial/JTAG`, waits 1.5 s so the host serial monitor
+/// captures the full trace, and performs a clean software reset so the device never bricks.
+#[cfg(all(target_arch = "xtensa", has_board_feature))]
+#[unsafe(no_mangle)]
+fn custom_halt() -> ! {
+    esp_println::println!(
+        "\r\n[panic] internal_free={} B - auto-rebooting in 1500ms...",
+        esp_alloc::HEAP.free_caps(esp_alloc::MemoryCapability::Internal.into())
+    );
+    crate::sys::usb_config::restore_usb_serial_jtag_phy();
+    esp_hal::delay::Delay::new().delay_millis(1500);
+    esp_hal::system::software_reset();
+}
 
 #[cfg(all(target_arch = "xtensa", has_board_feature))]
 struct Core1Tasks {
@@ -252,11 +267,11 @@ async fn main(spawner: Spawner) {
     #[cfg(feature = "has-battery-gauge")]
     wdt0.feed();
 
-    // 71 KiB in reclaimed .dram2_uninit (dram2_seg is 73,744 B) + 24 KiB in primary dram_seg =
-    // 95 KiB internal DRAM heap (registered first so esp-wifi / DMA stay in internal RAM),
+    // 71 KiB in reclaimed .dram2_uninit (dram2_seg is 73,744 B) + 52 KiB in primary dram_seg =
+    // 123 KiB internal DRAM heap (registered first so esp-wifi / DMA stay in internal RAM),
     // followed by external OPI PSRAM.
     esp_alloc::heap_allocator!(#[unsafe(link_section = ".dram2_uninit")] size: 71 * 1024);
-    esp_alloc::heap_allocator!(size: 24 * 1024);
+    esp_alloc::heap_allocator!(size: 52 * 1024);
     let (_, psram_bytes) = esp_hal::psram::psram_raw_parts(&psram);
     if psram_bytes > 0 {
         esp_alloc::psram_allocator!(psram, esp_hal::psram);
@@ -395,8 +410,11 @@ async fn main(spawner: Spawner) {
 
     // Offload UI, Storage, and Script tasks to Core 1 (APP_CPU) with Core 0 fallback.
     let strip_buf = crate::sys::staging::init_zeroed_aligned_array(&DISPLAY_STRIP_BUF);
-    let dash_state = DASHBOARD_STATE.init(DashboardState::new());
-    let script_vm = SCRIPT_VM_STAGING.init(ScriptVm::new());
+    let dash_state = DASHBOARD_STATE
+        .take()
+        .expect("DASHBOARD_STATE already taken");
+    dash_state.init_defaults();
+    let script_vm = init_script_vm(&SCRIPT_VM_STAGING);
     CORE1_HANDOFF.lock(|cell| {
         *cell.borrow_mut() = Some(Core1Tasks {
             display: board.display,
