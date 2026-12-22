@@ -338,6 +338,11 @@ pub static NFC_CUSTOM_KEYS: Mutex<CriticalSectionRawMutex, Vec<[u8; 6], MAX_CUST
 pub static NFC_NDEF_TX_STAGING: Mutex<CriticalSectionRawMutex, Vec<u8, MAX_NDEF_WRITE_BYTES>> =
     Mutex::new(Vec::new());
 pub static WEBUI_SD_BUF: Mutex<CriticalSectionRawMutex, [u8; 512]> = Mutex::new([0u8; 512]);
+/// On-demand heap-allocated 4 KiB buffer for streaming WebUI SD uploads & downloads (0 B `.bss`).
+pub static WEBUI_STREAM_BUF: Mutex<
+    CriticalSectionRawMutex,
+    Option<alloc::boxed::Box<[u8; crate::sys::bus::WEBUI_STREAM_CHUNK]>>,
+> = Mutex::new(None);
 pub static WEBUI_DIR_STAGING: StagingSlot<DirPage> = StagingSlot::new();
 pub static MSC_SECTOR_BUF: Mutex<CriticalSectionRawMutex, [u8; 512]> = Mutex::new([0u8; 512]);
 #[cfg(feature = "has-wifi")]

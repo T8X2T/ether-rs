@@ -147,6 +147,9 @@ pub enum WifiCommand {
     Stop,
 }
 
+/// Streaming chunk size for WebUI HTTP uploads and downloads (allocated on-demand, 0 B `.bss`).
+pub const WEBUI_STREAM_CHUNK: usize = 4096;
+
 #[derive(Clone, Debug)]
 pub enum WebUiSdRequest {
     ListDir {
@@ -168,6 +171,22 @@ pub enum WebUiSdRequest {
         len: u16,
         truncate: bool,
     },
+    OpenStreamRead {
+        path: String<128>,
+        filename: String<64>,
+    },
+    ReadStreamChunk {
+        max_len: u16,
+    },
+    OpenStreamWrite {
+        path: String<128>,
+        filename: String<64>,
+        truncate: bool,
+    },
+    WriteStreamChunk {
+        len: u16,
+    },
+    CloseStream,
     DeleteEntry {
         path: String<128>,
         filename: String<64>,
@@ -184,6 +203,7 @@ pub enum WebUiSdRequest {
 pub enum WebUiSdResponse {
     DirListed { ok: bool },
     FileLength(Option<u32>),
+    StreamOpened { size: u32, ok: bool },
     ChunkRead { len: u16, eof: bool, ok: bool },
     Seq(u16),
     Ok(bool),
@@ -794,6 +814,131 @@ pub async fn webui_sd_rpc_read(req: WebUiSdRequest, out: &mut [u8]) -> Option<(u
         _ => None,
     }
 }
+/// Allocates a zeroed `Box<[u8; N]>` fallibly without constructing an `N`-byte temporary on stack.
+pub fn alloc_zeroed_boxed_bytes<const N: usize>() -> Option<alloc::boxed::Box<[u8; N]>> {
+    let layout = core::alloc::Layout::new::<[u8; N]>();
+    // SAFETY: `N > 0` for all callers, all-zero bytes are valid for `[u8; N]`, and we check for
+    // null before transferring ownership to `Box::from_raw`.
+    unsafe {
+        let raw = alloc::alloc::alloc_zeroed(layout) as *mut [u8; N];
+        if raw.is_null() {
+            return None;
+        }
+        Some(alloc::boxed::Box::from_raw(raw))
+    }
+}
+
+/// Opens a persistent streaming read handle on `storage_task` and allocates the 4 KiB stream buffer.
+#[inline(never)]
+pub async fn webui_sd_stream_open_read(path: String<128>, filename: String<64>) -> Option<u32> {
+    let _gate = WEBUI_SD_RPC_GATE.lock().await;
+    if SD_QUIESCING.load(Ordering::Acquire) || USB_MSC_ACTIVE.load(Ordering::Acquire) {
+        return None;
+    }
+    {
+        let mut guard = crate::sys::staging::WEBUI_STREAM_BUF.lock().await;
+        if guard.is_none() {
+            let buf = alloc_zeroed_boxed_bytes::<WEBUI_STREAM_CHUNK>()?;
+            *guard = Some(buf);
+        }
+    }
+    match webui_sd_rpc_locked(WebUiSdRequest::OpenStreamRead { path, filename }).await {
+        Some(WebUiSdResponse::StreamOpened { size, ok: true }) => Some(size),
+        _ => {
+            *crate::sys::staging::WEBUI_STREAM_BUF.lock().await = None;
+            None
+        }
+    }
+}
+
+/// Reads the next sequential chunk (up to `WEBUI_STREAM_CHUNK` = 4 KiB) from the open read stream.
+#[inline(never)]
+pub async fn webui_sd_stream_read(out: &mut [u8]) -> Option<(usize, bool)> {
+    let _gate = WEBUI_SD_RPC_GATE.lock().await;
+    let max_len = out.len().min(WEBUI_STREAM_CHUNK) as u16;
+    match webui_sd_rpc_locked(WebUiSdRequest::ReadStreamChunk { max_len }).await {
+        Some(WebUiSdResponse::ChunkRead { len, eof, ok: true }) => {
+            let guard = crate::sys::staging::WEBUI_STREAM_BUF.lock().await;
+            let buf = guard.as_deref()?;
+            let n = (len as usize).min(out.len()).min(buf.len());
+            if n > 0 {
+                out[..n].copy_from_slice(&buf[..n]);
+            }
+            Some((n, eof))
+        }
+        _ => None,
+    }
+}
+
+/// Opens a persistent streaming write handle on `storage_task` and allocates the 4 KiB stream buffer.
+#[inline(never)]
+pub async fn webui_sd_stream_open_write(
+    path: String<128>,
+    filename: String<64>,
+    truncate: bool,
+) -> bool {
+    let _gate = WEBUI_SD_RPC_GATE.lock().await;
+    if SD_QUIESCING.load(Ordering::Acquire) || USB_MSC_ACTIVE.load(Ordering::Acquire) {
+        return false;
+    }
+    {
+        let mut guard = crate::sys::staging::WEBUI_STREAM_BUF.lock().await;
+        if guard.is_none() {
+            let Some(buf) = alloc_zeroed_boxed_bytes::<WEBUI_STREAM_CHUNK>() else {
+                return false;
+            };
+            *guard = Some(buf);
+        }
+    }
+    let ok = matches!(
+        webui_sd_rpc_locked(WebUiSdRequest::OpenStreamWrite {
+            path,
+            filename,
+            truncate,
+        })
+        .await,
+        Some(WebUiSdResponse::Ok(true))
+    );
+    if !ok {
+        *crate::sys::staging::WEBUI_STREAM_BUF.lock().await = None;
+    }
+    ok
+}
+
+/// Writes up to `WEBUI_STREAM_CHUNK` (4 KiB) to the open streaming write handle.
+#[inline(never)]
+pub async fn webui_sd_stream_write(data: &[u8]) -> bool {
+    let _gate = WEBUI_SD_RPC_GATE.lock().await;
+    if SD_QUIESCING.load(Ordering::Acquire) || USB_MSC_ACTIVE.load(Ordering::Acquire) {
+        return false;
+    }
+    let n = {
+        let mut guard = crate::sys::staging::WEBUI_STREAM_BUF.lock().await;
+        let Some(buf) = guard.as_deref_mut() else {
+            return false;
+        };
+        let n = data.len().min(buf.len());
+        buf[..n].copy_from_slice(&data[..n]);
+        n
+    };
+    matches!(
+        webui_sd_rpc_locked(WebUiSdRequest::WriteStreamChunk { len: n as u16 }).await,
+        Some(WebUiSdResponse::Ok(true))
+    )
+}
+
+/// Flushes and closes any open WebUI streaming handle and releases the 4 KiB staging buffer.
+#[inline(never)]
+pub async fn webui_sd_stream_close() -> bool {
+    let _gate = WEBUI_SD_RPC_GATE.lock().await;
+    let ok = matches!(
+        webui_sd_rpc_locked(WebUiSdRequest::CloseStream).await,
+        Some(WebUiSdResponse::Ok(true))
+    );
+    *crate::sys::staging::WEBUI_STREAM_BUF.lock().await = None;
+    ok
+}
+
 pub static TELEMETRY_SNAPSHOT: Mutex<CriticalSectionRawMutex, DeviceTelemetrySnapshot> =
     Mutex::new(DeviceTelemetrySnapshot::new());
 

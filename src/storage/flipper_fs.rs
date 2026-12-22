@@ -31,8 +31,8 @@ use embedded_hal::{
 use embedded_hal_async::spi::SpiDevice as AsyncSpiDevice;
 #[cfg(target_arch = "xtensa")]
 use embedded_sdmmc::{
-    Block, BlockDevice, BlockIdx, Error as SdmmcError, LfnBuffer, Mode, SdCard, SdCardError,
-    ShortFileName, TimeSource, Timestamp, VolumeIdx, VolumeManager,
+    Block, BlockDevice, BlockIdx, Error as SdmmcError, LfnBuffer, Mode, RawFile, RawVolume, SdCard,
+    SdCardError, ShortFileName, TimeSource, Timestamp, VolumeIdx, VolumeManager,
 };
 use heapless::{String, Vec};
 
@@ -1629,8 +1629,16 @@ pub fn is_safe_sd_path(path: &str) -> bool {
 }
 
 #[cfg(target_arch = "xtensa")]
+struct ActiveFileStream {
+    vol: RawVolume,
+    file: RawFile,
+    writable: bool,
+}
+
+#[cfg(target_arch = "xtensa")]
 pub struct StorageManager {
     vol_mgr: VolumeManager<SdCard<AsyncSpiBridge, BoundedSdDelay>, DummyTimeSource, 8, 4, 1>,
+    active_stream: Option<ActiveFileStream>,
 }
 
 #[cfg(target_arch = "xtensa")]
@@ -1643,7 +1651,191 @@ impl StorageManager {
         );
         let sdcard = SdCard::new(AsyncSpiBridge(spi_dev), BoundedSdDelay);
         let vol_mgr = VolumeManager::new_with_limits(sdcard, DummyTimeSource, 0x1000_0000);
-        Self { vol_mgr }
+        Self {
+            vol_mgr,
+            active_stream: None,
+        }
+    }
+
+    /// Returns `true` if a persistent WebUI streaming file handle is currently open.
+    pub fn has_active_stream(&self) -> bool {
+        self.active_stream.is_some()
+    }
+
+    /// Flushes and closes any open streaming file handle and its raw volume.
+    pub fn close_stream(&mut self) -> Result<(), StorageError> {
+        let Some(stream) = self.active_stream.take() else {
+            return Ok(());
+        };
+        let mut first_err: Option<StorageError> = None;
+        if stream.writable
+            && let Err(e) = self.vol_mgr.flush_file(stream.file)
+        {
+            first_err = Some(e);
+        }
+        if let Err(e) = self.vol_mgr.close_file(stream.file)
+            && first_err.is_none()
+        {
+            first_err = Some(e);
+        }
+        if let Err(e) = self.vol_mgr.close_volume(stream.vol)
+            && first_err.is_none()
+        {
+            first_err = Some(e);
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Opens `(path, filename)` for sequential streaming read (O(1) per chunk; supports 8.3 and LFN).
+    pub fn open_stream_read(
+        &mut self,
+        path: &str,
+        filename: &str,
+    ) -> Result<u32, StorageError> {
+        let is_short = super::sd_browser::is_valid_fat_name(filename);
+        if !is_safe_sd_path(path) || (!is_short && !super::sd_browser::is_valid_lfn_name(filename))
+        {
+            return Err(SdmmcError::EndOfFile);
+        }
+        let _ = self.close_stream();
+        let vol = self.vol_mgr.open_raw_volume(VolumeIdx(0))?;
+        let mut dir = match self.vol_mgr.open_root_dir(vol) {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = self.vol_mgr.close_volume(vol);
+                return Err(e);
+            }
+        };
+        for seg in path.split('/').filter(|s| !s.is_empty()) {
+            match self.vol_mgr.open_dir(dir, seg) {
+                Ok(next) => {
+                    let _ = self.vol_mgr.close_dir(dir);
+                    dir = next;
+                }
+                Err(e) => {
+                    let _ = self.vol_mgr.close_dir(dir);
+                    let _ = self.vol_mgr.close_volume(vol);
+                    return Err(e);
+                }
+            }
+        }
+        let file_res = if is_short {
+            match self.vol_mgr.open_file_in_dir(dir, filename, Mode::ReadOnly) {
+                Ok(f) => Ok(f),
+                Err(_) => self
+                    .vol_mgr
+                    .open_long_name_file_in_dir(dir, filename, Mode::ReadOnly),
+            }
+        } else {
+            self.vol_mgr
+                .open_long_name_file_in_dir(dir, filename, Mode::ReadOnly)
+        };
+        let _ = self.vol_mgr.close_dir(dir);
+        let file = match file_res {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = self.vol_mgr.close_volume(vol);
+                return Err(e);
+            }
+        };
+        let len = match self.vol_mgr.file_length(file) {
+            Ok(l) => l,
+            Err(e) => {
+                let _ = self.vol_mgr.close_file(file);
+                let _ = self.vol_mgr.close_volume(vol);
+                return Err(e);
+            }
+        };
+        self.active_stream = Some(ActiveFileStream {
+            vol,
+            file,
+            writable: false,
+        });
+        Ok(len)
+    }
+
+    /// Reads the next sequential chunk from the currently open read stream.
+    pub fn read_stream_chunk(&mut self, buf: &mut [u8]) -> Result<(usize, bool), StorageError> {
+        let Some(stream) = self.active_stream.as_ref() else {
+            return Err(SdmmcError::EndOfFile);
+        };
+        if stream.writable {
+            return Err(SdmmcError::ReadOnly);
+        }
+        let n = self.vol_mgr.read(stream.file, buf)?;
+        let eof = self.vol_mgr.file_eof(stream.file).unwrap_or(true) || n == 0;
+        Ok((n, eof))
+    }
+
+    /// Opens `(path, filename)` for sequential streaming write (O(1) per chunk; 8.3 filename).
+    pub fn open_stream_write(
+        &mut self,
+        path: &str,
+        filename: &str,
+        truncate: bool,
+    ) -> Result<(), StorageError> {
+        if !is_safe_sd_path(path) || !super::sd_browser::is_valid_fat_name(filename) {
+            return Err(SdmmcError::EndOfFile);
+        }
+        let _ = self.close_stream();
+        let vol = self.vol_mgr.open_raw_volume(VolumeIdx(0))?;
+        let mut dir = match self.vol_mgr.open_root_dir(vol) {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = self.vol_mgr.close_volume(vol);
+                return Err(e);
+            }
+        };
+        for seg in path.split('/').filter(|s| !s.is_empty()) {
+            match self.vol_mgr.open_dir(dir, seg) {
+                Ok(next) => {
+                    let _ = self.vol_mgr.close_dir(dir);
+                    dir = next;
+                }
+                Err(e) => {
+                    let _ = self.vol_mgr.close_dir(dir);
+                    let _ = self.vol_mgr.close_volume(vol);
+                    return Err(e);
+                }
+            }
+        }
+        let mode = if truncate {
+            Mode::ReadWriteCreateOrTruncate
+        } else {
+            Mode::ReadWriteAppend
+        };
+        let file_res = self.vol_mgr.open_file_in_dir(dir, filename, mode);
+        let _ = self.vol_mgr.close_dir(dir);
+        let file = match file_res {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = self.vol_mgr.close_volume(vol);
+                return Err(e);
+            }
+        };
+        self.active_stream = Some(ActiveFileStream {
+            vol,
+            file,
+            writable: true,
+        });
+        Ok(())
+    }
+
+    /// Writes the next sequential chunk to the currently open write stream.
+    pub fn write_stream_chunk(&mut self, data: &[u8]) -> Result<(), StorageError> {
+        let Some(stream) = self.active_stream.as_ref() else {
+            return Err(SdmmcError::EndOfFile);
+        };
+        if !stream.writable {
+            return Err(SdmmcError::ReadOnly);
+        }
+        if !data.is_empty() {
+            self.vol_mgr.write(stream.file, data)?;
+        }
+        Ok(())
     }
 
     /// Resets `embedded-sdmmc`'s cached `CardType` so a removed and re-inserted SD card

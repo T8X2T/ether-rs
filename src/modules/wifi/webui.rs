@@ -4,8 +4,8 @@
 //! - `GET /` — Dark-themed telemetry dashboard & SD file browser (HTML served from flash).
 //! - `GET /api/status` — JSON telemetry (battery/PMIC, free internal DRAM & PSRAM, SD, IP).
 //! - `GET /api/list?path=...` — JSON directory listing via `storage_task`.
-//! - `GET /api/download?path=...` — Chunked (512 B) streaming download from SD.
-//! - `POST /api/upload?path=...` — Chunked (512 B) streaming upload to SD.
+//! - `GET /api/download?path=...` — Persistent-handle 4 KiB streaming download from SD.
+//! - `POST /api/upload?path=...` — Persistent-handle 4 KiB streaming upload to SD.
 //! - `DELETE /api/file?path=...` — Delete file/entry on SD.
 
 use super::{dhcp::ACTIVE_DHCP_LEASES, net::AP_IP};
@@ -20,8 +20,10 @@ use crate::{
     },
     sys::{
         bus::{
-            APP_EVENTS, AppEvent, TELEMETRY_SNAPSHOT, WebUiSdRequest, WebUiSdResponse,
-            webui_sd_rpc, webui_sd_rpc_read, webui_sd_rpc_write,
+            APP_EVENTS, AppEvent, TELEMETRY_SNAPSHOT, WEBUI_STREAM_CHUNK, WebUiSdRequest,
+            WebUiSdResponse, alloc_zeroed_boxed_bytes, webui_sd_rpc, webui_sd_rpc_read,
+            webui_sd_rpc_write, webui_sd_stream_close, webui_sd_stream_open_read,
+            webui_sd_stream_open_write, webui_sd_stream_read, webui_sd_stream_write,
         },
         staging::WEBUI_DIR_STAGING,
     },
@@ -44,7 +46,7 @@ pub const WEBUI_PORT: u16 = 80;
 
 const TCP_BUF_LEN: usize = 1024;
 const REQ_BUF_LEN: usize = 2048;
-const SD_XFER_CHUNK: usize = 512;
+const SD_XFER_CHUNK: usize = WEBUI_STREAM_CHUNK;
 
 static ACTIVE_AP_CONFIG: BlockingMutex<CriticalSectionRawMutex, RefCell<Option<ApConfig>>> =
     BlockingMutex::new(RefCell::new(None));
@@ -544,12 +546,12 @@ async fn handle_download(socket: &mut TcpSocket<'_>, target: &str) {
         return;
     };
 
-    let Some(WebUiSdResponse::FileLength(Some(total_len))) = sd_rpc(WebUiSdRequest::FileLength {
-        path: parent.clone(),
-        filename: name.clone(),
-    })
-    .await
-    else {
+    let Some(mut local) = alloc_zeroed_boxed_bytes::<SD_XFER_CHUNK>() else {
+        send_simple(socket, "503 Service Unavailable", "text/plain", b"oom").await;
+        return;
+    };
+
+    let Some(total_len) = webui_sd_stream_open_read(parent, name.clone()).await else {
         send_simple(socket, "404 Not Found", "text/plain", b"not found").await;
         return;
     };
@@ -562,36 +564,23 @@ async fn handle_download(socket: &mut TcpSocket<'_>, target: &str) {
         total_len
     );
     if write_all(socket, hdr.as_bytes()).await.is_err() {
+        let _ = webui_sd_stream_close().await;
         return;
     }
 
-    let mut offset: u32 = 0;
-    let mut local = [0u8; SD_XFER_CHUNK];
     loop {
-        let Some((n, eof)) = webui_sd_rpc_read(
-            WebUiSdRequest::ReadChunk {
-                path: parent.clone(),
-                filename: name.clone(),
-                offset,
-                max_len: SD_XFER_CHUNK as u16,
-            },
-            &mut local,
-        )
-        .await
-        else {
+        let Some((n, eof)) = webui_sd_stream_read(local.as_mut_slice()).await else {
             break;
         };
-        if n > 0 {
-            if write_all(socket, &local[..n]).await.is_err() {
-                break;
-            }
-            offset = offset.saturating_add(n as u32);
+        if n > 0 && write_all(socket, &local[..n]).await.is_err() {
+            break;
         }
         yield_now().await;
         if eof || n == 0 {
             break;
         }
     }
+    let _ = webui_sd_stream_close().await;
 }
 
 #[inline(never)]
@@ -628,9 +617,17 @@ async fn handle_upload(
         return;
     };
 
+    let Some(mut rx_chunk) = alloc_zeroed_boxed_bytes::<SD_XFER_CHUNK>() else {
+        send_simple(socket, "503 Service Unavailable", "text/plain", b"oom").await;
+        return;
+    };
+
+    if !webui_sd_stream_open_write(parent.clone(), name.clone(), true).await {
+        send_simple(socket, "500 Internal Server Error", "text/plain", b"open err").await;
+        return;
+    }
+
     let mut remaining = content_len;
-    let mut first = true;
-    let mut may_have_been_modified = false;
 
     // Write any body bytes already read alongside headers.
     let mut init_pos = 0;
@@ -638,36 +635,19 @@ async fn handle_upload(
         let take = (initial_body.len() - init_pos)
             .min(remaining)
             .min(SD_XFER_CHUNK);
-        if first {
-            may_have_been_modified = true;
-        }
-        let ok = matches!(
-            webui_sd_rpc_write(
-                &initial_body[init_pos..init_pos + take],
-                WebUiSdRequest::WriteChunk {
-                    path: parent.clone(),
-                    filename: name.clone(),
-                    len: take as u16,
-                    truncate: first,
-                },
-            )
-            .await,
-            Some(WebUiSdResponse::Ok(true))
-        );
-        if !ok {
-            cleanup_partial_upload(may_have_been_modified, parent, name).await;
+        if !webui_sd_stream_write(&initial_body[init_pos..init_pos + take]).await {
+            let _ = webui_sd_stream_close().await;
+            cleanup_partial_upload(true, parent, name).await;
             send_simple(socket, "500 Internal Server Error", "text/plain", b"write err").await;
             return;
         }
-        first = false;
         init_pos += take;
         remaining -= take;
         yield_now().await;
     }
 
-    // Stream remaining body bytes from TCP in 512 B chunks within a 120 s total upload deadline.
+    // Stream remaining body bytes from TCP in 4 KiB chunks within a 120 s total upload deadline.
     let upload_deadline = Instant::now() + Duration::from_secs(120);
-    let mut rx_chunk = [0u8; SD_XFER_CHUNK];
     while remaining > 0 {
         let want = remaining.min(SD_XFER_CHUNK);
         let Some(n) = read_with_deadline(
@@ -678,62 +658,31 @@ async fn handle_upload(
         )
         .await
         else {
-            cleanup_partial_upload(may_have_been_modified, parent, name).await;
+            let _ = webui_sd_stream_close().await;
+            cleanup_partial_upload(true, parent, name).await;
             send_simple(socket, "408 Request Timeout", "text/plain", b"timeout").await;
             return;
         };
         if n == 0 {
-            cleanup_partial_upload(may_have_been_modified, parent, name).await;
+            let _ = webui_sd_stream_close().await;
+            cleanup_partial_upload(true, parent, name).await;
             send_simple(socket, "400 Bad Request", "text/plain", b"truncated upload").await;
             return;
         }
-        if first {
-            may_have_been_modified = true;
-        }
-        let ok = matches!(
-            webui_sd_rpc_write(
-                &rx_chunk[..n],
-                WebUiSdRequest::WriteChunk {
-                    path: parent.clone(),
-                    filename: name.clone(),
-                    len: n as u16,
-                    truncate: first,
-                },
-            )
-            .await,
-            Some(WebUiSdResponse::Ok(true))
-        );
-        if !ok {
-            cleanup_partial_upload(may_have_been_modified, parent, name).await;
+        if !webui_sd_stream_write(&rx_chunk[..n]).await {
+            let _ = webui_sd_stream_close().await;
+            cleanup_partial_upload(true, parent, name).await;
             send_simple(socket, "500 Internal Server Error", "text/plain", b"write err").await;
             return;
         }
-        first = false;
         remaining -= n;
         yield_now().await;
     }
 
-    // Handle 0-byte file creation cleanly.
-    if first {
-        may_have_been_modified = true;
-        let ok = matches!(
-            webui_sd_rpc_write(
-                &[],
-                WebUiSdRequest::WriteChunk {
-                    path: parent.clone(),
-                    filename: name.clone(),
-                    len: 0,
-                    truncate: true,
-                },
-            )
-            .await,
-            Some(WebUiSdResponse::Ok(true))
-        );
-        if !ok {
-            cleanup_partial_upload(may_have_been_modified, parent, name).await;
-            send_simple(socket, "500 Internal Server Error", "text/plain", b"write err").await;
-            return;
-        }
+    if !webui_sd_stream_close().await {
+        cleanup_partial_upload(true, parent, name).await;
+        send_simple(socket, "500 Internal Server Error", "text/plain", b"close err").await;
+        return;
     }
 
     send_simple(socket, "200 OK", "application/json", b"{\"ok\":true}").await;

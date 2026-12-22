@@ -52,7 +52,7 @@ use crate::{
             COPY_MOVE_REQ_STAGING, DEVICE_CONFIG_STAGING, DIR_PAGE_STAGING, FILE_PREVIEW_STAGING,
             FILE_VIEWER_STAGING, IR_RAW_STAGING, MSC_SECTOR_BUF, NFC_CUSTOM_KEYS, NFC_SAVE_STAGING,
             RF_TX_STAGING, SCRIPT_SOURCE_STAGING, SUB_SAVE_STAGING, WEBUI_DIR_STAGING,
-            WEBUI_SD_BUF,
+            WEBUI_SD_BUF, WEBUI_STREAM_BUF,
         },
     },
 };
@@ -1314,6 +1314,8 @@ fn is_sd_device_error(err: &StorageError) -> bool {
 }
 
 async fn mark_sd_unmounted(storage: &mut StorageManager) {
+    let _ = storage.close_stream();
+    *WEBUI_STREAM_BUF.lock().await = None;
     storage.mark_uninit();
     MAIN_MENU_SD_KHZ.store(0, Ordering::Release);
     SD_MOUNTED.store(false, Ordering::Release);
@@ -1396,10 +1398,24 @@ pub async fn storage_task(dev: SdCardDevice) {
         .await
         {
             Either3::First(msc_req) => {
+                if storage.has_active_stream() {
+                    let _ = sd_step(spi_bus, spi_bus.profile.data_khz, || {
+                        storage.close_stream()
+                    })
+                    .await;
+                }
                 handle_msc_sd_req(&mut storage, spi_bus, msc_req).await;
                 continue;
             }
-            Either3::Second(c) => c,
+            Either3::Second(c) => {
+                if storage.has_active_stream() {
+                    let _ = sd_step(spi_bus, spi_bus.profile.data_khz, || {
+                        storage.close_stream()
+                    })
+                    .await;
+                }
+                c
+            }
             Either3::Third(req) => {
                 handle_webui_sd_req(&mut storage, spi_bus, req).await;
                 continue;
@@ -1424,6 +1440,13 @@ pub async fn storage_task(dev: SdCardDevice) {
                 while let Ok(req) = WEBUI_SD_REQ.try_receive() {
                     handle_webui_sd_req(&mut storage, spi_bus, req).await;
                 }
+                if storage.has_active_stream() {
+                    let _ = sd_step(spi_bus, spi_bus.profile.data_khz, || {
+                        storage.close_stream()
+                    })
+                    .await;
+                }
+                *WEBUI_STREAM_BUF.lock().await = None;
                 STORAGE_SLEEP_DONE.store(generation, Ordering::Release);
             }
             StorageCommand::MountRefresh => {
@@ -2181,6 +2204,12 @@ async fn handle_msc_sd_req(
     tagged: TaggedMscSdRequest,
 ) {
     let req_id = tagged.req_id;
+    if storage.has_active_stream() {
+        let _ = sd_step(spi_bus, spi_bus.profile.data_khz, || {
+            storage.close_stream()
+        })
+        .await;
+    }
     let resp = match tagged.req {
         MscSdRequest::QueryBlocks => {
             let mut blocks = sd_step(spi_bus, spi_bus.profile.data_khz, || storage.block_count())
@@ -2253,18 +2282,41 @@ async fn handle_webui_sd_req(
         let resp = match tagged.req {
             WebUiSdRequest::ListDir { .. } => WebUiSdResponse::DirListed { ok: false },
             WebUiSdRequest::FileLength { .. } => WebUiSdResponse::FileLength(None),
-            WebUiSdRequest::ReadChunk { .. } => WebUiSdResponse::ChunkRead {
-                len: 0,
-                eof: true,
+            WebUiSdRequest::OpenStreamRead { .. } => WebUiSdResponse::StreamOpened {
+                size: 0,
                 ok: false,
             },
+            WebUiSdRequest::ReadChunk { .. } | WebUiSdRequest::ReadStreamChunk { .. } => {
+                WebUiSdResponse::ChunkRead {
+                    len: 0,
+                    eof: true,
+                    ok: false,
+                }
+            }
             WebUiSdRequest::NextAudioSeq | WebUiSdRequest::NextGpsSeq => WebUiSdResponse::Seq(0),
             WebUiSdRequest::WriteChunk { .. }
             | WebUiSdRequest::DeleteEntry { .. }
-            | WebUiSdRequest::PatchWavHeader { .. } => WebUiSdResponse::Ok(false),
+            | WebUiSdRequest::PatchWavHeader { .. }
+            | WebUiSdRequest::OpenStreamWrite { .. }
+            | WebUiSdRequest::WriteStreamChunk { .. }
+            | WebUiSdRequest::CloseStream => WebUiSdResponse::Ok(false),
         };
         WEBUI_SD_RESP.signal(TaggedWebUiSdResponse { req_id, resp });
         return;
+    }
+    if !matches!(
+        tagged.req,
+        WebUiSdRequest::OpenStreamRead { .. }
+            | WebUiSdRequest::ReadStreamChunk { .. }
+            | WebUiSdRequest::OpenStreamWrite { .. }
+            | WebUiSdRequest::WriteStreamChunk { .. }
+            | WebUiSdRequest::CloseStream
+    ) && storage.has_active_stream()
+    {
+        let _ = sd_step(spi_bus, spi_bus.profile.data_khz, || {
+            storage.close_stream()
+        })
+        .await;
     }
     let resp = match tagged.req {
         WebUiSdRequest::ListDir { path } => {
@@ -2352,6 +2404,110 @@ async fn handle_webui_sd_req(
                     &local[..n],
                     truncate,
                 )
+            })
+            .await;
+            if let Err(ref e) = res
+                && is_sd_device_error(e)
+            {
+                mark_sd_unmounted(storage).await;
+            }
+            WebUiSdResponse::Ok(res.is_ok())
+        }
+        WebUiSdRequest::OpenStreamRead { path, filename } => {
+            let res = sd_step(spi_bus, spi_bus.profile.data_khz, || {
+                storage.open_stream_read(path.as_str(), filename.as_str())
+            })
+            .await;
+            match res {
+                Ok(size) => WebUiSdResponse::StreamOpened { size, ok: true },
+                Err(ref e) => {
+                    if is_sd_device_error(e) {
+                        mark_sd_unmounted(storage).await;
+                    }
+                    WebUiSdResponse::StreamOpened { size: 0, ok: false }
+                }
+            }
+        }
+        WebUiSdRequest::ReadStreamChunk { max_len } => {
+            let mut guard = WEBUI_STREAM_BUF.lock().await;
+            let Some(buf) = guard.as_deref_mut() else {
+                drop(guard);
+                WEBUI_SD_RESP.signal(TaggedWebUiSdResponse {
+                    req_id,
+                    resp: WebUiSdResponse::ChunkRead {
+                        len: 0,
+                        eof: true,
+                        ok: false,
+                    },
+                });
+                return;
+            };
+            let want = (max_len as usize).min(buf.len());
+            let res = sd_step(spi_bus, spi_bus.profile.data_khz, || {
+                storage.read_stream_chunk(&mut buf[..want])
+            })
+            .await;
+            drop(guard);
+            match res {
+                Ok((n, eof)) => WebUiSdResponse::ChunkRead {
+                    len: n as u16,
+                    eof,
+                    ok: true,
+                },
+                Err(ref e) => {
+                    if is_sd_device_error(e) {
+                        mark_sd_unmounted(storage).await;
+                    }
+                    WebUiSdResponse::ChunkRead {
+                        len: 0,
+                        eof: true,
+                        ok: false,
+                    }
+                }
+            }
+        }
+        WebUiSdRequest::OpenStreamWrite {
+            path,
+            filename,
+            truncate,
+        } => {
+            let res = sd_step(spi_bus, spi_bus.profile.data_khz, || {
+                storage.open_stream_write(path.as_str(), filename.as_str(), truncate)
+            })
+            .await;
+            if let Err(ref e) = res
+                && is_sd_device_error(e)
+            {
+                mark_sd_unmounted(storage).await;
+            }
+            WebUiSdResponse::Ok(res.is_ok())
+        }
+        WebUiSdRequest::WriteStreamChunk { len } => {
+            let guard = WEBUI_STREAM_BUF.lock().await;
+            let Some(buf) = guard.as_deref() else {
+                drop(guard);
+                WEBUI_SD_RESP.signal(TaggedWebUiSdResponse {
+                    req_id,
+                    resp: WebUiSdResponse::Ok(false),
+                });
+                return;
+            };
+            let n = (len as usize).min(buf.len());
+            let res = sd_step(spi_bus, spi_bus.profile.data_khz, || {
+                storage.write_stream_chunk(&buf[..n])
+            })
+            .await;
+            drop(guard);
+            if let Err(ref e) = res
+                && is_sd_device_error(e)
+            {
+                mark_sd_unmounted(storage).await;
+            }
+            WebUiSdResponse::Ok(res.is_ok())
+        }
+        WebUiSdRequest::CloseStream => {
+            let res = sd_step(spi_bus, spi_bus.profile.data_khz, || {
+                storage.close_stream()
             })
             .await;
             if let Err(ref e) = res
