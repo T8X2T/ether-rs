@@ -184,6 +184,13 @@ pub enum BulkError {
     Timeout,
 }
 
+/// Computes the batch Bulk-OUT timeout in milliseconds for `block_count` 512-byte sectors.
+/// Uses a 5 s base timeout plus 50 ms per sector so large 64 KiB batches never spuriously time
+/// out on a busy host while stalled transfers still abort cleanly.
+pub const fn batch_out_timeout_ms(block_count: usize) -> u64 {
+    5_000 + (block_count as u64) * 50
+}
+
 #[allow(async_fn_in_trait)]
 pub trait MscBulkIo {
     async fn wait_enabled(&mut self);
@@ -194,6 +201,52 @@ pub trait MscBulkIo {
     async fn yield_now(&mut self);
     fn bot_reset_generation(&self) -> u32;
     async fn wait_for_bot_reset(&mut self, prev_generation: u32);
+
+    /// Reads an entire batch of 512-byte sectors from Bulk OUT. Implementations hoist timeouts
+    /// out of the 64-byte USB packet inner loop so large batches register a single timer.
+    async fn read_blocks_out(&mut self, blocks: &mut [[u8; 512]]) -> Result<u32, (u32, BulkError)> {
+        let mut total = 0u32;
+        for sec in blocks.iter_mut() {
+            let mut off = 0usize;
+            while off < sec.len() {
+                let end = (off + 64).min(sec.len());
+                match self.read_data_out(&mut sec[off..end]).await {
+                    Ok(n) if n > 0 => {
+                        off += n;
+                        total = total.saturating_add(n as u32);
+                    }
+                    Ok(_) => return Err((total, BulkError::Disabled)),
+                    Err(e) => return Err((total, e)),
+                }
+            }
+        }
+        Ok(total)
+    }
+
+    /// Writes an entire batch of 512-byte sectors to Bulk IN.
+    async fn write_blocks_in(&mut self, blocks: &[[u8; 512]]) -> Result<u32, (u32, BulkError)> {
+        let mut total = 0u32;
+        for sec in blocks.iter() {
+            if let Err(e) = self.write_data_in(sec).await {
+                return Err((total, e));
+            }
+            total = total.saturating_add(SECTOR_SIZE);
+        }
+        Ok(total)
+    }
+
+    /// Drains `rem` Bulk-OUT bytes into a discard buffer (used on BOT error recovery).
+    async fn drain_data_out(&mut self, mut rem: u32) -> bool {
+        let mut discard = [0u8; 64];
+        while rem > 0 {
+            let want = (rem as usize).min(discard.len());
+            match self.read_data_out(&mut discard[..want]).await {
+                Ok(n) if n > 0 => rem = rem.saturating_sub(n as u32),
+                _ => return false,
+            }
+        }
+        true
+    }
 }
 
 #[allow(async_fn_in_trait)]
@@ -274,16 +327,8 @@ impl MscEngine {
         self.send_csw(io, cbw.tag, residue, status).await;
     }
 
-    async fn drain_out_bytes<I: MscBulkIo>(&self, io: &mut I, mut rem: u32) -> bool {
-        let mut discard = [0u8; 64];
-        while rem > 0 {
-            let want = (rem as usize).min(discard.len());
-            match io.read_data_out(&mut discard[..want]).await {
-                Ok(n) if n > 0 => rem = rem.saturating_sub(n as u32),
-                _ => return false,
-            }
-        }
-        true
+    async fn drain_out_bytes<I: MscBulkIo>(&self, io: &mut I, rem: u32) -> bool {
+        io.drain_data_out(rem).await
     }
 
     async fn drain_out_or_wait_reset<I: MscBulkIo>(
@@ -522,16 +567,16 @@ impl MscEngine {
                         backend.on_io_error();
                         break;
                     }
-                    for sec in &batch_buf[..batch] {
-                        if io.write_data_in(sec).await.is_err() {
+                    match io.write_blocks_in(&batch_buf[..batch]).await {
+                        Ok(n) => {
+                            sent_bytes = sent_bytes.saturating_add(n);
+                        }
+                        Err((n, _)) => {
+                            sent_bytes = sent_bytes.saturating_add(n);
                             ok = false;
                             ep_err = true;
                             break;
                         }
-                        sent_bytes = sent_bytes.saturating_add(SECTOR_SIZE);
-                    }
-                    if !ok {
-                        break;
                     }
                     backend.on_sectors_read(batch as u32);
                     done += batch as u16;
@@ -593,25 +638,15 @@ impl MscEngine {
                 let max_batch = batch_buf.len().max(1);
                 while done < blocks {
                     let batch = ((blocks - done) as usize).min(max_batch);
-                    for sec in &mut batch_buf[..batch] {
-                        let mut off = 0usize;
-                        while off < sec.len() {
-                            let end = (off + 64).min(sec.len());
-                            match io.read_data_out(&mut sec[off..end]).await {
-                                Ok(n) if n > 0 => off += n,
-                                _ => {
-                                    ok = false;
-                                    break;
-                                }
-                            }
+                    match io.read_blocks_out(&mut batch_buf[..batch]).await {
+                        Ok(n) => {
+                            recv_bytes = recv_bytes.saturating_add(n);
                         }
-                        recv_bytes = recv_bytes.saturating_add(off as u32);
-                        if !ok {
+                        Err((n, _)) => {
+                            recv_bytes = recv_bytes.saturating_add(n);
+                            ok = false;
                             break;
                         }
-                    }
-                    if !ok {
-                        break;
                     }
                     let cur_lba = lba + done as u32;
                     if !backend.write_blocks(cur_lba, &batch_buf[..batch]).await {
@@ -833,6 +868,67 @@ mod xtensa_impl {
                 .write(&[])
                 .await
                 .map_err(|_| BulkError::Disabled)
+        }
+
+        async fn read_blocks_out(
+            &mut self,
+            blocks: &mut [[u8; 512]],
+        ) -> Result<u32, (u32, BulkError)> {
+            let mut total = 0u32;
+            let timeout = Duration::from_millis(batch_out_timeout_ms(blocks.len()));
+            let res = embassy_time::with_timeout(timeout, async {
+                for sec in blocks.iter_mut() {
+                    let mut off = 0usize;
+                    while off < sec.len() {
+                        let end = (off + 64).min(sec.len());
+                        match self.ep_out.read(&mut sec[off..end]).await {
+                            Ok(n) if n > 0 => {
+                                off += n;
+                                total = total.saturating_add(n as u32);
+                            }
+                            _ => return Err(BulkError::Disabled),
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .await;
+            match res {
+                Ok(Ok(())) => Ok(total),
+                Ok(Err(e)) => Err((total, e)),
+                Err(_) => Err((total, BulkError::Timeout)),
+            }
+        }
+
+        async fn write_blocks_in(&mut self, blocks: &[[u8; 512]]) -> Result<u32, (u32, BulkError)> {
+            let mut total = 0u32;
+            for sec in blocks.iter() {
+                for chunk in sec.chunks(64) {
+                    if self.ep_in.write(chunk).await.is_err() {
+                        return Err((total, BulkError::Disabled));
+                    }
+                    total = total.saturating_add(chunk.len() as u32);
+                }
+            }
+            Ok(total)
+        }
+
+        async fn drain_data_out(&mut self, mut rem: u32) -> bool {
+            let blocks = rem.div_ceil(SECTOR_SIZE) as usize;
+            let timeout = Duration::from_millis(batch_out_timeout_ms(blocks));
+            let res = embassy_time::with_timeout(timeout, async {
+                let mut discard = [0u8; 64];
+                while rem > 0 {
+                    let want = (rem as usize).min(discard.len());
+                    match self.ep_out.read(&mut discard[..want]).await {
+                        Ok(n) if n > 0 => rem = rem.saturating_sub(n as u32),
+                        _ => return false,
+                    }
+                }
+                true
+            })
+            .await;
+            matches!(res, Ok(true))
         }
 
         async fn yield_now(&mut self) {
@@ -1533,5 +1629,22 @@ mod tests {
         assert_eq!(exact.len(), 128 * 512 + CSW_LEN);
         assert_eq!(backend.read_calls, vec![(0, 128)]);
         assert_eq!(parse_csw(&exact[128 * 512..]), (43, 0, CSW_STATUS_PASSED));
+    }
+
+    #[test]
+    fn batch_out_timeout_and_partial_short_read_accounting() {
+        assert_eq!(batch_out_timeout_ms(0), 5_000);
+        assert_eq!(batch_out_timeout_ms(1), 5_050);
+        assert_eq!(batch_out_timeout_ms(128), 11_400);
+
+        let mut io = MockBulkIo::new();
+        // Feed 1.5 sectors (768 B) when caller requests 2 sectors (1024 B):
+        // read_blocks_out must report exact partial byte count (768) + Timeout.
+        io.out_data.extend(core::iter::repeat_n(0xCCu8, 768));
+        let mut buf = [[0u8; 512]; 2];
+        let res = block_on_host(io.read_blocks_out(&mut buf));
+        assert_eq!(res, Err((768, BulkError::Timeout)));
+        assert!(buf[0].iter().all(|&b| b == 0xCC));
+        assert!(buf[1][..256].iter().all(|&b| b == 0xCC));
     }
 }
