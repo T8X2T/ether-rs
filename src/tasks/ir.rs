@@ -42,11 +42,7 @@ async fn transmit_ir_borrowed(ir: &mut IrTransceiver, freq_hz: u32, timings: &[i
 
 async fn run_tvbgone(ir: &mut IrTransceiver) -> Option<IrCommand> {
     let total = TVBGONE_CODES.len() as u8;
-    let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
-        r: 220,
-        g: 24,
-        b: 0,
-    }));
+    let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb { r: 0, g: 0, b: 0 }));
 
     for (idx, frame) in TVBGONE_CODES.iter().enumerate() {
         if let Ok(cmd) = IR_COMMANDS.try_receive() {
@@ -106,11 +102,7 @@ async fn run_universal_sweep(
 ) -> Option<IrCommand> {
     let table = category.codes();
     let total = table.len() as u8;
-    let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
-        r: 220,
-        g: 80,
-        b: 0,
-    }));
+    let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb { r: 0, g: 0, b: 0 }));
 
     for (idx, entry) in table.iter().enumerate() {
         if let Ok(cmd) = IR_COMMANDS.try_receive() {
