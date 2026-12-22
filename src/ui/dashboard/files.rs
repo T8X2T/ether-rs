@@ -1,8 +1,22 @@
 use super::*;
 
 impl DashboardState {
+    #[cfg_attr(target_arch = "xtensa", allow(dead_code))]
     pub fn set_dir_page(&mut self, page: DirPage) {
-        self.dir_page = page;
+        self.set_dir_page_ref(&page);
+    }
+
+    pub fn set_dir_page_ref(&mut self, page: &DirPage) {
+        self.dir_page.folder = page.folder;
+        self.dir_page.entries.clear();
+        for e in &page.entries {
+            let _ = self.dir_page.entries.push(e.clone());
+        }
+        self.dir_page.page = page.page;
+        self.dir_page.page_size = page.page_size;
+        self.dir_page.total_entries = page.total_entries;
+        self.dir_page.available_entries = page.available_entries;
+        self.dir_page.overflow = page.overflow;
         self.dir_loading = false;
         if self.dir_selected >= self.dir_page.entries.len() {
             self.dir_selected = 0;
@@ -12,8 +26,25 @@ impl DashboardState {
         }
     }
 
+    #[cfg_attr(target_arch = "xtensa", allow(dead_code))]
     pub fn set_file_preview(&mut self, preview: FilePreview) {
-        self.file_preview = preview;
+        self.set_file_preview_ref(&preview);
+    }
+
+    pub fn set_file_preview_ref(&mut self, preview: &FilePreview) {
+        self.file_preview.folder = preview.folder;
+        self.file_preview.name.clear();
+        let _ = self.file_preview.name.push_str(preview.name.as_str());
+        self.file_preview.size_bytes = preview.size_bytes;
+        self.file_preview.line_count = preview.line_count;
+        self.file_preview.lines.clear();
+        for l in &preview.lines {
+            let _ = self.file_preview.lines.push(l.clone());
+        }
+        self.file_preview.ir_signals.clear();
+        for s in &preview.ir_signals {
+            let _ = self.file_preview.ir_signals.push(s.clone());
+        }
         self.ir_signal_selected = 0;
         self.active_view = ActiveView::FilePreview;
         self.active_title = "File Inspector";

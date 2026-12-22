@@ -431,7 +431,7 @@ pub const fn should_update_status_battery(
 
 /// Core 1 (`APP_CPU`) thread-mode executor stack size in bytes (16-byte aligned; async tasks live
 /// in the shared Embassy arena and large buffers live in `.bss`, so 5 KiB is ample for polling frames).
-pub const CORE1_STACK_BYTES: usize = 5120;
+pub const CORE1_STACK_BYTES: usize = 12288;
 const _: () = assert!(CORE1_STACK_BYTES.is_multiple_of(16));
 
 #[cfg(test)]

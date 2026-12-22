@@ -483,11 +483,29 @@ impl SdBrowser {
         }
     }
 
+    #[cfg(target_arch = "xtensa")]
+    pub fn alloc_boxed(folder: EtherFolder) -> Option<alloc::boxed::Box<Self>> {
+        let layout = core::alloc::Layout::new::<Self>();
+        // SAFETY: `SdBrowser` has non-zero size. We check for null before initializing every
+        // field in-place via `addr_of_mut!` + `write` and handing ownership to `Box::from_raw`.
+        unsafe {
+            let raw = alloc::alloc::alloc(layout) as *mut Self;
+            if raw.is_null() {
+                return None;
+            }
+            core::ptr::addr_of_mut!((*raw).folder).write(folder);
+            core::ptr::addr_of_mut!((*raw).entries).write(Vec::new());
+            core::ptr::addr_of_mut!((*raw).total_entries).write(0);
+            core::ptr::addr_of_mut!((*raw).overflow).write(false);
+            Some(alloc::boxed::Box::from_raw(raw))
+        }
+    }
+
     pub fn finalize_sorted(&mut self) {
         sort_entries(&mut self.entries);
     }
 
-    pub fn page(&self, page: usize, page_size: usize) -> DirPage {
+    pub fn page_into(&self, page: usize, page_size: usize, out: &mut DirPage) {
         let size = page_size.clamp(1, MAX_PAGE_ENTRIES);
         let available_entries = self.entries.len();
         let total_pages = if available_entries == 0 {
@@ -499,20 +517,31 @@ impl SdBrowser {
         let start = clamped_page * size;
         let end = (start + size).min(available_entries);
 
-        let mut out = Vec::new();
+        out.folder = self.folder;
+        out.entries.clear();
         for item in &self.entries[start..end] {
-            let _ = out.push(item.clone());
+            let _ = out.entries.push(item.clone());
         }
+        out.page = clamped_page;
+        out.page_size = size;
+        out.total_entries = self.total_entries;
+        out.available_entries = available_entries;
+        out.overflow = self.overflow;
+    }
 
-        DirPage {
+    #[cfg_attr(target_arch = "xtensa", allow(dead_code))]
+    pub fn page(&self, page: usize, page_size: usize) -> DirPage {
+        let mut out = DirPage {
             folder: self.folder,
-            entries: out,
-            page: clamped_page,
-            page_size: size,
-            total_entries: self.total_entries,
-            available_entries,
-            overflow: self.overflow,
-        }
+            entries: Vec::new(),
+            page: 0,
+            page_size: 16,
+            total_entries: 0,
+            available_entries: 0,
+            overflow: false,
+        };
+        self.page_into(page, page_size, &mut out);
+        out
     }
 }
 

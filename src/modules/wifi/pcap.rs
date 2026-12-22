@@ -606,7 +606,7 @@ async fn ensure_pcap_dir() -> bool {
         SESSION_OPEN.store(true, Ordering::Relaxed);
         return true;
     }
-    let mut path = String::<128>::new();
+    let mut path = String::<64>::new();
     let mut dirname = String::<16>::new();
     if path.push_str("/ether").is_ok() && dirname.push_str("pcaps").is_ok() {
         let _ = STORAGE_COMMANDS.try_send(StorageCommand::MakeDir {

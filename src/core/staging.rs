@@ -32,7 +32,7 @@ use crate::{
         flipper_fs::{DeviceConfig, FilePreview, FileViewerWindow, MAX_CUSTOM_MIFARE_KEYS},
         sd_browser::DirPage,
     },
-    sys::bus_logic::CORE1_STACK_BYTES,
+    sys::{bus::CopyMoveReq, bus_logic::CORE1_STACK_BYTES},
     ui::dashboard::DashboardState,
 };
 use core::ops::{Deref, DerefMut};
@@ -319,6 +319,8 @@ pub static DISPLAY_STRIP_BUF: StaticCell<AlignedBytes<DISPLAY_STRIP_BUF_BYTES>> 
 pub static DASHBOARD_STATE: StaticTake<DashboardState> = StaticTake::new(DashboardState::new_const());
 
 pub static DIR_PAGE_STAGING: StagingSlot<DirPage> = StagingSlot::new();
+pub static COPY_MOVE_REQ_STAGING: Mutex<CriticalSectionRawMutex, Option<CopyMoveReq>> =
+    Mutex::new(None);
 pub static FILE_PREVIEW_STAGING: StagingSlot<FilePreview> = StagingSlot::new();
 pub static FILE_VIEWER_STAGING: StagingSlot<FileViewerWindow> = StagingSlot::new();
 pub static DEVICE_CONFIG_STAGING: StagingSlot<DeviceConfig> = StagingSlot::new();

@@ -29,7 +29,7 @@ use crate::{
     sys::{
         bus::{
             APP_EVENTS, AUDIO_BUSY, AUDIO_COMMANDS, AUDIO_REC_SECS, AUDIO_VU_PCT, AppEvent,
-            AudioCommand, BATTERY_TELEMETRY, BLE_COMMANDS, BleCommand, EXT_COMMANDS,
+            AudioCommand, BATTERY_TELEMETRY, BLE_COMMANDS, BleCommand, CopyMoveReq, EXT_COMMANDS,
             EXT_SLEEP_DONE, ExtCommand, INPUT_EVENTS, INPUT_STOP, INPUT_STOPPED, IR_COMMANDS,
             IR_TELEMETRY, IrCommand, LED_COMMANDS, LedCommand, MSC_SD_RPC_GATE, NFC_COMMANDS,
             NFC_SLEEP_DONE, NRF24_COMMANDS, NfcCommand, Nrf24Command, POWER_COMMANDS, PowerCommand,
@@ -41,11 +41,11 @@ use crate::{
             USB_MSC_ACTIVE, USB_MSC_READ_SECTORS, USB_MSC_WRITE_SECTORS, UsbCommand,
             WEBUI_SD_RPC_GATE, WIFI_COMMANDS, WIFI_PCAP_ACTIVE_CHANNEL, WIFI_PCAP_BEACON_COUNT,
             WIFI_PCAP_EAPOL_COUNT, WIFI_TX_BEACON_COUNT, WIFI_TX_DEAUTH_COUNT, WifiCommand,
-            set_active_keymap,
+            set_active_keymap, trunc_string,
         },
         staging::{
-            DEVICE_CONFIG_STAGING, DIR_PAGE_STAGING, FILE_PREVIEW_STAGING, FILE_VIEWER_STAGING,
-            NFC_NDEF_TX_STAGING, SCRIPT_CANVAS_STAGING,
+            COPY_MOVE_REQ_STAGING, DEVICE_CONFIG_STAGING, DIR_PAGE_STAGING, FILE_PREVIEW_STAGING,
+            FILE_VIEWER_STAGING, NFC_NDEF_TX_STAGING, SCRIPT_CANVAS_STAGING,
         },
     },
     ui::{
@@ -67,6 +67,176 @@ async fn wait_for_quiesce_ack(ack: &AtomicU32, generation: u32, timeout: Duratio
     })
     .await
     .is_ok()
+}
+
+#[inline(never)]
+fn send_list_path(path: &str, page: usize) {
+    let _ = STORAGE_COMMANDS.try_send(StorageCommand::ListPath {
+        path: trunc_string(path),
+        page,
+    });
+}
+
+#[inline(never)]
+fn send_inspect_path(path: &str, filename: &str) {
+    let _ = STORAGE_COMMANDS.try_send(StorageCommand::InspectPath {
+        path: trunc_string(path),
+        filename: trunc_string(filename),
+    });
+}
+
+#[inline(never)]
+fn send_load_viewer(path: &str, filename: &str, offset: u32) {
+    let _ = STORAGE_COMMANDS.try_send(StorageCommand::LoadViewerWindow {
+        path: trunc_string(path),
+        filename: trunc_string(filename),
+        offset,
+    });
+}
+
+#[inline(never)]
+fn send_load_sub(path: &str, filename: &str) {
+    let _ = STORAGE_COMMANDS.try_send(StorageCommand::LoadSubForTx {
+        path: trunc_string(path),
+        filename: trunc_string(filename),
+    });
+}
+
+#[inline(never)]
+fn send_load_ir(path: &str, filename: &str, signal_idx: usize) {
+    let _ = STORAGE_COMMANDS.try_send(StorageCommand::LoadIrForTx {
+        path: trunc_string(path),
+        filename: trunc_string(filename),
+        signal_idx,
+    });
+}
+
+#[inline(never)]
+fn send_load_ducky(path: &str, filename: &str) {
+    let _ = STORAGE_COMMANDS.try_send(StorageCommand::LoadDuckyForHid {
+        path: trunc_string(path),
+        filename: trunc_string(filename),
+    });
+}
+
+#[inline(never)]
+fn send_load_script(path: &str, filename: &str, cancel_epoch: u32) {
+    let _ = STORAGE_COMMANDS.try_send(StorageCommand::LoadScriptForVm {
+        path: trunc_string(path),
+        filename: trunc_string(filename),
+        cancel_epoch,
+    });
+}
+
+#[inline(never)]
+fn send_load_nfc(path: &str, filename: &str, emulate: bool) {
+    let _ = STORAGE_COMMANDS.try_send(StorageCommand::LoadNfcForAction {
+        path: trunc_string(path),
+        filename: trunc_string(filename),
+        emulate,
+    });
+}
+
+#[inline(never)]
+fn send_delete_entry(path: &str, name: &str, page: usize) {
+    let _ = STORAGE_COMMANDS.try_send(StorageCommand::DeleteEntry {
+        path: trunc_string(path),
+        name: trunc_string(name),
+        page,
+    });
+}
+
+#[inline(never)]
+fn send_rename_file(path: &str, old_name: &str, new_name: &str, page: usize) {
+    let _ = STORAGE_COMMANDS.try_send(StorageCommand::RenameFile {
+        path: trunc_string(path),
+        old_name: trunc_string(old_name),
+        new_name: trunc_string(new_name),
+        page,
+    });
+}
+
+#[inline(never)]
+fn send_make_dir(path: &str, dirname: &str, page: usize) {
+    let _ = STORAGE_COMMANDS.try_send(StorageCommand::MakeDir {
+        path: trunc_string(path),
+        dirname: trunc_string(dirname),
+        page,
+    });
+}
+
+#[inline(never)]
+fn send_audio_stop() {
+    let _ = AUDIO_COMMANDS.try_send(AudioCommand::Stop);
+}
+
+#[inline(never)]
+fn send_audio_set_vol(volume: u8) {
+    let _ = AUDIO_COMMANDS.try_send(AudioCommand::SetVolume(volume));
+}
+
+#[inline(never)]
+fn send_audio_play_builtin(volume: u8, idx: u8, sine: bool) {
+    let _ = AUDIO_COMMANDS.try_send(AudioCommand::SetVolume(volume));
+    let _ = AUDIO_COMMANDS.try_send(AudioCommand::PlayBuiltinRtttl { idx, sine });
+}
+
+#[inline(never)]
+fn send_audio_start_mic() {
+    let _ = AUDIO_COMMANDS.try_send(AudioCommand::StartMicRec);
+}
+
+#[inline(never)]
+fn send_audio_start_spectrum() {
+    let _ = AUDIO_COMMANDS.try_send(AudioCommand::StartSpectrum);
+}
+
+#[inline(never)]
+fn send_audio_play_wav(volume: u8, path: &str, filename: &str) {
+    let _ = AUDIO_COMMANDS.try_send(AudioCommand::SetVolume(volume));
+    let _ = AUDIO_COMMANDS.try_send(AudioCommand::PlayWav {
+        path: trunc_string(path),
+        filename: trunc_string(filename),
+    });
+}
+
+#[inline(never)]
+fn send_audio_play_rtttl_file(volume: u8, path: &str, filename: &str, sine: bool) {
+    let _ = AUDIO_COMMANDS.try_send(AudioCommand::SetVolume(volume));
+    let _ = AUDIO_COMMANDS.try_send(AudioCommand::PlayRtttlFile {
+        path: trunc_string(path),
+        filename: trunc_string(filename),
+        sine,
+    });
+}
+
+#[inline(never)]
+async fn send_copy_move_from_clipboard(dash: &mut DashboardState) {
+    let Some(clip) = dash.clipboard.clone() else {
+        return;
+    };
+    let folder = dash.dir_page.folder;
+    dash.active_view = ActiveView::FileBrowser(folder);
+    dash.active_title = "SD Explorer";
+    dash.dir_loading = true;
+    dash.dirty_status = true;
+    dash.dirty_body = true;
+    let is_move = clip.is_move;
+    if is_move {
+        dash.clipboard = None;
+    }
+    {
+        let mut slot = COPY_MOVE_REQ_STAGING.lock().await;
+        *slot = Some(CopyMoveReq {
+            src_path: clip.src_path,
+            src_name: clip.src_name,
+            dst_path: dash.dir_path.clone(),
+            dst_name: String::new(),
+            page: dash.dir_page.page,
+            is_move,
+        });
+    }
+    let _ = STORAGE_COMMANDS.try_send(StorageCommand::RunCopyMove);
 }
 
 #[inline(never)]
@@ -121,11 +291,7 @@ async fn handle_qwerty_submit(purpose: KeyboardPurpose, dash: &mut DashboardStat
             }
             dash.close_qwerty();
             dash.dir_loading = true;
-            let _ = STORAGE_COMMANDS.try_send(StorageCommand::MakeDir {
-                path: dash.dir_path.clone(),
-                dirname,
-                page: dash.dir_page.page,
-            });
+            send_make_dir(dash.dir_path.as_str(), dirname.as_str(), dash.dir_page.page);
         }
         KeyboardPurpose::RenameFile => {
             let mut new_name: String<16> = String::new();
@@ -134,12 +300,12 @@ async fn handle_qwerty_submit(purpose: KeyboardPurpose, dash: &mut DashboardStat
             }
             dash.close_qwerty();
             dash.dir_loading = true;
-            let _ = STORAGE_COMMANDS.try_send(StorageCommand::RenameFile {
-                path: dash.dir_path.clone(),
-                old_name: dash.file_action_target.clone(),
-                new_name,
-                page: dash.dir_page.page,
-            });
+            send_rename_file(
+                dash.dir_path.as_str(),
+                dash.file_action_target.as_str(),
+                new_name.as_str(),
+                dash.dir_page.page,
+            );
         }
         KeyboardPurpose::SoftApSsid => {
             dash.pending_ssid.clear();
@@ -300,15 +466,11 @@ async fn handle_navigation(direction: NavigationDirection, count: u8, dash: &mut
             dash.viewer_window_offset = new_off;
             dash.viewer_scroll = if dash.viewer_hex_mode { 128 } else { 16 };
             let fname = if dash.file_action_target.is_empty() {
-                dash.file_preview.name.clone()
+                dash.file_preview.name.as_str()
             } else {
-                dash.file_action_target.clone()
+                dash.file_action_target.as_str()
             };
-            let _ = STORAGE_COMMANDS.try_send(StorageCommand::LoadViewerWindow {
-                path: dash.dir_path.clone(),
-                filename: fname,
-                offset: new_off,
-            });
+            send_load_viewer(dash.dir_path.as_str(), fname, new_off);
         } else {
             dash.move_selection(step);
             dash.viewer_scroll = dash.viewer_scroll.min(max_scroll);
@@ -327,15 +489,11 @@ async fn handle_navigation(direction: NavigationDirection, count: u8, dash: &mut
                     dash.viewer_scroll.saturating_sub(16)
                 };
                 let fname = if dash.file_action_target.is_empty() {
-                    dash.file_preview.name.clone()
+                    dash.file_preview.name.as_str()
                 } else {
-                    dash.file_action_target.clone()
+                    dash.file_action_target.as_str()
                 };
-                let _ = STORAGE_COMMANDS.try_send(StorageCommand::LoadViewerWindow {
-                    path: dash.dir_path.clone(),
-                    filename: fname,
-                    offset: new_off,
-                });
+                send_load_viewer(dash.dir_path.as_str(), fname, new_off);
             }
         }
     } else if dash.active_view == ActiveView::ScriptRunner {
@@ -513,35 +671,32 @@ async fn handle_input_event(
                 }
                 ActiveView::AudioPlayer => {
                     if dash.audio_selected < BUILTIN_RTTTLS.len() {
-                        let _ = AUDIO_COMMANDS.try_send(AudioCommand::SetVolume(dash.volume));
-                        let _ = AUDIO_COMMANDS.try_send(AudioCommand::PlayBuiltinRtttl {
-                            idx: dash.audio_selected as u8,
-                            sine: dash.audio_sine_wave,
-                        });
+                        send_audio_play_builtin(
+                            dash.volume,
+                            dash.audio_selected as u8,
+                            dash.audio_sine_wave,
+                        );
                     } else if dash.audio_selected == BUILTIN_RTTTLS.len() {
                         dash.audio_sine_wave = !dash.audio_sine_wave;
                         dash.dirty_body = true;
                     } else {
-                        let _ = AUDIO_COMMANDS.try_send(AudioCommand::Stop);
+                        send_audio_stop();
                         dash.enter_file_browser(
                             EtherFolder::Audio,
                             EtherFolder::Audio.full_path(),
                             "Files /audio",
                         );
-                        let _ = STORAGE_COMMANDS.try_send(StorageCommand::ListPath {
-                            path: dash.dir_path.clone(),
-                            page: 0,
-                        });
+                        send_list_path(dash.dir_path.as_str(), 0);
                     }
                 }
                 ActiveView::AudioMic => {
                     if AUDIO_BUSY.load(Ordering::Acquire) {
-                        let _ = AUDIO_COMMANDS.try_send(AudioCommand::Stop);
+                        send_audio_stop();
                     } else {
                         dash.audio_vu_pct = 0;
                         dash.audio_rec_secs = 0;
                         dash.dirty_body = true;
-                        let _ = AUDIO_COMMANDS.try_send(AudioCommand::StartMicRec);
+                        send_audio_start_mic();
                     }
                 }
                 ActiveView::Nrf24Sniffer => {
@@ -604,26 +759,21 @@ async fn handle_input_event(
                     if let Some(&act) = actions.get(dash.file_action_selected) {
                         match act {
                             FileActionItem::RunScript => {
-                                let fname = dash.file_action_target.clone();
-                                let fpath = dash.dir_path.clone();
                                 dash.enter_script_runner();
                                 let cancel_epoch = SCRIPT_CANCEL_EPOCH.load(Ordering::Acquire);
-                                let _ =
-                                    STORAGE_COMMANDS.try_send(StorageCommand::LoadScriptForVm {
-                                        path: fpath,
-                                        filename: fname,
-                                        cancel_epoch,
-                                    });
+                                send_load_script(
+                                    dash.dir_path.as_str(),
+                                    dash.file_action_target.as_str(),
+                                    cancel_epoch,
+                                );
                             }
                             FileActionItem::ViewTextHex => {
-                                let fname = dash.file_action_target.clone();
                                 dash.open_file_viewer(0);
-                                let _ =
-                                    STORAGE_COMMANDS.try_send(StorageCommand::LoadViewerWindow {
-                                        path: dash.dir_path.clone(),
-                                        filename: fname,
-                                        offset: 0,
-                                    });
+                                send_load_viewer(
+                                    dash.dir_path.as_str(),
+                                    dash.file_action_target.as_str(),
+                                    0,
+                                );
                             }
                             FileActionItem::Copy | FileActionItem::Move => {
                                 let is_move = act == FileActionItem::Move;
@@ -641,34 +791,7 @@ async fn handle_input_event(
                                 }));
                             }
                             FileActionItem::Paste => {
-                                if let Some(clip) = dash.clipboard.clone() {
-                                    let folder = dash.dir_page.folder;
-                                    dash.active_view = ActiveView::FileBrowser(folder);
-                                    dash.active_title = "SD Explorer";
-                                    dash.dir_loading = true;
-                                    dash.dirty_status = true;
-                                    dash.dirty_body = true;
-                                    let dst_name = String::<16>::new();
-                                    let cmd = if clip.is_move {
-                                        dash.clipboard = None;
-                                        StorageCommand::MoveEntry {
-                                            src_path: clip.src_path,
-                                            src_name: clip.src_name,
-                                            dst_path: dash.dir_path.clone(),
-                                            dst_name,
-                                            page: dash.dir_page.page,
-                                        }
-                                    } else {
-                                        StorageCommand::CopyEntry {
-                                            src_path: clip.src_path,
-                                            src_name: clip.src_name,
-                                            dst_path: dash.dir_path.clone(),
-                                            dst_name,
-                                            page: dash.dir_page.page,
-                                        }
-                                    };
-                                    let _ = STORAGE_COMMANDS.try_send(cmd);
-                                }
+                                send_copy_move_from_clipboard(dash).await;
                             }
                             FileActionItem::Mkdir => {
                                 let folder = dash.dir_page.folder;
@@ -701,10 +824,7 @@ async fn handle_input_event(
                                 dash.dir_loading = true;
                                 dash.dirty_status = true;
                                 dash.dirty_body = true;
-                                let _ = STORAGE_COMMANDS.try_send(StorageCommand::ListPath {
-                                    path: dash.dir_path.clone(),
-                                    page: next_page,
-                                });
+                                send_list_path(dash.dir_path.as_str(), next_page);
                             }
                         }
                     }
@@ -717,11 +837,11 @@ async fn handle_input_event(
                         dash.dir_loading = true;
                         dash.dirty_status = true;
                         dash.dirty_body = true;
-                        let _ = STORAGE_COMMANDS.try_send(StorageCommand::DeleteEntry {
-                            path: dash.dir_path.clone(),
-                            name: dash.file_action_target.clone(),
-                            page: dash.dir_page.page,
-                        });
+                        send_delete_entry(
+                            dash.dir_path.as_str(),
+                            dash.file_action_target.as_str(),
+                            dash.dir_page.page,
+                        );
                     } else {
                         dash.back();
                     }
@@ -741,16 +861,10 @@ async fn handle_input_event(
                     if let Some(entry) = dash.selected_dir_entry().cloned() {
                         if entry.is_dir {
                             if dash.navigate_selected_dir() {
-                                let _ = STORAGE_COMMANDS.try_send(StorageCommand::ListPath {
-                                    path: dash.dir_path.clone(),
-                                    page: 0,
-                                });
+                                send_list_path(dash.dir_path.as_str(), 0);
                             }
-                        } else if let Ok(filename) = String::<64>::try_from(entry.name.as_str()) {
-                            let _ = STORAGE_COMMANDS.try_send(StorageCommand::InspectPath {
-                                path: dash.dir_path.clone(),
-                                filename,
-                            });
+                        } else {
+                            send_inspect_path(dash.dir_path.as_str(), entry.name.as_str());
                         }
                     }
                 }
@@ -761,13 +875,8 @@ async fn handle_input_event(
                     dash.dirty_body = true;
                     if dash.ducky_script_name.as_str() == "QUICK_TEST.TXT" {
                         let _ = USB_COMMANDS.try_send(UsbCommand::RunQuickTest);
-                    } else if let Ok(fname) =
-                        String::<64>::try_from(dash.ducky_script_name.as_str())
-                    {
-                        let _ = STORAGE_COMMANDS.try_send(StorageCommand::LoadDuckyForHid {
-                            path: dash.dir_path.clone(),
-                            filename: fname,
-                        });
+                    } else {
+                        send_load_ducky(dash.dir_path.as_str(), dash.ducky_script_name.as_str());
                     }
                 }
                 ActiveView::UsbRemote => match dash.usb_remote_selected {
@@ -845,74 +954,65 @@ async fn handle_input_event(
                 ActiveView::FilePreview => {
                     if matches_ext(dash.file_preview.name.as_str(), "SUB") {
                         dash.last_input_label = "TX .SUB";
-                        let _ = STORAGE_COMMANDS.try_send(StorageCommand::LoadSubForTx {
-                            path: dash.dir_path.clone(),
-                            filename: dash.file_preview.name.clone(),
-                        });
+                        send_load_sub(dash.dir_path.as_str(), dash.file_preview.name.as_str());
                     } else if matches_ext(dash.file_preview.name.as_str(), "IR") {
                         dash.last_input_label = "TX .IR";
-                        let _ = STORAGE_COMMANDS.try_send(StorageCommand::LoadIrForTx {
-                            path: dash.dir_path.clone(),
-                            filename: dash.file_preview.name.clone(),
-                            signal_idx: dash.ir_signal_selected,
-                        });
+                        send_load_ir(
+                            dash.dir_path.as_str(),
+                            dash.file_preview.name.as_str(),
+                            dash.ir_signal_selected,
+                        );
                     } else if matches_ext(dash.file_preview.name.as_str(), "NFC") {
                         dash.last_input_label = "NFC WRITE";
-                        let _ = STORAGE_COMMANDS.try_send(StorageCommand::LoadNfcForAction {
-                            path: dash.dir_path.clone(),
-                            filename: dash.file_preview.name.clone(),
-                            emulate: false,
-                        });
+                        send_load_nfc(
+                            dash.dir_path.as_str(),
+                            dash.file_preview.name.as_str(),
+                            false,
+                        );
                     } else if matches_ext(dash.file_preview.name.as_str(), "WAV") {
                         if AUDIO_BUSY.load(Ordering::Acquire) {
-                            let _ = AUDIO_COMMANDS.try_send(AudioCommand::Stop);
+                            send_audio_stop();
                         } else {
                             dash.last_input_label = "PLAY WAV";
-                            let _ = AUDIO_COMMANDS.try_send(AudioCommand::SetVolume(dash.volume));
-                            let _ = AUDIO_COMMANDS.try_send(AudioCommand::PlayWav {
-                                path: dash.dir_path.clone(),
-                                filename: dash.file_preview.name.clone(),
-                            });
+                            send_audio_play_wav(
+                                dash.volume,
+                                dash.dir_path.as_str(),
+                                dash.file_preview.name.as_str(),
+                            );
                         }
                     } else if matches_ext(dash.file_preview.name.as_str(), "RTTTL")
                         || (matches_ext(dash.file_preview.name.as_str(), "TXT")
                             && dash.dir_path.as_str().contains("audio"))
                     {
                         if AUDIO_BUSY.load(Ordering::Acquire) {
-                            let _ = AUDIO_COMMANDS.try_send(AudioCommand::Stop);
+                            send_audio_stop();
                         } else {
                             dash.last_input_label = "PLAY RTTTL";
-                            let _ = AUDIO_COMMANDS.try_send(AudioCommand::SetVolume(dash.volume));
-                            let _ = AUDIO_COMMANDS.try_send(AudioCommand::PlayRtttlFile {
-                                path: dash.dir_path.clone(),
-                                filename: dash.file_preview.name.clone(),
-                                sine: dash.audio_sine_wave,
-                            });
+                            send_audio_play_rtttl_file(
+                                dash.volume,
+                                dash.dir_path.as_str(),
+                                dash.file_preview.name.as_str(),
+                                dash.audio_sine_wave,
+                            );
                         }
                     } else if matches_ext(dash.file_preview.name.as_str(), "JS")
                         || matches_ext(dash.file_preview.name.as_str(), "BJS")
                     {
                         dash.last_input_label = "RUN BJS";
-                        let fname = dash.file_preview.name.clone();
-                        let fpath = dash.dir_path.clone();
                         dash.enter_script_runner();
                         let cancel_epoch = SCRIPT_CANCEL_EPOCH.load(Ordering::Acquire);
-                        let _ = STORAGE_COMMANDS.try_send(StorageCommand::LoadScriptForVm {
-                            path: fpath,
-                            filename: fname,
+                        send_load_script(
+                            dash.dir_path.as_str(),
+                            dash.file_preview.name.as_str(),
                             cancel_epoch,
-                        });
+                        );
                     } else if matches_ext(dash.file_preview.name.as_str(), "TXT")
                         && dash.dir_path.as_str().contains("scripts")
                     {
                         dash.last_input_label = "RUN HID";
                         let fname = dash.file_preview.name.clone();
-                        let fpath = dash.dir_path.clone();
                         dash.enter_ducky_view(fname.as_str());
-                        let _ = STORAGE_COMMANDS.try_send(StorageCommand::LoadDuckyForHid {
-                            path: fpath,
-                            filename: fname,
-                        });
+                        send_load_ducky(dash.dir_path.as_str(), fname.as_str());
                     } else {
                         dash.file_action_target = dash.file_preview.name.clone();
                         dash.open_file_viewer(dash.file_preview.size_bytes);
@@ -1210,8 +1310,7 @@ async fn handle_input_event(
                                     APP_EVENTS.try_send(AppEvent::SavedFile(dash.keymap.label()));
                             }
                             MenuAction::ConfigVolume => {
-                                let _ =
-                                    AUDIO_COMMANDS.try_send(AudioCommand::SetVolume(dash.volume));
+                                send_audio_set_vol(dash.volume);
                                 sync_and_save_config(dash).await;
                                 let msg = match dash.volume {
                                     0 => "VOL: 0%",
@@ -1256,10 +1355,7 @@ async fn handle_input_event(
                             | MenuAction::NfcSaved
                             | MenuAction::UsbRunScript
                             | MenuAction::ScriptsBrowse => {
-                                let _ = STORAGE_COMMANDS.try_send(StorageCommand::ListPath {
-                                    path: dash.dir_path.clone(),
-                                    page: 0,
-                                });
+                                send_list_path(dash.dir_path.as_str(), 0);
                             }
                             MenuAction::ScriptRunBuiltin(idx) => {
                                 let cancel_epoch = SCRIPT_CANCEL_EPOCH.load(Ordering::Acquire);
@@ -1267,14 +1363,13 @@ async fn handle_input_event(
                                     .try_send(ScriptCommand::RunBuiltin { idx, cancel_epoch });
                             }
                             MenuAction::AudioRtttlPlayer => {
-                                let _ =
-                                    AUDIO_COMMANDS.try_send(AudioCommand::SetVolume(dash.volume));
+                                send_audio_set_vol(dash.volume);
                             }
                             MenuAction::AudioMicRecorder => {
-                                let _ = AUDIO_COMMANDS.try_send(AudioCommand::StartMicRec);
+                                send_audio_start_mic();
                             }
                             MenuAction::AudioSpectrum => {
-                                let _ = AUDIO_COMMANDS.try_send(AudioCommand::StartSpectrum);
+                                send_audio_start_spectrum();
                             }
                             MenuAction::Nrf24Scanner => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
@@ -1400,11 +1495,11 @@ async fn handle_input_event(
                 ActiveView::FilePreview => {
                     if matches_ext(dash.file_preview.name.as_str(), "NFC") {
                         dash.last_input_label = "NFC EMU";
-                        let _ = STORAGE_COMMANDS.try_send(StorageCommand::LoadNfcForAction {
-                            path: dash.dir_path.clone(),
-                            filename: dash.file_preview.name.clone(),
-                            emulate: true,
-                        });
+                        send_load_nfc(
+                            dash.dir_path.as_str(),
+                            dash.file_preview.name.as_str(),
+                            true,
+                        );
                     } else {
                         let name = dash.file_preview.name.clone();
                         dash.open_file_actions(name.as_str(), false);
@@ -1447,7 +1542,7 @@ async fn handle_input_event(
                 return;
             }
             if AUDIO_BUSY.load(Ordering::Acquire) {
-                let _ = AUDIO_COMMANDS.try_send(AudioCommand::Stop);
+                send_audio_stop();
                 if matches!(
                     dash.active_view,
                     ActiveView::AudioPlayer | ActiveView::FilePreview
@@ -1457,7 +1552,7 @@ async fn handle_input_event(
             }
             match dash.active_view {
                 ActiveView::AudioPlayer | ActiveView::AudioMic | ActiveView::AudioSpectrum => {
-                    let _ = AUDIO_COMMANDS.try_send(AudioCommand::Stop);
+                    send_audio_stop();
                 }
                 ActiveView::SubGhzLive | ActiveView::SubGhzAnalyzer => {
                     let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
@@ -1547,10 +1642,7 @@ async fn handle_input_event(
             let was_browser = matches!(dash.active_view, ActiveView::FileBrowser(_));
             dash.back();
             if was_browser && matches!(dash.active_view, ActiveView::FileBrowser(_)) {
-                let _ = STORAGE_COMMANDS.try_send(StorageCommand::ListPath {
-                    path: dash.dir_path.clone(),
-                    page: 0,
-                });
+                send_list_path(dash.dir_path.as_str(), 0);
             }
         }
         InputEvent::SleepCountdown(sec) => {
@@ -1708,20 +1800,27 @@ async fn handle_app_event(
 ) {
     match app_ev {
         AppEvent::DirReady => {
-            let page_opt = { DIR_PAGE_STAGING.lock().await.take() };
-            if let Some(page) = page_opt {
-                let overflow = page.overflow;
-                dash.set_dir_page(page);
-                if overflow {
-                    dash.show_toast("DIR LIMIT 32 - MORE HIDDEN");
-                    *toast_deadline = Some(Instant::now() + Duration::from_secs(3));
+            let overflow = {
+                let mut guard = DIR_PAGE_STAGING.lock().await;
+                if let Some(page) = guard.as_ref() {
+                    let ov = page.overflow;
+                    dash.set_dir_page_ref(page);
+                    *guard = None;
+                    Some(ov)
+                } else {
+                    None
                 }
+            };
+            if overflow == Some(true) {
+                dash.show_toast("DIR LIMIT 32 - MORE HIDDEN");
+                *toast_deadline = Some(Instant::now() + Duration::from_secs(3));
             }
         }
         AppEvent::PreviewReady => {
-            let preview_opt = { FILE_PREVIEW_STAGING.lock().await.take() };
-            if let Some(preview) = preview_opt {
-                dash.set_file_preview(preview);
+            let mut guard = FILE_PREVIEW_STAGING.lock().await;
+            if let Some(preview) = guard.as_ref() {
+                dash.set_file_preview_ref(preview);
+                *guard = None;
             }
         }
         AppEvent::ViewerReady => {

@@ -339,38 +339,61 @@ pub enum DuckyStreamMsg {
     EndOfScript,
 }
 
+/// Truncates `s` to at most `N` bytes on a valid UTF-8 char boundary into a `heapless::String<N>`.
+pub fn trunc_string<const N: usize>(s: &str) -> String<N> {
+    let mut out: String<N> = String::new();
+    for ch in s.chars() {
+        if out.push(ch).is_err() {
+            break;
+        }
+    }
+    out
+}
+
+/// Staged payload for `StorageCommand::RunCopyMove` (stored in `.bss` `COPY_MOVE_REQ_STAGING`
+/// instead of inflating every `StorageCommand` channel slot by ~356 bytes).
+#[derive(Clone, Debug)]
+pub struct CopyMoveReq {
+    pub src_path: String<128>,
+    pub src_name: String<64>,
+    pub dst_path: String<128>,
+    pub dst_name: String<16>,
+    pub page: usize,
+    pub is_move: bool,
+}
+
 #[derive(Clone, Debug)]
 pub enum StorageCommand {
     MountRefresh,
     ListPath {
-        path: String<128>,
+        path: String<64>,
         page: usize,
     },
     InspectPath {
-        path: String<128>,
-        filename: String<64>,
+        path: String<64>,
+        filename: String<40>,
     },
     LoadViewerWindow {
-        path: String<128>,
-        filename: String<64>,
+        path: String<64>,
+        filename: String<40>,
         offset: u32,
     },
     LoadSubForTx {
-        path: String<128>,
-        filename: String<64>,
+        path: String<64>,
+        filename: String<40>,
     },
     LoadIrForTx {
-        path: String<128>,
-        filename: String<64>,
+        path: String<64>,
+        filename: String<40>,
         signal_idx: usize,
     },
     LoadDuckyForHid {
-        path: String<128>,
-        filename: String<64>,
+        path: String<64>,
+        filename: String<40>,
     },
     LoadScriptForVm {
-        path: String<128>,
-        filename: String<64>,
+        path: String<64>,
+        filename: String<40>,
         cancel_epoch: u32,
     },
     Quiesce {
@@ -385,46 +408,36 @@ pub enum StorageCommand {
     },
     SaveNfcCapture,
     LoadNfcForAction {
-        path: String<128>,
-        filename: String<64>,
+        path: String<64>,
+        filename: String<40>,
         emulate: bool,
     },
     DeleteEntry {
-        path: String<128>,
-        name: String<64>,
+        path: String<64>,
+        name: String<40>,
         page: usize,
     },
     RenameFile {
-        path: String<128>,
-        old_name: String<64>,
+        path: String<64>,
+        old_name: String<24>,
         new_name: String<16>,
         page: usize,
     },
     MakeDir {
-        path: String<128>,
+        path: String<64>,
         dirname: String<16>,
         page: usize,
     },
-    CopyEntry {
-        src_path: String<128>,
-        src_name: String<64>,
-        dst_path: String<128>,
-        dst_name: String<16>,
-        page: usize,
-    },
-    MoveEntry {
-        src_path: String<128>,
-        src_name: String<64>,
-        dst_path: String<128>,
-        dst_name: String<16>,
-        page: usize,
-    },
+    /// Executes the copy/move descriptor staged in `COPY_MOVE_REQ_STAGING`.
+    RunCopyMove,
     SaveConfig,
     WardriveStart,
     WardriveLogWifi(WifiApRecord),
     WardriveLogBle(BleScanRecord),
     WardriveStop,
 }
+
+const _: () = assert!(core::mem::size_of::<StorageCommand>() <= 128);
 
 #[derive(Clone, Copy, Debug)]
 pub enum PowerCommand {
@@ -734,6 +747,7 @@ async fn webui_sd_rpc_locked(req: WebUiSdRequest) -> Option<WebUiSdResponse> {
 }
 
 /// Serialized, cancel-safe SD RPC over `WEBUI_SD_REQ` / `WEBUI_SD_RESP`.
+#[inline(never)]
 pub async fn webui_sd_rpc(req: WebUiSdRequest) -> Option<WebUiSdResponse> {
     let _gate = WEBUI_SD_RPC_GATE.lock().await;
     webui_sd_rpc_locked(req).await
@@ -741,6 +755,7 @@ pub async fn webui_sd_rpc(req: WebUiSdRequest) -> Option<WebUiSdResponse> {
 
 /// Serialized SD write-chunk RPC that populates `WEBUI_SD_BUF` under `WEBUI_SD_RPC_GATE`
 /// so a timed-out or cancelled caller can never be clobbered by a subsequent write.
+#[inline(never)]
 pub async fn webui_sd_rpc_write(data: &[u8], req: WebUiSdRequest) -> Option<WebUiSdResponse> {
     let _gate = WEBUI_SD_RPC_GATE.lock().await;
     if SD_QUIESCING.load(Ordering::Acquire) || USB_MSC_ACTIVE.load(Ordering::Acquire) {
@@ -756,6 +771,7 @@ pub async fn webui_sd_rpc_write(data: &[u8], req: WebUiSdRequest) -> Option<WebU
 
 /// Serialized SD read-chunk RPC that copies `WEBUI_SD_BUF` into `out` before releasing
 /// `WEBUI_SD_RPC_GATE`.
+#[inline(never)]
 pub async fn webui_sd_rpc_read(req: WebUiSdRequest, out: &mut [u8]) -> Option<(usize, bool)> {
     let _gate = WEBUI_SD_RPC_GATE.lock().await;
     match webui_sd_rpc_locked(req).await {

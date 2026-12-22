@@ -434,7 +434,7 @@ impl ScriptHost for DeviceScriptHost {
 
 #[embassy_executor::task]
 pub async fn script_task(vm: &'static mut ScriptVm) {
-    let active_src = ACTIVE_SCRIPT_SRC.init(ScriptSourceBuf::empty());
+    let active_src = ScriptSourceBuf::init_in_place(ACTIVE_SCRIPT_SRC.uninit());
 
     loop {
         let cmd = SCRIPT_COMMANDS.receive().await;

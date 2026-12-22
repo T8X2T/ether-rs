@@ -346,6 +346,7 @@ async fn read_with_deadline(
     }
 }
 
+#[inline(never)]
 async fn send_simple(socket: &mut TcpSocket<'_>, status: &str, ctype: &str, body: &[u8]) {
     let mut hdr: String<192> = String::new();
     let _ = write!(
@@ -486,30 +487,35 @@ async fn handle_list(socket: &mut TcpSocket<'_>, target: &str) {
         return;
     }
 
-    let page = { WEBUI_DIR_STAGING.lock().await.take() };
-    let (total_entries, overflow) = page
-        .as_ref()
-        .map(|p| (p.total_entries, p.overflow))
-        .unwrap_or((0, false));
-    if let Some(p) = page {
-        for (idx, e) in p.entries.iter().enumerate() {
-            chunk.clear();
-            if idx > 0 {
-                let _ = chunk.push(',');
-            }
-            let _ = chunk.push_str("{\"name\":\"");
-            push_json_escaped(&mut chunk, e.name.as_str());
-            let _ = write!(
-                chunk,
-                "\",\"dir\":{},\"size\":{}}}",
-                if e.is_dir { "true" } else { "false" },
-                e.size_bytes
-            );
-            if send_http_chunk(socket, chunk.as_bytes()).await.is_err() {
-                return;
+    let (total_entries, overflow) = {
+        let mut guard = WEBUI_DIR_STAGING.lock().await;
+        let meta = guard
+            .as_ref()
+            .map(|p| (p.total_entries, p.overflow))
+            .unwrap_or((0, false));
+        if let Some(p) = guard.as_ref() {
+            for (idx, e) in p.entries.iter().enumerate() {
+                chunk.clear();
+                if idx > 0 {
+                    let _ = chunk.push(',');
+                }
+                let _ = chunk.push_str("{\"name\":\"");
+                push_json_escaped(&mut chunk, e.name.as_str());
+                let _ = write!(
+                    chunk,
+                    "\",\"dir\":{},\"size\":{}}}",
+                    if e.is_dir { "true" } else { "false" },
+                    e.size_bytes
+                );
+                if send_http_chunk(socket, chunk.as_bytes()).await.is_err() {
+                    *guard = None;
+                    return;
+                }
             }
         }
-    }
+        *guard = None;
+        meta
+    };
 
     chunk.clear();
     let _ = write!(
@@ -588,6 +594,7 @@ async fn handle_download(socket: &mut TcpSocket<'_>, target: &str) {
     }
 }
 
+#[inline(never)]
 async fn cleanup_partial_upload(
     may_have_been_modified: bool,
     path: String<128>,

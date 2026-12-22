@@ -267,11 +267,11 @@ async fn main(spawner: Spawner) {
     #[cfg(feature = "has-battery-gauge")]
     wdt0.feed();
 
-    // 71 KiB in reclaimed .dram2_uninit (dram2_seg is 73,744 B) + 52 KiB in primary dram_seg =
-    // 123 KiB internal DRAM heap (registered first so esp-wifi / DMA stay in internal RAM),
+    // 71 KiB in reclaimed .dram2_uninit (dram2_seg is 73,744 B) + 40 KiB in primary dram_seg =
+    // 111 KiB internal DRAM heap (registered first so esp-wifi / DMA stay in internal RAM),
     // followed by external OPI PSRAM.
     esp_alloc::heap_allocator!(#[unsafe(link_section = ".dram2_uninit")] size: 71 * 1024);
-    esp_alloc::heap_allocator!(size: 52 * 1024);
+    esp_alloc::heap_allocator!(size: 40 * 1024);
     let (_, psram_bytes) = esp_hal::psram::psram_raw_parts(&psram);
     if psram_bytes > 0 {
         esp_alloc::psram_allocator!(psram, esp_hal::psram);

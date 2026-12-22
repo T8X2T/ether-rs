@@ -141,6 +141,78 @@ else
     echo "[size] xtensa-esp32s3-elf-size / llvm-size not found; skipping section report."
 fi
 
+OBJDUMP_BIN=""
+if command -v xtensa-esp32s3-elf-objdump >/dev/null 2>&1; then
+    OBJDUMP_BIN="$(command -v xtensa-esp32s3-elf-objdump)"
+else
+    OBJDUMP_BIN="$(find "${HOME}/.rustup/toolchains/esp" -name "xtensa-esp32s3-elf-objdump" 2>/dev/null | head -n 1 || true)"
+fi
+
+if [[ -n "$OBJDUMP_BIN" ]]; then
+    echo "-> Checking Xtensa stack-frame limits (regular <= 3072 B, task-root <= 7168 B)..."
+    python3 - "$OBJDUMP_BIN" "$SIZE_BIN" "$ELF_PATH" <<'EOF'
+import re, subprocess, sys
+
+objdump_bin, size_bin, elf_path = sys.argv[1], sys.argv[2], sys.argv[3]
+MAX_REGULAR_BYTES = 3072
+MAX_TASK_ROOT_BYTES = 7168
+MIN_CORE0_STACK_BYTES = 8192
+
+if size_bin:
+    size_out = subprocess.check_output([size_bin, "-A", elf_path], text=True)
+    for line in size_out.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == ".stack":
+            core0_stack = int(parts[1])
+            if core0_stack < MIN_CORE0_STACK_BYTES:
+                print(f"[stack-gate] FAIL: Core 0 .stack is {core0_stack} B (< {MIN_CORE0_STACK_BYTES} B)")
+                sys.exit(1)
+
+proc = subprocess.Popen([objdump_bin, "-d", elf_path], stdout=subprocess.PIPE, text=True)
+cur_fn = None
+fn_prologue_checked = False
+frames = []
+for line in proc.stdout:
+    m = re.match(r"^[0-9a-f]+ <([^>]+)>:", line)
+    if m:
+        cur_fn = m.group(1)
+        fn_prologue_checked = False
+        continue
+    if cur_fn is not None and not fn_prologue_checked:
+        fn_prologue_checked = True
+        if "ether_rs" not in cur_fn:
+            continue
+        m_entry = re.search(r"entry\ta1,\s*(0x[0-9a-fA-F]+|[0-9]+)", line)
+        if m_entry:
+            val = int(m_entry.group(1), 0)
+            frames.append((val, cur_fn))
+proc.wait()
+
+frames.sort(reverse=True)
+print("Top 10 largest ether_rs:: Xtensa stack frames:")
+for val, fn in frames[:10]:
+    print(f"  {val:6d} B  {fn}")
+
+failures = []
+for val, fn in frames:
+    is_task_root = ("___" in fn and "_task_task" in fn) or ("UninitCell" in fn and "write_in_place" in fn)
+    limit = MAX_TASK_ROOT_BYTES if is_task_root else MAX_REGULAR_BYTES
+    if val > limit:
+        kind = "task-root" if is_task_root else "regular"
+        failures.append(f"{val} B > {limit} B ({kind}): {fn}")
+
+if failures:
+    print("[stack-gate] FAIL: Stack frame limit exceeded:")
+    for f in failures:
+        print(f"  - {f}")
+    sys.exit(1)
+
+print("[stack-gate] PASSED (all ether_rs:: stack frames within safe Core 0 / Core 1 bounds).")
+EOF
+else
+    echo "[stack-gate] xtensa-esp32s3-elf-objdump not found; skipping stack-frame gate."
+fi
+
 echo ""
 echo "============================================================"
 echo "[5/6] Strict Clippy (-D warnings, Both Board Profiles)"

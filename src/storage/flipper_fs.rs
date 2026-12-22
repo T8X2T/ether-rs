@@ -634,6 +634,7 @@ pub fn parse_ir_index(text: &str) -> Vec<IrSignalEntry, MAX_IR_INDEX_SIGNALS> {
 }
 
 /// Parses only the `target_idx`-th named signal block from a multi-button Flipper `.ir` file.
+#[cfg_attr(target_arch = "xtensa", allow(dead_code))]
 pub fn parse_ir_signal_by_index(text: &str, target_idx: usize) -> Option<IrSignalFile> {
     let mut sig = IrSignalFile {
         is_raw: false,
@@ -669,50 +670,84 @@ pub fn parse_ir_signal_by_index(text: &str, target_idx: usize) -> Option<IrSigna
     }
 }
 
-pub fn build_preview_from_text(
+#[inline(never)]
+pub fn build_preview_into(
     folder: EtherFolder,
     filename: &str,
     size_bytes: u32,
     content: &str,
-) -> FilePreview {
-    let mut preview = FilePreview::empty(folder, filename);
+    preview: &mut FilePreview,
+) {
+    preview.folder = folder;
+    preview.name.clear();
+    let _ = preview.name.push_str(filename);
     preview.size_bytes = size_bytes;
+    preview.line_count = 0;
+    preview.lines.clear();
+    preview.ir_signals.clear();
 
     match folder {
         EtherFolder::SubGhz => {
-            let mut sub = SubGhzRawFile {
-                frequency_hz: 433_920_000,
-                preset: String::new(),
-                protocol: None,
-                bits: 0,
-                key: 0,
-                te_us: 0,
-                serial: 0,
-                btn: 0,
-                cnt: 0,
-                extra: 0,
-                raw_data: Vec::new(),
-            };
+            let mut frequency_hz: u32 = 433_920_000;
+            let mut protocol: Option<SubGhzProtocol> = None;
+            let mut bits: u8 = 0;
+            let mut key: u64 = 0;
+            let mut te_us: u32 = 0;
+            let mut raw_count: usize = 0;
+            let mut p0: i32 = 0;
+            let mut p1: i32 = 0;
             for line in content.lines() {
                 preview.line_count = preview.line_count.saturating_add(1);
-                parse_sub_line(line.trim(), &mut sub);
+                let l = line.trim();
+                if let Some(v) = l.strip_prefix("Frequency:") {
+                    if let Ok(hz) = v.trim().parse::<u32>() {
+                        frequency_hz = hz;
+                    }
+                } else if let Some(v) = l.strip_prefix("Protocol:") {
+                    protocol = SubGhzProtocol::from_flipper_name(v.trim());
+                } else if let Some(v) = l.strip_prefix("Bit:") {
+                    if let Ok(b) = v.trim().parse::<u8>() {
+                        bits = b;
+                    }
+                } else if let Some(v) = l.strip_prefix("Key:") {
+                    let mut val = 0u64;
+                    for tok in v.split_whitespace() {
+                        if let Ok(byte) = u8::from_str_radix(tok, 16) {
+                            val = (val << 8) | (byte as u64);
+                        }
+                    }
+                    key = val;
+                } else if let Some(v) = l.strip_prefix("TE:") {
+                    if let Ok(t) = v.trim().parse::<u32>() {
+                        te_us = t;
+                    }
+                } else if let Some(v) = l.strip_prefix("RAW_Data:") {
+                    for tok in v.split_whitespace() {
+                        if let Ok(p) = tok.parse::<i32>() {
+                            if raw_count == 0 {
+                                p0 = p;
+                            } else if raw_count == 1 {
+                                p1 = p;
+                            }
+                            raw_count = raw_count.saturating_add(1);
+                        }
+                    }
+                }
             }
-            let proto_str = sub.protocol.map(|p| p.flipper_name()).unwrap_or("RAW");
+            let proto_str = protocol.map(|p| p.flipper_name()).unwrap_or("RAW");
             let mut l1: String<44> = String::new();
             let _ = write!(l1, "Proto: {}", proto_str);
             let mut l2: String<44> = String::new();
-            let mhz = sub.frequency_hz / 1_000_000;
-            let khz2 = (sub.frequency_hz % 1_000_000) / 10_000;
+            let mhz = frequency_hz / 1_000_000;
+            let khz2 = (frequency_hz % 1_000_000) / 10_000;
             let _ = write!(l2, "Freq : {}.{:02} MHz", mhz, khz2);
             let mut l3: String<44> = String::new();
             let mut l4: String<44> = String::new();
-            if sub.raw_data.is_empty() {
-                let _ = write!(l3, "Bits : {}   TE: {} us", sub.bits, sub.te_us);
-                let _ = write!(l4, "Key  : {:012X}", sub.key);
+            if raw_count == 0 {
+                let _ = write!(l3, "Bits : {}   TE: {} us", bits, te_us);
+                let _ = write!(l4, "Key  : {:012X}", key);
             } else {
-                let _ = write!(l3, "Raw  : {} pulses", sub.raw_data.len());
-                let p0 = sub.raw_data.first().copied().unwrap_or(0);
-                let p1 = sub.raw_data.get(1).copied().unwrap_or(0);
+                let _ = write!(l3, "Raw  : {} pulses", raw_count);
                 let _ = write!(l4, "Sample: {}, {} us", p0, p1);
             }
             let _ = preview.lines.push(l1);
@@ -722,30 +757,70 @@ pub fn build_preview_from_text(
         }
         EtherFolder::Infrared => {
             preview.ir_signals = parse_ir_index(content);
-            let ir = parse_ir_signal_by_index(content, 0).unwrap_or(IrSignalFile {
-                is_raw: false,
-                protocol: IrProtocol::Nec,
-                frequency_hz: 38_000,
-                address: 0,
-                command: 0,
-                raw_data: Vec::new(),
-            });
-            for _ in content.lines() {
+            let mut is_raw = false;
+            let mut protocol = IrProtocol::Nec;
+            let mut frequency_hz: u32 = 38_000;
+            let mut address: u32 = 0;
+            let mut command: u32 = 0;
+            let mut raw_count: usize = 0;
+            let mut in_first_signal = false;
+            let mut seen_signal = false;
+            for line in content.lines() {
                 preview.line_count = preview.line_count.saturating_add(1);
+                let l = line.trim();
+                if l.starts_with("name:") {
+                    if seen_signal {
+                        in_first_signal = false;
+                    } else {
+                        seen_signal = true;
+                        in_first_signal = true;
+                    }
+                    continue;
+                }
+                if seen_signal && !in_first_signal {
+                    continue;
+                }
+                if let Some(v) = l.strip_prefix("type:") {
+                    is_raw = v.trim().eq_ignore_ascii_case("raw");
+                } else if let Some(v) = l.strip_prefix("protocol:") {
+                    if let Some(p) = IrProtocol::from_flipper_name(v.trim()) {
+                        protocol = p;
+                    }
+                } else if let Some(v) = l.strip_prefix("frequency:") {
+                    if let Ok(f) = v.trim().parse::<u32>() {
+                        frequency_hz = f;
+                    }
+                } else if let Some(v) = l.strip_prefix("address:") {
+                    let mut bytes = [0u8; 2];
+                    for (i, tok) in v.split_whitespace().take(2).enumerate() {
+                        if let Ok(b) = u8::from_str_radix(tok, 16) {
+                            bytes[i] = b;
+                        }
+                    }
+                    address = (bytes[0] as u32) | ((bytes[1] as u32) << 8);
+                } else if let Some(v) = l.strip_prefix("command:") {
+                    if let Some(tok) = v.split_whitespace().next()
+                        && let Ok(b) = u8::from_str_radix(tok, 16)
+                    {
+                        command = b as u32;
+                    }
+                } else if let Some(v) = l.strip_prefix("data:") {
+                    raw_count = raw_count.saturating_add(v.split_whitespace().count());
+                }
             }
             let mut l1: String<44> = String::new();
-            let _ = write!(l1, "Type : {}", if ir.is_raw { "RAW" } else { "PARSED" });
+            let _ = write!(l1, "Type : {}", if is_raw { "RAW" } else { "PARSED" });
             let mut l2: String<44> = String::new();
             let mut l3: String<44> = String::new();
             let mut l4: String<44> = String::new();
-            if ir.is_raw {
-                let _ = write!(l2, "Freq : {} Hz", ir.frequency_hz);
-                let _ = write!(l3, "Pulses: {}", ir.raw_data.len());
+            if is_raw {
+                let _ = write!(l2, "Freq : {} Hz", frequency_hz);
+                let _ = write!(l3, "Pulses: {}", raw_count);
                 let _ = write!(l4, "Preset: Ready to inspect");
             } else {
-                let _ = write!(l2, "Proto: {}", ir.protocol.flipper_name());
-                let _ = write!(l3, "Addr : 0x{:04X}", ir.address);
-                let _ = write!(l4, "Cmd  : 0x{:02X}", ir.command);
+                let _ = write!(l2, "Proto: {}", protocol.flipper_name());
+                let _ = write!(l3, "Addr : 0x{:04X}", address);
+                let _ = write!(l4, "Cmd  : 0x{:02X}", command);
             }
             let _ = preview.lines.push(l1);
             let _ = preview.lines.push(l2);
@@ -753,31 +828,52 @@ pub fn build_preview_from_text(
             let _ = preview.lines.push(l4);
         }
         EtherFolder::Nfc => {
-            let mut nfc = NfcDump::new(NfcDeviceType::Iso14443a, Vec::new(), [0, 0], 0);
+            let mut device_type = NfcDeviceType::Iso14443a;
+            let mut uid: Vec<u8, 10> = Vec::new();
+            let mut atqa = [0u8; 2];
+            let mut sak = 0u8;
+            let mut blk_count: usize = 0;
+            let mut pg_count: usize = 0;
             for line in content.lines() {
                 preview.line_count = preview.line_count.saturating_add(1);
-                parse_nfc_line(line.trim(), &mut nfc);
+                let l = line.trim();
+                if let Some(v) = l.strip_prefix("Device type:") {
+                    device_type = NfcDeviceType::from_flipper_name(v.trim());
+                } else if let Some(v) = l.strip_prefix("UID:") {
+                    uid.clear();
+                    for tok in v.split_whitespace() {
+                        if let Ok(b) = u8::from_str_radix(tok, 16) {
+                            let _ = uid.push(b);
+                        }
+                    }
+                } else if let Some(v) = l.strip_prefix("ATQA:") {
+                    let mut it = v.split_whitespace();
+                    if let (Some(a), Some(b)) = (it.next(), it.next())
+                        && let (Ok(x), Ok(y)) = (u8::from_str_radix(a, 16), u8::from_str_radix(b, 16))
+                    {
+                        atqa = [x, y];
+                    }
+                } else if let Some(v) = l.strip_prefix("SAK:") {
+                    if let Ok(s) = u8::from_str_radix(v.trim(), 16) {
+                        sak = s;
+                    }
+                } else if l.starts_with("Block ") {
+                    blk_count = blk_count.saturating_add(1);
+                } else if l.starts_with("Page ") {
+                    pg_count = pg_count.saturating_add(1);
+                }
             }
             let mut l1: String<44> = String::new();
-            let _ = write!(l1, "Type : {}", nfc.device_type.flipper_name());
+            let _ = write!(l1, "Type : {}", device_type.flipper_name());
             let mut l2: String<44> = String::new();
             let _ = l2.push_str("UID  :");
-            for &b in &nfc.uid {
+            for &b in &uid {
                 let _ = write!(l2, " {:02X}", b);
             }
             let mut l3: String<44> = String::new();
-            let _ = write!(
-                l3,
-                "ATQA : {:02X} {:02X}  SAK: {:02X}",
-                nfc.atqa[0], nfc.atqa[1], nfc.sak
-            );
+            let _ = write!(l3, "ATQA : {:02X} {:02X}  SAK: {:02X}", atqa[0], atqa[1], sak);
             let mut l4: String<44> = String::new();
-            let _ = write!(
-                l4,
-                "Dump : {} blks, {} pgs",
-                nfc.blocks.len(),
-                nfc.pages.len()
-            );
+            let _ = write!(l4, "Dump : {} blks, {} pgs", blk_count, pg_count);
             let _ = preview.lines.push(l1);
             let _ = preview.lines.push(l2);
             let _ = preview.lines.push(l3);
@@ -853,7 +949,17 @@ pub fn build_preview_from_text(
             }
         }
     }
+}
 
+#[cfg_attr(target_arch = "xtensa", allow(dead_code))]
+pub fn build_preview_from_text(
+    folder: EtherFolder,
+    filename: &str,
+    size_bytes: u32,
+    content: &str,
+) -> FilePreview {
+    let mut preview = FilePreview::empty(folder, filename);
+    build_preview_into(folder, filename, size_bytes, content, &mut preview);
     preview
 }
 
@@ -2587,12 +2693,14 @@ impl StorageManager {
         ))
     }
 
-    pub fn list_path(
+    #[inline(never)]
+    pub fn list_path_into(
         &mut self,
         path: &str,
         page: usize,
         page_size: usize,
-    ) -> Result<DirPage, StorageError> {
+        out: &mut DirPage,
+    ) -> Result<(), StorageError> {
         if !is_safe_sd_path(path) {
             return Err(SdmmcError::EndOfFile);
         }
@@ -2604,7 +2712,7 @@ impl StorageManager {
         }
 
         let folder = folder_for_path_and_name(path, "");
-        let mut browser = SdBrowser::new(folder);
+        let mut browser = SdBrowser::alloc_boxed(folder).ok_or(SdmmcError::NotEnoughSpace)?;
         let normalized = path.trim_end_matches('/');
         if !normalized.is_empty() {
             browser.push_filtered("..", true, 0, "*");
@@ -2626,7 +2734,28 @@ impl StorageManager {
             core::ops::ControlFlow::Continue(())
         })?;
         browser.finalize_sorted();
-        Ok(browser.page(page, page_size))
+        browser.page_into(page, page_size, out);
+        Ok(())
+    }
+
+    #[cfg_attr(target_arch = "xtensa", allow(dead_code))]
+    pub fn list_path(
+        &mut self,
+        path: &str,
+        page: usize,
+        page_size: usize,
+    ) -> Result<DirPage, StorageError> {
+        let mut out = DirPage {
+            folder: folder_for_path_and_name(path, ""),
+            entries: Vec::new(),
+            page: 0,
+            page_size: 16,
+            total_entries: 0,
+            available_entries: 0,
+            overflow: false,
+        };
+        self.list_path_into(path, page, page_size, &mut out)?;
+        Ok(out)
     }
 
     pub fn inspect_path(

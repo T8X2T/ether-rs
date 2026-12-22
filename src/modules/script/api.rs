@@ -24,6 +24,20 @@ impl ScriptSourceBuf {
         }
     }
 
+    /// Initializes a `ScriptSourceBuf` directly in `.bss` without constructing a 4.1 KiB
+    /// temporary on Core 1's stack.
+    #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
+    pub fn init_in_place(slot: &mut core::mem::MaybeUninit<Self>) -> &mut Self {
+        let ptr = slot.as_mut_ptr();
+        // SAFETY: Every field of `ScriptSourceBuf` is initialized before `assume_init_mut()`.
+        unsafe {
+            core::ptr::addr_of_mut!((*ptr).name).write(String::new());
+            core::ptr::addr_of_mut!((*ptr).len).write(0);
+            core::ptr::write_bytes(core::ptr::addr_of_mut!((*ptr).data), 0, 1);
+            slot.assume_init_mut()
+        }
+    }
+
     pub fn as_str(&self) -> &str {
         core::str::from_utf8(&self.data[..self.len.min(MAX_SCRIPT_SOURCE_BYTES)]).unwrap_or("")
     }

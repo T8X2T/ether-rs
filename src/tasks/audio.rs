@@ -161,17 +161,24 @@ pub async fn audio_task(mut audio: AudioResources) {
                     let _ = APP_EVENTS.try_send(AppEvent::AudioStatus("Invalid RTTTL Header"));
                     continue;
                 }
-                let mut local_copy: String<512> = String::new();
-                for ch in text_tmp.chars().take(512) {
-                    let _ = local_copy.push(ch);
+                let copy_len = n.min(scratch.sd_chunk.len());
+                scratch.sd_chunk[..copy_len].copy_from_slice(&scratch.rtttl_buf[..copy_len]);
+                // Trim to a valid UTF-8 boundary if truncated at 512 bytes.
+                let mut valid_len = copy_len;
+                while valid_len > 0 && core::str::from_utf8(&scratch.sd_chunk[..valid_len]).is_err() {
+                    valid_len -= 1;
                 }
                 let shape = if sine {
                     WaveShape::SineApprox
                 } else {
                     WaveShape::Square
                 };
-                deferred_cmd =
-                    play_rtttl_str(&mut audio, scratch, local_copy.as_str(), shape).await;
+                // Copy into a stack-free local slice by splitting `scratch` borrow cleanly:
+                // `play_rtttl_str` only uses `scratch.dma_buf`, `scratch.stereo_pcm`, `scratch.rtttl_buf`.
+                let mut rtttl_slice = [0u8; 512];
+                rtttl_slice[..valid_len].copy_from_slice(&scratch.sd_chunk[..valid_len]);
+                let rtttl_str = core::str::from_utf8(&rtttl_slice[..valid_len]).unwrap_or("");
+                deferred_cmd = play_rtttl_str(&mut audio, scratch, rtttl_str, shape).await;
             }
             AudioCommand::PlayWav { path, filename } => {
                 deferred_cmd =
