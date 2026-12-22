@@ -2,7 +2,7 @@
 
 use crate::{
     hal::input::InputEvent,
-    modules::cli::{CLI_HELP_TEXT, CliCommand, LineBuffer, parse_cli_line},
+    modules::cli::{CLI_HELP_TEXT, CliCommand, ConsoleRingBuf, LineBuffer, parse_cli_line},
     storage::fat32_clean::{RawSectorIo, clear_fat32_dirty_bit},
     sys::{
         bus::{
@@ -14,10 +14,55 @@ use crate::{
     },
 };
 use core::{fmt::Write as _, sync::atomic::Ordering};
+use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, mutex::Mutex};
 use embassy_time::{Duration, Timer};
 use embedded_io_async::{ErrorType, Write};
 use esp_hal::usb_serial_jtag::UsbSerialJtag;
 use heapless::String;
+
+/// Bounded 1 KiB ring buffer of recent CLI output lines exposed to WebUI `/api/console`.
+pub static CONSOLE_RING: Mutex<CriticalSectionRawMutex, ConsoleRingBuf<1024>> =
+    Mutex::new(ConsoleRingBuf::new());
+
+struct WebConsoleWriter;
+
+impl ErrorType for WebConsoleWriter {
+    type Error = core::convert::Infallible;
+}
+
+impl Write for WebConsoleWriter {
+    async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+        let mut ring = CONSOLE_RING.lock().await;
+        ring.push_bytes(buf);
+        Ok(buf.len())
+    }
+
+    async fn flush(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+/// Executes a CLI command submitted from the WebUI Web Console and appends its output to `CONSOLE_RING`.
+#[inline(never)]
+pub async fn run_web_cli_command(line: &str) {
+    {
+        let mut ring = CONSOLE_RING.lock().await;
+        ring.push_bytes(b"> ");
+        ring.push_bytes(line.as_bytes());
+        ring.push_bytes(b"\r\n");
+    }
+    if let Some(cmd) = parse_cli_line(line) {
+        let mut w = WebConsoleWriter;
+        dispatch_cli_command(cmd, &mut w).await;
+    }
+}
+
+/// Copies the current Web Console ring buffer snapshot into `out`, returning byte count.
+#[inline(never)]
+pub async fn read_console_snapshot(out: &mut [u8]) -> usize {
+    let ring = CONSOLE_RING.lock().await;
+    ring.copy_out(out)
+}
 
 /// Lightweight async writer that routes CLI replies to `UART0` via `esp_println::print!`
 /// (used when commands arrive over `UART0`, e.g. in QEMU `-nographic` interactive tests).

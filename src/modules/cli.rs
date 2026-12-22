@@ -129,6 +129,87 @@ impl Default for LineBuffer {
     }
 }
 
+/// Bounded circular byte buffer storing recent CLI/console output for the Web Console.
+pub struct ConsoleRingBuf<const CAP: usize> {
+    buf: [u8; CAP],
+    head: usize,
+    len: usize,
+}
+
+impl<const CAP: usize> ConsoleRingBuf<CAP> {
+    pub const fn new() -> Self {
+        Self {
+            buf: [0u8; CAP],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    pub fn push_bytes(&mut self, data: &[u8]) {
+        if CAP == 0 {
+            return;
+        }
+        for &b in data {
+            if self.len < CAP {
+                let tail = (self.head + self.len) % CAP;
+                self.buf[tail] = b;
+                self.len += 1;
+            } else {
+                self.buf[self.head] = b;
+                self.head = (self.head + 1) % CAP;
+            }
+        }
+    }
+
+    pub fn copy_out(&self, out: &mut [u8]) -> usize {
+        let n = self.len.min(out.len());
+        for (i, slot) in out.iter_mut().take(n).enumerate() {
+            *slot = self.buf[(self.head + i) % CAP];
+        }
+        n
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+}
+
+impl<const CAP: usize> Default for ConsoleRingBuf<CAP> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Extracts a trimmed CLI command line from a `POST /api/cli` request body.
+/// Accepts either raw text (`"status"`) or `cmd=<command>` form-encoded payloads.
+pub fn parse_web_cli_body(body: &[u8]) -> Option<heapless::String<64>> {
+    let text = core::str::from_utf8(body).ok()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let raw = text.strip_prefix("cmd=").unwrap_or(text).trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut out: heapless::String<64> = heapless::String::new();
+    for ch in raw.chars() {
+        if ch == '\r' || ch == '\n' {
+            break;
+        }
+        if ch.is_ascii() && out.push(ch).is_err() {
+            break;
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut final_out: heapless::String<64> = heapless::String::new();
+    let _ = final_out.push_str(trimmed);
+    Some(final_out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,5 +286,32 @@ mod tests {
         let line = lb.push_byte(b'\r').expect("overflowed line should complete");
         assert_eq!(line.len(), 128);
         assert!(line.bytes().all(|b| b == b'a'));
+    }
+
+    #[test]
+    fn console_ring_buf_wraparound_and_web_cli_body_parsing() {
+        let mut ring: ConsoleRingBuf<8> = ConsoleRingBuf::new();
+        ring.push_bytes(b"hello");
+        let mut out = [0u8; 8];
+        let n = ring.copy_out(&mut out);
+        assert_eq!(n, 5);
+        assert_eq!(&out[..n], b"hello");
+
+        ring.push_bytes(b"12345");
+        let n2 = ring.copy_out(&mut out);
+        assert_eq!(ring.len(), 8);
+        assert_eq!(n2, 8);
+        assert_eq!(&out[..n2], b"llo12345");
+
+        assert_eq!(
+            parse_web_cli_body(b"status\r\n").as_deref(),
+            Some("status")
+        );
+        assert_eq!(
+            parse_web_cli_body(b"cmd=wifi scan").as_deref(),
+            Some("wifi scan")
+        );
+        assert_eq!(parse_web_cli_body(b"   "), None);
+        assert_eq!(parse_web_cli_body(b"cmd="), None);
     }
 }
