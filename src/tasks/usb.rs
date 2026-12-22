@@ -364,11 +364,17 @@ pub async fn dedicated_usb_storage_task(
         skip_reg,
         skip_once
     );
+    let (buf_halves, half_kb) = if batch_buf.len() >= 2 {
+        (2usize, ((batch_buf.len() / 2) * 512) / 1024)
+    } else {
+        (1usize, (batch_buf.len() * 512) / 1024)
+    };
     esp_println::println!(
-        "[msc-boot] sd_ok={} sd_khz={} batch_kb={} blocks={} 1s_us={} 32k_ms={} mbr={} dirty={} err={}",
+        "[msc-boot] sd_ok={} sd_khz={} buf={}x{}KB blocks={} 1s_us={} 32k_ms={} mbr={} dirty={} err={}",
         sd_ok,
         sd.data_khz(),
-        (batch_buf.len() * 512) / 1024,
+        buf_halves,
+        half_kb,
         initial_blocks,
         one_sec_us,
         elapsed_ms,

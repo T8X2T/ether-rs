@@ -265,6 +265,38 @@ pub trait MscBlockBackend {
     async fn write_blocks(&mut self, start_lba: u32, blocks: &[[u8; 512]]) -> bool;
 }
 
+/// Polls two independent futures concurrently until both complete (zero-dependency `no_std` join).
+async fn join2<F1: core::future::Future, F2: core::future::Future>(
+    fut1: F1,
+    fut2: F2,
+) -> (F1::Output, F2::Output) {
+    let mut fut1 = core::pin::pin!(fut1);
+    let mut fut2 = core::pin::pin!(fut2);
+    let mut out1: Option<F1::Output> = None;
+    let mut out2: Option<F2::Output> = None;
+
+    core::future::poll_fn(|cx| {
+        if out1.is_none()
+            && let core::task::Poll::Ready(v) = fut1.as_mut().poll(cx)
+        {
+            out1 = Some(v);
+        }
+        if out2.is_none()
+            && let core::task::Poll::Ready(v) = fut2.as_mut().poll(cx)
+        {
+            out2 = Some(v);
+        }
+        if out1.is_some()
+            && out2.is_some()
+            && let (Some(v1), Some(v2)) = (out1.take(), out2.take())
+        {
+            return core::task::Poll::Ready((v1, v2));
+        }
+        core::task::Poll::Pending
+    })
+    .await
+}
+
 /// Transport-agnostic USB MSC BOT 1.0 + SCSI command engine.
 pub struct MscEngine {
     sense: (u8, u8, u8),
@@ -349,23 +381,21 @@ impl MscEngine {
         }
     }
 
-    /// Processes a single BOT transaction (waits for enabled endpoints, reads 1 CBW, executes SCSI, sends CSW).
-    pub async fn process_one<I: MscBulkIo, B: MscBlockBackend>(
+    /// Waits for endpoints, reads and validates one CBW, refreshes mount/reset state, and rejects
+    /// non-zero LUNs. Returns `Some((cbw, mounted, reset_gen))` when ready for SCSI dispatch.
+    async fn prepare_cbw<I: MscBulkIo, B: MscBlockBackend>(
         &mut self,
         io: &mut I,
         backend: &mut B,
-        batch_buf: &mut [[u8; 512]],
-    ) {
+    ) -> Option<(Cbw, bool, u32)> {
         io.wait_enabled().await;
 
         let mut cbw_buf = [0u8; 64];
         let n = match io.read_cbw(&mut cbw_buf).await {
             Ok(n) => n,
-            Err(_) => return,
+            Err(_) => return None,
         };
-        let Some(cbw) = Cbw::parse(&cbw_buf[..n]) else {
-            return;
-        };
+        let cbw = Cbw::parse(&cbw_buf[..n])?;
         backend.on_command(cbw.opcode());
         let reset_gen = io.bot_reset_generation();
         if reset_gen != self.last_reset_gen {
@@ -397,9 +427,20 @@ impl MscEngine {
             } else if let Some(residue) = self.drain_out_or_wait_reset(io, &cbw, reset_gen).await {
                 self.send_csw(io, cbw.tag, residue, CSW_STATUS_FAILED).await;
             }
-            return;
+            return None;
         }
 
+        Some((cbw, mounted, reset_gen))
+    }
+
+    async fn handle_non_rw10<I: MscBulkIo, B: MscBlockBackend>(
+        &mut self,
+        io: &mut I,
+        backend: &mut B,
+        cbw: &Cbw,
+        mounted: bool,
+        reset_gen: u32,
+    ) {
         match cbw.opcode() {
             SCSI_INQUIRY => {
                 let evpd = (cbw.cb[1] & 0x01) != 0;
@@ -414,17 +455,17 @@ impl MscEngine {
                         let vpd = [0x00u8, 0x00, 0x00, 0x01, 0x00];
                         let len = alloc_len.min(vpd.len());
                         let _ = io.write_data_in(&vpd[..len]).await;
-                        self.finish_data_in(io, &cbw, len as u32, CSW_STATUS_PASSED)
+                        self.finish_data_in(io, cbw, len as u32, CSW_STATUS_PASSED)
                             .await;
                     } else {
                         self.sense = (0x05, 0x24, 0x00); // Invalid Field in CDB
-                        self.finish_data_in(io, &cbw, 0, CSW_STATUS_FAILED).await;
+                        self.finish_data_in(io, cbw, 0, CSW_STATUS_FAILED).await;
                     }
                 } else {
                     let resp = build_inquiry_response();
                     let len = alloc_len.min(resp.len());
                     let _ = io.write_data_in(&resp[..len]).await;
-                    self.finish_data_in(io, &cbw, len as u32, CSW_STATUS_PASSED)
+                    self.finish_data_in(io, cbw, len as u32, CSW_STATUS_PASSED)
                         .await;
                 }
             }
@@ -440,7 +481,7 @@ impl MscEngine {
                 };
                 let len = alloc.min(resp.len());
                 let _ = io.write_data_in(&resp[..len]).await;
-                self.finish_data_in(io, &cbw, len as u32, CSW_STATUS_PASSED)
+                self.finish_data_in(io, cbw, len as u32, CSW_STATUS_PASSED)
                     .await;
             }
             SCSI_TEST_UNIT_READY => {
@@ -489,7 +530,7 @@ impl MscEngine {
                 };
                 let len = alloc.min(resp.len());
                 let _ = io.write_data_in(&resp[..len]).await;
-                self.finish_data_in(io, &cbw, len as u32, CSW_STATUS_PASSED)
+                self.finish_data_in(io, cbw, len as u32, CSW_STATUS_PASSED)
                     .await;
             }
             SCSI_MODE_SENSE_10 => {
@@ -502,33 +543,57 @@ impl MscEngine {
                 };
                 let len = alloc.min(resp.len());
                 let _ = io.write_data_in(&resp[..len]).await;
-                self.finish_data_in(io, &cbw, len as u32, CSW_STATUS_PASSED)
+                self.finish_data_in(io, cbw, len as u32, CSW_STATUS_PASSED)
                     .await;
             }
             SCSI_READ_FORMAT_CAPACITIES => {
                 if !mounted || self.cached_blocks == 0 {
                     self.sense = (0x02, 0x3A, 0x00);
-                    self.finish_data_in(io, &cbw, 0, CSW_STATUS_FAILED).await;
+                    self.finish_data_in(io, cbw, 0, CSW_STATUS_FAILED).await;
                 } else {
                     let resp = build_read_format_capacities(self.cached_blocks);
                     let len = (cbw.data_transfer_len as usize).min(resp.len());
                     let _ = io.write_data_in(&resp[..len]).await;
-                    self.finish_data_in(io, &cbw, len as u32, CSW_STATUS_PASSED)
+                    self.finish_data_in(io, cbw, len as u32, CSW_STATUS_PASSED)
                         .await;
                 }
             }
             SCSI_READ_CAPACITY_10 => {
                 if !mounted || self.cached_blocks == 0 {
                     self.sense = (0x02, 0x3A, 0x00);
-                    self.finish_data_in(io, &cbw, 0, CSW_STATUS_FAILED).await;
+                    self.finish_data_in(io, cbw, 0, CSW_STATUS_FAILED).await;
                 } else {
                     let resp = build_read_capacity_10(self.cached_blocks);
                     let len = (cbw.data_transfer_len as usize).min(resp.len());
                     let _ = io.write_data_in(&resp[..len]).await;
-                    self.finish_data_in(io, &cbw, len as u32, CSW_STATUS_PASSED)
+                    self.finish_data_in(io, cbw, len as u32, CSW_STATUS_PASSED)
                         .await;
                 }
             }
+            _ => {
+                self.sense = (0x05, 0x20, 0x00); // Illegal Request - Invalid Opcode
+                if cbw.is_data_in() {
+                    self.finish_data_in(io, cbw, 0, CSW_STATUS_FAILED).await;
+                } else if let Some(residue) = self.drain_out_or_wait_reset(io, cbw, reset_gen).await
+                {
+                    self.send_csw(io, cbw.tag, residue, CSW_STATUS_FAILED).await;
+                }
+            }
+        }
+    }
+
+    /// Processes a single BOT transaction using a single batch buffer (used by Main Menu RPC MSC).
+    pub async fn process_one<I: MscBulkIo, B: MscBlockBackend>(
+        &mut self,
+        io: &mut I,
+        backend: &mut B,
+        batch_buf: &mut [[u8; 512]],
+    ) {
+        let Some((cbw, mounted, reset_gen)) = self.prepare_cbw(io, backend).await else {
+            return;
+        };
+
+        match cbw.opcode() {
             SCSI_READ_10 => {
                 backend.on_read_cmd();
                 let (lba, blocks) = cbw.rw10_params();
@@ -685,13 +750,339 @@ impl MscEngine {
                 .await;
             }
             _ => {
-                self.sense = (0x05, 0x20, 0x00); // Illegal Request - Invalid Opcode
-                if cbw.is_data_in() {
-                    self.finish_data_in(io, &cbw, 0, CSW_STATUS_FAILED).await;
-                } else if let Some(residue) = self.drain_out_or_wait_reset(io, &cbw, reset_gen).await
-                {
-                    self.send_csw(io, cbw.tag, residue, CSW_STATUS_FAILED).await;
+                self.handle_non_rw10(io, backend, &cbw, mounted, reset_gen)
+                    .await;
+            }
+        }
+    }
+
+    /// Executes `SCSI_READ_10` with double-buffered ping-pong pipelining so SPI2 SD reads of
+    /// batch `N + 1` overlap concurrently with USB Bulk-IN transmission of batch `N`.
+    #[inline(never)]
+    async fn exec_read10_pipelined<I: MscBulkIo, B: MscBlockBackend>(
+        &mut self,
+        io: &mut I,
+        backend: &mut B,
+        cbw: &Cbw,
+        mounted: bool,
+        buf_a: &mut [[u8; 512]],
+        buf_b: &mut [[u8; 512]],
+    ) {
+        backend.on_read_cmd();
+        let (lba, blocks) = cbw.rw10_params();
+        if !mounted || self.cached_blocks == 0 {
+            self.sense = (0x02, 0x3A, 0x00);
+            self.finish_data_in(io, cbw, 0, CSW_STATUS_FAILED).await;
+            return;
+        }
+        if blocks == 0 {
+            self.send_csw(io, cbw.tag, cbw.data_transfer_len, CSW_STATUS_PASSED)
+                .await;
+            return;
+        }
+        let expected_bytes = (blocks as u32).saturating_mul(SECTOR_SIZE);
+        let end_lba = lba.checked_add(blocks as u32);
+        if end_lba.is_none_or(|end| end > self.cached_blocks)
+            || cbw.data_transfer_len < expected_bytes
+        {
+            self.sense = (0x05, 0x21, 0x00); // Illegal Request - LBA Out of Range
+            self.finish_data_in(io, cbw, 0, CSW_STATUS_FAILED).await;
+            return;
+        }
+
+        let half = buf_a.len().min(buf_b.len());
+        if half == 0 {
+            self.sense = (0x03, 0x11, 0x00);
+            backend.on_io_error();
+            self.finish_data_in(io, cbw, 0, CSW_STATUS_FAILED).await;
+            return;
+        }
+
+        let mut ok = true;
+        let mut ep_err = false;
+        let mut sent_bytes: u32 = 0;
+
+        // 1. Prime pipeline: read first batch from SD into `buf_a`.
+        let first_n = (blocks as usize).min(half);
+        if !backend.read_blocks(lba, &mut buf_a[..first_n]).await {
+            self.sense = (0x03, 0x11, 0x00); // Medium Error - Unrecovered Read
+            backend.on_io_error();
+            self.finish_data_in(io, cbw, 0, CSW_STATUS_FAILED).await;
+            return;
+        }
+        backend.on_sectors_read(first_n as u32);
+
+        let mut done_read = first_n as u16;
+        let mut pending_len = first_n;
+        let mut send_from_a = true;
+
+        // 2. Overlap loop: transmit the ready buffer over USB IN while prefetching the next
+        // batch from SD into the alternate buffer.
+        while done_read < blocks {
+            let next_n = ((blocks - done_read) as usize).min(half);
+            let next_lba = lba + done_read as u32;
+            let (usb_res, sd_ok) = if send_from_a {
+                join2(
+                    io.write_blocks_in(&buf_a[..pending_len]),
+                    backend.read_blocks(next_lba, &mut buf_b[..next_n]),
+                )
+                .await
+            } else {
+                join2(
+                    io.write_blocks_in(&buf_b[..pending_len]),
+                    backend.read_blocks(next_lba, &mut buf_a[..next_n]),
+                )
+                .await
+            };
+
+            match usb_res {
+                Ok(n) => {
+                    sent_bytes = sent_bytes.saturating_add(n);
                 }
+                Err((n, _)) => {
+                    sent_bytes = sent_bytes.saturating_add(n);
+                    ok = false;
+                    ep_err = true;
+                    break;
+                }
+            }
+
+            if !sd_ok {
+                ok = false;
+                self.sense = (0x03, 0x11, 0x00); // Medium Error - Unrecovered Read
+                backend.on_io_error();
+                break;
+            }
+
+            backend.on_sectors_read(next_n as u32);
+            done_read += next_n as u16;
+            pending_len = next_n;
+            send_from_a = !send_from_a;
+            io.yield_now().await;
+        }
+
+        // 3. Drain final prefetched buffer over USB IN.
+        if ok {
+            let final_slice = if send_from_a {
+                &buf_a[..pending_len]
+            } else {
+                &buf_b[..pending_len]
+            };
+            match io.write_blocks_in(final_slice).await {
+                Ok(n) => {
+                    sent_bytes = sent_bytes.saturating_add(n);
+                }
+                Err((n, _)) => {
+                    sent_bytes = sent_bytes.saturating_add(n);
+                    ok = false;
+                    ep_err = true;
+                }
+            }
+        }
+
+        if !ep_err {
+            self.finish_data_in(
+                io,
+                cbw,
+                sent_bytes,
+                if ok {
+                    CSW_STATUS_PASSED
+                } else {
+                    CSW_STATUS_FAILED
+                },
+            )
+            .await;
+        }
+    }
+
+    /// Executes `SCSI_WRITE_10` with double-buffered ping-pong pipelining so SPI2 SD writes of
+    /// batch `N` overlap concurrently with USB Bulk-OUT reception of batch `N + 1`.
+    #[inline(never)]
+    async fn exec_write10_pipelined<I: MscBulkIo, B: MscBlockBackend>(
+        &mut self,
+        io: &mut I,
+        backend: &mut B,
+        cbw: &Cbw,
+        mounted: bool,
+        reset_gen: u32,
+        bufs: (&mut [[u8; 512]], &mut [[u8; 512]]),
+    ) {
+        let (buf_a, buf_b) = bufs;
+        backend.on_write_cmd();
+        let (lba, blocks) = cbw.rw10_params();
+        if !mounted || self.cached_blocks == 0 {
+            self.sense = (0x02, 0x3A, 0x00);
+            if let Some(residue) = self.drain_out_or_wait_reset(io, cbw, reset_gen).await {
+                self.send_csw(io, cbw.tag, residue, CSW_STATUS_FAILED).await;
+            }
+            return;
+        }
+        if blocks == 0 {
+            self.send_csw(io, cbw.tag, cbw.data_transfer_len, CSW_STATUS_PASSED)
+                .await;
+            return;
+        }
+        let expected_bytes = (blocks as u32).saturating_mul(SECTOR_SIZE);
+        let end_lba = lba.checked_add(blocks as u32);
+        if end_lba.is_none_or(|end| end > self.cached_blocks) {
+            self.sense = (0x05, 0x21, 0x00); // LBA Out of Range
+            if let Some(residue) = self.drain_out_or_wait_reset(io, cbw, reset_gen).await {
+                self.send_csw(io, cbw.tag, residue, CSW_STATUS_FAILED).await;
+            }
+            return;
+        }
+        if cbw.data_transfer_len != expected_bytes {
+            self.sense = (0x05, 0x24, 0x00); // Invalid Field in CDB
+            if let Some(residue) = self.drain_out_or_wait_reset(io, cbw, reset_gen).await {
+                self.send_csw(io, cbw.tag, residue, CSW_STATUS_FAILED).await;
+            }
+            return;
+        }
+
+        let half = buf_a.len().min(buf_b.len());
+        if half == 0 {
+            self.sense = (0x03, 0x0C, 0x00);
+            backend.on_io_error();
+            if let Some(residue) = self.drain_out_or_wait_reset(io, cbw, reset_gen).await {
+                self.send_csw(io, cbw.tag, residue, CSW_STATUS_FAILED).await;
+            }
+            return;
+        }
+
+        let mut ok = true;
+        let mut recv_bytes: u32 = 0;
+
+        // 1. Prime pipeline: receive first batch from USB OUT into `buf_a`.
+        let first_n = (blocks as usize).min(half);
+        match io.read_blocks_out(&mut buf_a[..first_n]).await {
+            Ok(n) => {
+                recv_bytes = recv_bytes.saturating_add(n);
+            }
+            Err((n, _)) => {
+                recv_bytes = recv_bytes.saturating_add(n);
+                ok = false;
+            }
+        }
+
+        let mut done_recv = first_n as u16;
+        let mut write_lba = lba;
+        let mut write_len = first_n;
+        let mut write_from_a = true;
+
+        // 2. Overlap loop: flush the filled buffer to SD while receiving the next batch over USB
+        // OUT into the alternate buffer.
+        while ok && done_recv < blocks {
+            let next_n = ((blocks - done_recv) as usize).min(half);
+            let (sd_ok, usb_res) = if write_from_a {
+                join2(
+                    backend.write_blocks(write_lba, &buf_a[..write_len]),
+                    io.read_blocks_out(&mut buf_b[..next_n]),
+                )
+                .await
+            } else {
+                join2(
+                    backend.write_blocks(write_lba, &buf_b[..write_len]),
+                    io.read_blocks_out(&mut buf_a[..next_n]),
+                )
+                .await
+            };
+
+            let usb_ok = match usb_res {
+                Ok(n) => {
+                    recv_bytes = recv_bytes.saturating_add(n);
+                    true
+                }
+                Err((n, _)) => {
+                    recv_bytes = recv_bytes.saturating_add(n);
+                    false
+                }
+            };
+
+            if sd_ok {
+                backend.on_sectors_written(write_len as u32);
+            } else {
+                ok = false;
+                self.sense = (0x03, 0x0C, 0x00); // Medium Error - Write Error
+                backend.on_io_error();
+                break;
+            }
+
+            if !usb_ok {
+                ok = false;
+                break;
+            }
+
+            write_lba += write_len as u32;
+            write_len = next_n;
+            done_recv += next_n as u16;
+            write_from_a = !write_from_a;
+            io.yield_now().await;
+        }
+
+        // 3. Flush final received buffer to SD.
+        if ok {
+            let final_slice = if write_from_a {
+                &buf_a[..write_len]
+            } else {
+                &buf_b[..write_len]
+            };
+            if backend.write_blocks(write_lba, final_slice).await {
+                backend.on_sectors_written(write_len as u32);
+            } else {
+                ok = false;
+                self.sense = (0x03, 0x0C, 0x00); // Medium Error - Write Error
+                backend.on_io_error();
+            }
+        }
+
+        let rem_out = cbw.data_transfer_len.saturating_sub(recv_bytes);
+        let residue = if !ok && rem_out > 0 && !cbw.is_data_in() {
+            if !self.drain_out_bytes(io, rem_out).await {
+                io.wait_for_bot_reset(reset_gen).await;
+                return;
+            }
+            0
+        } else {
+            rem_out
+        };
+        self.send_csw(
+            io,
+            cbw.tag,
+            residue,
+            if ok {
+                CSW_STATUS_PASSED
+            } else {
+                CSW_STATUS_FAILED
+            },
+        )
+        .await;
+    }
+
+    /// Processes a single BOT transaction using double-buffered ping-pong SD/USB pipelining
+    /// (used by Dedicated USB MSC mode).
+    pub async fn process_one_pipelined<I: MscBulkIo, B: MscBlockBackend>(
+        &mut self,
+        io: &mut I,
+        backend: &mut B,
+        buf_a: &mut [[u8; 512]],
+        buf_b: &mut [[u8; 512]],
+    ) {
+        let Some((cbw, mounted, reset_gen)) = self.prepare_cbw(io, backend).await else {
+            return;
+        };
+
+        match cbw.opcode() {
+            SCSI_READ_10 => {
+                self.exec_read10_pipelined(io, backend, &cbw, mounted, buf_a, buf_b)
+                    .await;
+            }
+            SCSI_WRITE_10 => {
+                self.exec_write10_pipelined(io, backend, &cbw, mounted, reset_gen, (buf_a, buf_b))
+                    .await;
+            }
+            _ => {
+                self.handle_non_rw10(io, backend, &cbw, mounted, reset_gen)
+                    .await;
             }
         }
     }
@@ -1133,7 +1524,8 @@ mod xtensa_impl {
         }
 
         /// Runs the Bulk-Only Transport SCSI command loop directly against `EspSdCard`
-        /// using a caller-provided batch buffer (up to 64 KiB in Dedicated MSC; zero `.bss` cost).
+        /// using double-buffered ping-pong SD/USB pipelining (2 × 32 KiB when 64 KiB is allocated,
+        /// falling back cleanly to single-buffer mode if `batch_buf.len() < 2`).
         #[cfg(feature = "has-sd")]
         pub async fn run_direct(
             &mut self,
@@ -1145,10 +1537,20 @@ mod xtensa_impl {
                 ep_in: &mut self.ep_in,
                 ep_out: &mut self.ep_out,
             };
-            loop {
-                self.engine
-                    .process_one(&mut io, &mut backend, batch_buf)
-                    .await;
+            if batch_buf.len() >= 2 {
+                let half = batch_buf.len() / 2;
+                let (buf_a, buf_b) = batch_buf.split_at_mut(half);
+                loop {
+                    self.engine
+                        .process_one_pipelined(&mut io, &mut backend, buf_a, buf_b)
+                        .await;
+                }
+            } else {
+                loop {
+                    self.engine
+                        .process_one(&mut io, &mut backend, batch_buf)
+                        .await;
+                }
             }
         }
     }
@@ -1646,5 +2048,301 @@ mod tests {
         assert_eq!(res, Err((768, BulkError::Timeout)));
         assert!(buf[0].iter().all(|&b| b == 0xCC));
         assert!(buf[1][..256].iter().all(|&b| b == 0xCC));
+    }
+
+    async fn yield_once_host() {
+        let mut yielded = false;
+        core::future::poll_fn(|cx| {
+            if yielded {
+                Poll::Ready(())
+            } else {
+                yielded = true;
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+
+    struct PipelinedMockIo<'a> {
+        inner: MockBulkIo,
+        active: &'a core::sync::atomic::AtomicUsize,
+        max_active: &'a core::sync::atomic::AtomicUsize,
+    }
+
+    impl MscBulkIo for PipelinedMockIo<'_> {
+        async fn wait_enabled(&mut self) {}
+
+        async fn read_cbw(&mut self, buf: &mut [u8; 64]) -> Result<usize, BulkError> {
+            self.inner.read_cbw(buf).await
+        }
+
+        async fn read_data_out(&mut self, buf: &mut [u8]) -> Result<usize, BulkError> {
+            self.inner.read_data_out(buf).await
+        }
+
+        async fn write_data_in(&mut self, data: &[u8]) -> Result<(), BulkError> {
+            self.inner.write_data_in(data).await
+        }
+
+        async fn write_zlp(&mut self) -> Result<(), BulkError> {
+            self.inner.write_zlp().await
+        }
+
+        async fn read_blocks_out(
+            &mut self,
+            blocks: &mut [[u8; 512]],
+        ) -> Result<u32, (u32, BulkError)> {
+            let cur = self.active.fetch_add(1, core::sync::atomic::Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(cur, core::sync::atomic::Ordering::SeqCst);
+            yield_once_host().await;
+            let res = self.inner.read_blocks_out(blocks).await;
+            self.active.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
+            res
+        }
+
+        async fn write_blocks_in(&mut self, blocks: &[[u8; 512]]) -> Result<u32, (u32, BulkError)> {
+            let cur = self.active.fetch_add(1, core::sync::atomic::Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(cur, core::sync::atomic::Ordering::SeqCst);
+            yield_once_host().await;
+            let res = self.inner.write_blocks_in(blocks).await;
+            self.active.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
+            res
+        }
+
+        async fn yield_now(&mut self) {}
+
+        fn bot_reset_generation(&self) -> u32 {
+            self.inner.bot_reset_generation()
+        }
+
+        async fn wait_for_bot_reset(&mut self, prev_generation: u32) {
+            self.inner.wait_for_bot_reset(prev_generation).await;
+        }
+    }
+
+    struct PipelinedMockBackend<'a> {
+        inner: MockBackend,
+        fail_read_lba: Option<u32>,
+        fail_write_lba: Option<u32>,
+        active: &'a core::sync::atomic::AtomicUsize,
+        max_active: &'a core::sync::atomic::AtomicUsize,
+    }
+
+    impl MscBlockBackend for PipelinedMockBackend<'_> {
+        fn is_mounted(&self) -> bool {
+            self.inner.is_mounted()
+        }
+
+        fn allow_host_eject(&self) -> bool {
+            self.inner.allow_host_eject()
+        }
+
+        async fn query_blocks(&mut self) -> u32 {
+            self.inner.query_blocks().await
+        }
+
+        async fn read_blocks(&mut self, start_lba: u32, blocks: &mut [[u8; 512]]) -> bool {
+            let cur = self.active.fetch_add(1, core::sync::atomic::Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(cur, core::sync::atomic::Ordering::SeqCst);
+            yield_once_host().await;
+            let ok = if self.fail_read_lba == Some(start_lba) {
+                self.inner.read_calls.push((start_lba, blocks.len()));
+                false
+            } else {
+                self.inner.read_blocks(start_lba, blocks).await
+            };
+            self.active.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
+            ok
+        }
+
+        async fn write_blocks(&mut self, start_lba: u32, blocks: &[[u8; 512]]) -> bool {
+            let cur = self.active.fetch_add(1, core::sync::atomic::Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(cur, core::sync::atomic::Ordering::SeqCst);
+            yield_once_host().await;
+            let ok = if self.fail_write_lba == Some(start_lba) {
+                self.inner.write_calls.push((start_lba, blocks.len()));
+                false
+            } else {
+                self.inner.write_blocks(start_lba, blocks).await
+            };
+            self.active.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
+            ok
+        }
+    }
+
+    #[test]
+    fn pipelined_read10_write10_boundaries_and_true_overlap() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        let active = AtomicUsize::new(0);
+        let max_active = AtomicUsize::new(0);
+        let mut engine = MscEngine::new();
+        engine.set_initial_blocks(128);
+        let mut io = PipelinedMockIo {
+            inner: MockBulkIo::new(),
+            active: &active,
+            max_active: &max_active,
+        };
+        let mut backend = PipelinedMockBackend {
+            inner: MockBackend::new(128),
+            fail_read_lba: None,
+            fail_write_lba: None,
+            active: &active,
+            max_active: &max_active,
+        };
+        let mut buf_a = [[0u8; 512]; 8];
+        let mut buf_b = [[0u8; 512]; 8];
+
+        // 1. Multi-half + unaligned tail READ_10: 21 sectors (8 + 8 + 5) starting at LBA 4
+        let mut cdb = [0u8; 10];
+        cdb[0] = SCSI_READ_10;
+        cdb[2..6].copy_from_slice(&4u32.to_be_bytes());
+        cdb[7..9].copy_from_slice(&21u16.to_be_bytes());
+        io.inner.push_cbw(make_cbw(51, 21 * 512, 0x80, 0, &cdb));
+        block_on_host(engine.process_one_pipelined(&mut io, &mut backend, &mut buf_a, &mut buf_b));
+        let resp = io.inner.take_in();
+        assert_eq!(resp.len(), 21 * 512 + CSW_LEN);
+        assert_eq!(io.inner.zlp_count, 0);
+        assert_eq!(backend.inner.read_calls, vec![(4, 8), (12, 8), (20, 5)]);
+        assert_eq!(max_active.load(Ordering::SeqCst), 2, "SD read and USB IN must overlap");
+        for i in 0..21 {
+            assert!(resp[i * 512..(i + 1) * 512].iter().all(|&b| b == (4 + i) as u8));
+        }
+        assert_eq!(parse_csw(&resp[21 * 512..]), (51, 0, CSW_STATUS_PASSED));
+
+        // 2. Single-half READ_10: 5 sectors (<= half) -> single SD read, zero overlap needed
+        backend.inner.read_calls.clear();
+        cdb[2..6].copy_from_slice(&30u32.to_be_bytes());
+        cdb[7..9].copy_from_slice(&5u16.to_be_bytes());
+        io.inner.push_cbw(make_cbw(52, 5 * 512, 0x80, 0, &cdb));
+        block_on_host(engine.process_one_pipelined(&mut io, &mut backend, &mut buf_a, &mut buf_b));
+        let resp5 = io.inner.take_in();
+        assert_eq!(resp5.len(), 5 * 512 + CSW_LEN);
+        assert_eq!(backend.inner.read_calls, vec![(30, 5)]);
+        assert_eq!(parse_csw(&resp5[5 * 512..]), (52, 0, CSW_STATUS_PASSED));
+
+        // 3. Multi-half + unaligned tail WRITE_10: 21 sectors (8 + 8 + 5) starting at LBA 10
+        max_active.store(0, Ordering::SeqCst);
+        cdb[0] = SCSI_WRITE_10;
+        cdb[2..6].copy_from_slice(&10u32.to_be_bytes());
+        cdb[7..9].copy_from_slice(&21u16.to_be_bytes());
+        io.inner.push_cbw(make_cbw(53, 21 * 512, 0x00, 0, &cdb));
+        for i in 0..21 {
+            io.inner
+                .out_data
+                .extend(core::iter::repeat_n((0x40u8).wrapping_add(i as u8), 512));
+        }
+        block_on_host(engine.process_one_pipelined(&mut io, &mut backend, &mut buf_a, &mut buf_b));
+        assert_eq!(parse_csw(&io.inner.take_in()), (53, 0, CSW_STATUS_PASSED));
+        assert_eq!(backend.inner.write_calls, vec![(10, 8), (18, 8), (26, 5)]);
+        assert_eq!(max_active.load(Ordering::SeqCst), 2, "USB OUT and SD write must overlap");
+        for i in 0..21 {
+            let expected = (0x40u8).wrapping_add(i as u8);
+            assert!(backend.inner.sectors[10 + i].iter().all(|&b| b == expected));
+        }
+    }
+
+    #[test]
+    fn pipelined_read10_mid_transfer_sd_error_propagates_sense_and_zlp() {
+        use core::sync::atomic::AtomicUsize;
+
+        let active = AtomicUsize::new(0);
+        let max_active = AtomicUsize::new(0);
+        let mut engine = MscEngine::new();
+        engine.set_initial_blocks(64);
+        let mut io = PipelinedMockIo {
+            inner: MockBulkIo::new(),
+            active: &active,
+            max_active: &max_active,
+        };
+        let mut backend = PipelinedMockBackend {
+            inner: MockBackend::new(64),
+            fail_read_lba: Some(8), // Fail Batch 1 while Batch 0 streams over USB
+            fail_write_lba: None,
+            active: &active,
+            max_active: &max_active,
+        };
+        let mut buf_a = [[0u8; 512]; 8];
+        let mut buf_b = [[0u8; 512]; 8];
+
+        let mut cdb = [0u8; 10];
+        cdb[0] = SCSI_READ_10;
+        cdb[2..6].copy_from_slice(&0u32.to_be_bytes());
+        cdb[7..9].copy_from_slice(&24u16.to_be_bytes());
+        io.inner.push_cbw(make_cbw(61, 24 * 512, 0x80, 0, &cdb));
+        block_on_host(engine.process_one_pipelined(&mut io, &mut backend, &mut buf_a, &mut buf_b));
+
+        let resp = io.inner.take_in();
+        // Batch 0 (8 sectors = 4096 B) sent + ZLP + CSW with 16-sector residue and FAILED status
+        assert_eq!(resp.len(), 8 * 512 + CSW_LEN);
+        assert_eq!(io.inner.zlp_count, 1);
+        assert_eq!(parse_csw(&resp[8 * 512..]), (61, 16 * 512, CSW_STATUS_FAILED));
+        assert_eq!(engine.sense(), (0x03, 0x11, 0x00));
+    }
+
+    #[test]
+    fn pipelined_write10_mid_and_final_sd_errors_and_usb_timeout() {
+        use core::sync::atomic::AtomicUsize;
+
+        let active = AtomicUsize::new(0);
+        let max_active = AtomicUsize::new(0);
+        let mut engine = MscEngine::new();
+        engine.set_initial_blocks(64);
+        let mut io = PipelinedMockIo {
+            inner: MockBulkIo::new(),
+            active: &active,
+            max_active: &max_active,
+        };
+        let mut backend = PipelinedMockBackend {
+            inner: MockBackend::new(64),
+            fail_read_lba: None,
+            fail_write_lba: Some(0), // Fail Batch 0 while USB receives Batch 1
+            active: &active,
+            max_active: &max_active,
+        };
+        let mut buf_a = [[0u8; 512]; 8];
+        let mut buf_b = [[0u8; 512]; 8];
+
+        // 1. Mid-transfer SD write error on 24-sector WRITE_10: must NOT write Batch 1, must drain Batch 2
+        let mut cdb = [0u8; 10];
+        cdb[0] = SCSI_WRITE_10;
+        cdb[2..6].copy_from_slice(&0u32.to_be_bytes());
+        cdb[7..9].copy_from_slice(&24u16.to_be_bytes());
+        io.inner.push_cbw(make_cbw(71, 24 * 512, 0x00, 0, &cdb));
+        io.inner.out_data.extend(core::iter::repeat_n(0x77u8, 24 * 512));
+        block_on_host(engine.process_one_pipelined(&mut io, &mut backend, &mut buf_a, &mut buf_b));
+        assert_eq!(parse_csw(&io.inner.take_in()), (71, 0, CSW_STATUS_FAILED));
+        assert_eq!(engine.sense(), (0x03, 0x0C, 0x00));
+        assert_eq!(backend.inner.write_calls, vec![(0, 8)]);
+        assert!(io.inner.out_data.is_empty(), "remaining OUT bytes must be drained");
+
+        // 2. Final-batch SD write error (LBA 16 fails after all 24 sectors received from USB)
+        backend.inner.write_calls.clear();
+        backend.fail_write_lba = Some(16);
+        io.inner.push_cbw(make_cbw(72, 24 * 512, 0x00, 0, &cdb));
+        io.inner.out_data.extend(core::iter::repeat_n(0x88u8, 24 * 512));
+        block_on_host(engine.process_one_pipelined(&mut io, &mut backend, &mut buf_a, &mut buf_b));
+        assert_eq!(parse_csw(&io.inner.take_in()), (72, 0, CSW_STATUS_FAILED));
+        assert_eq!(engine.sense(), (0x03, 0x0C, 0x00));
+        assert_eq!(backend.inner.write_calls, vec![(0, 8), (8, 8), (16, 8)]);
+
+        // 3. USB Bulk-OUT timeout mid-Batch 1: Batch 0 committed, partial Batch 1 NOT written, BOT reset awaited
+        backend.inner.write_calls.clear();
+        backend.fail_write_lba = None;
+        io.inner.waited_for_reset = false;
+        io.inner.push_cbw(make_cbw(73, 16 * 512, 0x00, 0, &{
+            let mut c = [0u8; 10];
+            c[0] = SCSI_WRITE_10;
+            c[2..6].copy_from_slice(&32u32.to_be_bytes());
+            c[7..9].copy_from_slice(&16u16.to_be_bytes());
+            c
+        }));
+        // Feed Batch 0 (8 sectors) + only 2 sectors of Batch 1 -> USB timeout
+        io.inner.out_data.extend(core::iter::repeat_n(0x55u8, 10 * 512));
+        block_on_host(engine.process_one_pipelined(&mut io, &mut backend, &mut buf_a, &mut buf_b));
+        assert_eq!(backend.inner.write_calls, vec![(32, 8)]);
+        assert!(io.inner.waited_for_reset);
+        assert!(io.inner.take_in().is_empty());
     }
 }
