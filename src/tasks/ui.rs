@@ -1026,6 +1026,19 @@ async fn handle_input_event(
                         dash.open_file_viewer(dash.file_preview.size_bytes);
                     }
                 }
+                ActiveView::BatteryPmic => {
+                    #[cfg(feature = "has-battery-gauge")]
+                    {
+                        dash.otg_boost = !dash.otg_boost;
+                        let _ = POWER_COMMANDS.try_send(PowerCommand::SetOtg(dash.otg_boost));
+                        dash.dirty_body = true;
+                        send_app_toast(if dash.otg_boost {
+                            "5V OTG BOOST: ON"
+                        } else {
+                            "5V OTG BOOST: OFF"
+                        });
+                    }
+                }
                 ActiveView::SdInfo => {
                     let _ = STORAGE_COMMANDS.try_send(StorageCommand::MountRefresh);
                 }
@@ -1799,6 +1812,11 @@ async fn handle_shutdown_request(
         return;
     }
     Timer::after(Duration::from_millis(80)).await;
+    #[cfg(feature = "has-battery-gauge")]
+    {
+        dash.otg_boost = false;
+        let _ = POWER_COMMANDS.try_send(PowerCommand::SetOtg(false));
+    }
     #[cfg(feature = "has-led")]
     let _ = LED_COMMANDS.try_send(LedCommand::SetUser {
         color: dash.led_color,
@@ -1810,6 +1828,34 @@ async fn handle_shutdown_request(
     // Park until deep sleep / power off shuts down the core so ui_task never drains
     // further input events or renders to the sleeping LCD.
     core::future::pending::<()>().await;
+}
+
+#[inline(never)]
+fn apply_battery_telemetry(
+    dash: &mut DashboardState,
+    bat: &crate::hal::power::BatteryTelemetry,
+) {
+    dash.battery_soc = bat.soc_pct;
+    dash.battery_mv = bat.voltage_mv;
+    dash.battery_ma = bat.current_ma;
+    dash.battery_power_mw = bat.power_mw;
+    dash.battery_charging = matches!(
+        bat.charge_state,
+        ChargeState::PreCharge | ChargeState::FastCharging
+    );
+    dash.battery_charge_label = match bat.charge_state {
+        ChargeState::NotCharging => "DISCHG",
+        ChargeState::PreCharge => "PRECHG",
+        ChargeState::FastCharging => "FAST",
+        ChargeState::ChargeDone => "FULL",
+    };
+    dash.battery_temp_c_x10 = bat.temp_c_x10;
+    dash.battery_tte_min = bat.time_to_empty_min;
+    dash.battery_ttf_min = bat.time_to_full_min;
+    dash.pmic_vbus_mv = bat.vbus_mv;
+    dash.pmic_vbus_attached = bat.vbus_attached;
+    dash.pmic_ichg_ma = bat.ichg_limit_ma;
+    dash.otg_boost = bat.otg_enabled;
 }
 
 fn show_shutdown_error(
@@ -2165,13 +2211,7 @@ pub async fn ui_task(
     dash.sd_mounted = SD_MOUNTED.load(Ordering::Acquire);
     let mut battery_initialized = false;
     while let Ok(bat) = BATTERY_TELEMETRY.try_receive() {
-        dash.battery_soc = bat.soc_pct;
-        dash.battery_mv = bat.voltage_mv;
-        dash.battery_ma = bat.current_ma;
-        dash.battery_charging = matches!(
-            bat.charge_state,
-            ChargeState::PreCharge | ChargeState::FastCharging
-        );
+        apply_battery_telemetry(dash, &bat);
         battery_initialized = true;
     }
 
@@ -2333,16 +2373,12 @@ pub async fn ui_task(
                     );
                 dash.battery_ma = bat.current_ma;
                 if status_changed {
-                    dash.battery_soc = bat.soc_pct;
-                    dash.battery_mv = bat.voltage_mv;
-                    dash.battery_charging = charging;
+                    apply_battery_telemetry(dash, &bat);
                     dash.dirty_status = true;
                     battery_initialized = true;
                 }
                 if dash.active_view == ActiveView::BatteryPmic {
-                    dash.battery_soc = bat.soc_pct;
-                    dash.battery_mv = bat.voltage_mv;
-                    dash.battery_charging = charging;
+                    apply_battery_telemetry(dash, &bat);
                     dash.dirty_body = true;
                 }
             }

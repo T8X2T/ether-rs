@@ -579,39 +579,81 @@ impl DashboardState {
     }
 
     #[cfg(target_arch = "xtensa")]
+    #[inline(never)]
     pub(super) fn draw_battery_pmic(
         &self,
         display: &mut impl DisplayPort,
         layout: &Layout,
         p: &DrawPalette,
     ) {
-        let (text_pri, text_sec, text_warn, text_chg) =
-            (p.text_pri, p.text_sec, p.text_warn, p.text_chg);
-        let temp_str = crate::sys::bus_logic::format_soc_temp_c(self.soc_temp_c_x10, "--.-C");
-        let mut temp_line: String<32> = String::new();
-        let _ = write!(temp_line, "SoC Temp    : {}", temp_str);
+        let (text_pri, text_sec, text_warn, text_chg, text_sel) =
+            (p.text_pri, p.text_sec, p.text_warn, p.text_chg, p.text_sel);
+        let soc_t = crate::sys::bus_logic::format_soc_temp_c(self.soc_temp_c_x10, "--.-C");
         if !BOARD_CAPABILITIES.battery_gauge {
+            let mut temp_line: String<32> = String::new();
+            let _ = write!(temp_line, "SoC Temp : {}", soc_t);
             let _ = Text::new("Battery gauge unavailable", layout.point(14, 48), text_warn)
                 .draw(display);
             let _ = Text::new(&temp_line, layout.point(14, 70), text_sec).draw(display);
-        } else {
-            let mut line1: String<40> = String::new();
-            let mut line2: String<40> = String::new();
-            let mut line3: String<40> = String::new();
-            let _ = write!(line1, "Battery SoC : {}%", self.battery_soc);
-            let _ = write!(line2, "Voltage     : {} mV", self.battery_mv);
-            let _ = write!(line3, "Current     : {} mA", self.battery_ma);
-            let _ = Text::new(&line1, layout.point(14, 48), text_pri).draw(display);
-            let _ = Text::new(&line2, layout.point(14, 70), text_sec).draw(display);
-            let _ = Text::new(&line3, layout.point(14, 92), text_sec).draw(display);
-            let chg_str = if self.battery_charging {
-                "Charge      : CHARGING"
-            } else {
-                "Charge      : DISCHARGING"
-            };
-            let _ = Text::new(chg_str, layout.point(14, 114), text_chg).draw(display);
-            let _ = Text::new(&temp_line, layout.point(14, 136), text_sec).draw(display);
+            return;
         }
+
+        let pwr = crate::sys::bus_logic::format_power_mw(self.battery_power_mw);
+        let bat_t = crate::sys::bus_logic::format_soc_temp_c(self.battery_temp_c_x10, "--.-C");
+        let tte = crate::sys::bus_logic::format_duration_min(self.battery_tte_min);
+        let ttf = crate::sys::bus_logic::format_duration_min(self.battery_ttf_min);
+
+        let mut l1: String<48> = String::new();
+        let mut l2: String<48> = String::new();
+        let mut l3: String<48> = String::new();
+        let mut l4: String<48> = String::new();
+        let _ = write!(
+            l1,
+            "SoC:{}%  {}mV  {}mA ({})",
+            self.battery_soc, self.battery_mv, self.battery_ma, pwr
+        );
+        if self.pmic_vbus_attached {
+            let _ = write!(
+                l2,
+                "Chg:{} ({}mA) VBUS:{}mV",
+                self.battery_charge_label, self.pmic_ichg_ma, self.pmic_vbus_mv
+            );
+        } else {
+            let _ = write!(
+                l2,
+                "Chg:{} ({}mA) VBUS:OFF",
+                self.battery_charge_label, self.pmic_ichg_ma
+            );
+        }
+        let _ = write!(l3, "Bat:{}   SoC:{}", bat_t, soc_t);
+        let _ = write!(l4, "TTE:{}   TTF:{}", tte, ttf);
+
+        let _ = Text::new(&l1, layout.point(10, 44), text_pri).draw(display);
+        let _ = Text::new(
+            &l2,
+            layout.point(10, 64),
+            if self.battery_charging {
+                text_chg
+            } else {
+                text_sec
+            },
+        )
+        .draw(display);
+        let _ = Text::new(&l3, layout.point(10, 84), text_sec).draw(display);
+        let _ = Text::new(&l4, layout.point(10, 104), text_sec).draw(display);
+
+        // Interactive 5V OTG Boost toggle bar
+        let bar = Rectangle::new(layout.point(10, 120), layout.panel_size(10, 10, 22));
+        let fill = if self.otg_boost { p.warn } else { p.pri };
+        let _ = bar
+            .into_styled(PrimitiveStyle::with_fill(fill))
+            .draw(display);
+        let otg_label = if self.otg_boost {
+            "[OK] 5V OTG Boost: ON"
+        } else {
+            "[OK] 5V OTG Boost: OFF"
+        };
+        let _ = Text::new(otg_label, layout.point(18, 134), text_sel).draw(display);
     }
 
     #[cfg(target_arch = "xtensa")]
