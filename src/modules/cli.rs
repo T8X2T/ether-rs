@@ -8,6 +8,8 @@ Commands:
   rf scan         Start Sub-GHz RF scan
   rf stop         Stop active Sub-GHz RF task
   sd clear-dirty  Clear FAT32 dirty bit on SD card
+  sleep           Enter ESP32-S3 Deep Sleep
+  poweroff        Full hardware power off (BATFET ship mode)
   reboot          Reboot device
 ";
 
@@ -21,6 +23,8 @@ pub enum CliCommand {
     RfScan,
     RfStop,
     SdClearDirty,
+    Sleep,
+    PowerOff,
     Reboot,
     Unknown,
 }
@@ -39,6 +43,10 @@ pub fn parse_cli_line(line: &str) -> Option<CliCommand> {
                 CliCommand::Help
             } else if first.eq_ignore_ascii_case("status") {
                 CliCommand::Status
+            } else if first.eq_ignore_ascii_case("sleep") {
+                CliCommand::Sleep
+            } else if first.eq_ignore_ascii_case("poweroff") {
+                CliCommand::PowerOff
             } else if first.eq_ignore_ascii_case("reboot") {
                 CliCommand::Reboot
             } else {
@@ -139,10 +147,14 @@ mod tests {
             parse_cli_line("  SD   Clear-Dirty "),
             Some(CliCommand::SdClearDirty)
         );
+        assert_eq!(parse_cli_line("sleep"), Some(CliCommand::Sleep));
+        assert_eq!(parse_cli_line("  PowerOff "), Some(CliCommand::PowerOff));
         assert_eq!(parse_cli_line("ReBoOt"), Some(CliCommand::Reboot));
         assert!(CLI_HELP_TEXT.contains("wifi scan"));
         assert!(CLI_HELP_TEXT.contains("rf stop"));
         assert!(CLI_HELP_TEXT.contains("sd clear-dirty"));
+        assert!(CLI_HELP_TEXT.contains("sleep"));
+        assert!(CLI_HELP_TEXT.contains("poweroff"));
     }
 
     #[test]

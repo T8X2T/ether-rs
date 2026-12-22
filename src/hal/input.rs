@@ -26,6 +26,7 @@ pub enum InputEvent {
     Back,
     SleepCountdown(u8),
     DeepSleepRequested,
+    PowerOffRequested,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

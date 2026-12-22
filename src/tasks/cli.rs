@@ -1,12 +1,14 @@
 #![cfg(all(target_arch = "xtensa", has_board_feature))]
 
 use crate::{
+    hal::input::InputEvent,
     modules::cli::{CLI_HELP_TEXT, CliCommand, LineBuffer, parse_cli_line},
     storage::fat32_clean::{RawSectorIo, clear_fat32_dirty_bit},
     sys::{
         bus::{
-            APP_CORE_RUNNING, MAIN_MENU_SD_KHZ, RF_COMMANDS, RfCommand, TELEMETRY_SNAPSHOT,
-            WIFI_COMMANDS, WifiCommand, msc_sd_read_sector, msc_sd_write_sector,
+            APP_CORE_RUNNING, INPUT_EVENTS, MAIN_MENU_SD_KHZ, RF_COMMANDS, RfCommand,
+            TELEMETRY_SNAPSHOT, WIFI_COMMANDS, WifiCommand, msc_sd_read_sector,
+            msc_sd_write_sector,
         },
         bus_logic::{active_core_count, format_soc_temp_c},
     },
@@ -123,6 +125,16 @@ pub async fn dispatch_cli_command<W: Write>(cmd: CliCommand, tx: &mut W) {
                 }
             }
             let _ = tx.write_all(msg.as_bytes()).await;
+        }
+        CliCommand::Sleep => {
+            let _ = tx.write_all(b"Entering Deep Sleep...\r\n").await;
+            let _ = tx.flush().await;
+            let _ = INPUT_EVENTS.try_send(InputEvent::DeepSleepRequested);
+        }
+        CliCommand::PowerOff => {
+            let _ = tx.write_all(b"Powering off...\r\n").await;
+            let _ = tx.flush().await;
+            let _ = INPUT_EVENTS.try_send(InputEvent::PowerOffRequested);
         }
         CliCommand::Reboot => {
             let _ = tx.write_all(b"Rebooting...\r\n").await;

@@ -218,6 +218,7 @@ pub static WATERFALL_STATE: Mutex<CriticalSectionRawMutex, Option<PsramWaterfall
     Mutex::new(None);
 
 #[cfg(target_arch = "xtensa")]
+#[inline(never)]
 pub async fn open_waterfall(band_idx: u8) -> bool {
     let mut guard = WATERFALL_STATE.lock().await;
     if let Some(wf) = guard.as_mut() {
@@ -232,6 +233,7 @@ pub async fn open_waterfall(band_idx: u8) -> bool {
 }
 
 #[cfg(target_arch = "xtensa")]
+#[inline(never)]
 pub async fn close_waterfall() {
     let mut guard = WATERFALL_STATE.lock().await;
     *guard = None; // Drops PsramWaterfall -> frees PSRAM immediately

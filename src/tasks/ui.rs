@@ -35,8 +35,8 @@ use crate::{
             NFC_SLEEP_DONE, NRF24_COMMANDS, NfcCommand, Nrf24Command, POWER_COMMANDS, PowerCommand,
             RF_COMMANDS, RF_SLEEP_DONE, RF_TELEMETRY, RfCommand, RfTelemetry, SCRIPT_CANCEL_EPOCH,
             SCRIPT_COMMANDS, SCRIPT_INPUT, SCRIPT_RUNNING, SD_MOUNTED, SD_QUIESCING, SD_STATUS,
-            SLEEP_QUIESCE_SEQ, SLEEP_READY,
-            STORAGE_COMMANDS, STORAGE_SLEEP_DONE, ScriptCommand, StorageCommand, UI_CONFIG_READY,
+            SLEEP_QUIESCE_SEQ, SLEEP_READY, STORAGE_COMMANDS, STORAGE_SLEEP_DONE, ScriptCommand,
+            ShutdownMode, StorageCommand, UI_CONFIG_READY,
             UI_FIRST_FRAME_EXT, UI_FIRST_FRAME_USB, USB_COMMANDS, USB_JIGGLER_ACTIVE,
             USB_MSC_ACTIVE, USB_MSC_READ_SECTORS, USB_MSC_WRITE_SECTORS, UsbCommand,
             WEBUI_SD_RPC_GATE, WIFI_COMMANDS, WIFI_PCAP_ACTIVE_CHANNEL, WIFI_PCAP_BEACON_COUNT,
@@ -166,6 +166,16 @@ fn send_make_dir(path: &str, dirname: &str, page: usize) {
 }
 
 #[inline(never)]
+fn send_app_toast(msg: &'static str) {
+    let _ = APP_EVENTS.try_send(AppEvent::SavedFile(msg));
+}
+
+#[inline(never)]
+fn send_wifi_stop() {
+    let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
+}
+
+#[inline(never)]
 fn send_audio_stop() {
     let _ = AUDIO_COMMANDS.try_send(AudioCommand::Stop);
 }
@@ -211,7 +221,7 @@ fn send_audio_play_rtttl_file(volume: u8, path: &str, filename: &str, sine: bool
 }
 
 #[inline(never)]
-async fn send_copy_move_from_clipboard(dash: &mut DashboardState) {
+fn send_copy_move_from_clipboard(dash: &mut DashboardState) {
     let Some(clip) = dash.clipboard.clone() else {
         return;
     };
@@ -225,9 +235,8 @@ async fn send_copy_move_from_clipboard(dash: &mut DashboardState) {
     if is_move {
         dash.clipboard = None;
     }
-    {
-        let mut slot = COPY_MOVE_REQ_STAGING.lock().await;
-        *slot = Some(CopyMoveReq {
+    COPY_MOVE_REQ_STAGING.lock(|cell| {
+        *cell.borrow_mut() = Some(CopyMoveReq {
             src_path: clip.src_path,
             src_name: clip.src_name,
             dst_path: dash.dir_path.clone(),
@@ -235,7 +244,7 @@ async fn send_copy_move_from_clipboard(dash: &mut DashboardState) {
             page: dash.dir_page.page,
             is_move,
         });
-    }
+    });
     let _ = STORAGE_COMMANDS.try_send(StorageCommand::RunCopyMove);
 }
 
@@ -516,7 +525,6 @@ async fn handle_input_event(
     event: InputEvent,
     dash: &mut DashboardState,
     display: &mut impl DisplayPort,
-    toast_deadline: &mut Option<Instant>,
 ) {
     match event {
         InputEvent::Up => handle_navigation(NavigationDirection::Up, 1, dash).await,
@@ -656,7 +664,7 @@ async fn handle_input_event(
                     );
                 }
                 ActiveView::WifiAttack => {
-                    let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
+                    send_wifi_stop();
                     dash.clear_wifi_op();
                     dash.back();
                 }
@@ -791,7 +799,7 @@ async fn handle_input_event(
                                 }));
                             }
                             FileActionItem::Paste => {
-                                send_copy_move_from_clipboard(dash).await;
+                                send_copy_move_from_clipboard(dash);
                             }
                             FileActionItem::Mkdir => {
                                 let folder = dash.dir_page.folder;
@@ -1023,25 +1031,26 @@ async fn handle_input_event(
                 }
                 ActiveView::Menu => {
                     if let Some(action) = dash.select() {
+                        let mut save_cfg = false;
                         match action {
                             MenuAction::SubGhzRead => {
                                 let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
                                 let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
-                                let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
+                                send_wifi_stop();
                                 let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
                                 let _ = RF_COMMANDS.try_send(RfCommand::StartRx);
                             }
                             MenuAction::SubGhzFreqAnalyzer => {
                                 let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
                                 let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
-                                let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
+                                send_wifi_stop();
                                 let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
                                 let _ = RF_COMMANDS.try_send(RfCommand::StartAnalyzer);
                             }
                             MenuAction::SubGhzWaterfall => {
                                 let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
                                 let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
-                                let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
+                                send_wifi_stop();
                                 let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
                                 dash.waterfall_psram_ok =
                                     crate::modules::rf::waterfall::open_waterfall(
@@ -1056,7 +1065,7 @@ async fn handle_input_event(
                             MenuAction::SubGhzCustomTx => {
                                 let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
                                 let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
-                                let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
+                                send_wifi_stop();
                                 let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                             }
@@ -1067,14 +1076,14 @@ async fn handle_input_event(
                             MenuAction::IrRead => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                                 let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
-                                let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
+                                send_wifi_stop();
                                 let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
                                 let _ = IR_COMMANDS.try_send(IrCommand::StartRx);
                             }
                             MenuAction::IrTvBGone => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                                 let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
-                                let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
+                                send_wifi_stop();
                                 let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
                                 dash.tvbgone_total = TVBGONE_CODES.len() as u8;
                                 let _ = IR_COMMANDS.try_send(IrCommand::StartTvBGone);
@@ -1082,7 +1091,7 @@ async fn handle_input_event(
                             MenuAction::IrUniversal => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                                 let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
-                                let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
+                                send_wifi_stop();
                                 let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
                             }
                             MenuAction::IrCyclePins => {
@@ -1095,7 +1104,7 @@ async fn handle_input_event(
                             MenuAction::NfcReadTag => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                                 let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
-                                let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
+                                send_wifi_stop();
                                 let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
                                 let _ =
                                     NFC_COMMANDS.try_send(NfcCommand::StartPoll { dump: false });
@@ -1103,21 +1112,21 @@ async fn handle_input_event(
                             MenuAction::NfcMifareDump => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                                 let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
-                                let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
+                                send_wifi_stop();
                                 let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
                                 let _ = NFC_COMMANDS.try_send(NfcCommand::StartPoll { dump: true });
                             }
                             MenuAction::NfcEmvRead => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                                 let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
-                                let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
+                                send_wifi_stop();
                                 let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
                                 let _ = NFC_COMMANDS.try_send(NfcCommand::StartEmv);
                             }
                             MenuAction::NfcSrixRead => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                                 let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
-                                let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
+                                send_wifi_stop();
                                 let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
                                 let _ = NFC_COMMANDS.try_send(NfcCommand::StartSrix);
                             }
@@ -1222,42 +1231,42 @@ async fn handle_input_event(
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                                 let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
                                 let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
-                                let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
+                                send_wifi_stop();
                                 let _ = BLE_COMMANDS.try_send(BleCommand::StartScan);
                             }
                             MenuAction::BleAdvertIBeacon => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                                 let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
                                 let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
-                                let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
+                                send_wifi_stop();
                                 let _ = BLE_COMMANDS.try_send(BleCommand::StartAdvertIBeacon);
                             }
                             MenuAction::BleAdvertSwiftPair => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                                 let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
                                 let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
-                                let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
+                                send_wifi_stop();
                                 let _ = BLE_COMMANDS.try_send(BleCommand::StartAdvertSwiftPair);
                             }
                             MenuAction::BleAdvertApple => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                                 let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
                                 let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
-                                let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
+                                send_wifi_stop();
                                 let _ = BLE_COMMANDS.try_send(BleCommand::StartAdvertApple);
                             }
                             MenuAction::BleAdvertFastPair => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                                 let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
                                 let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
-                                let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
+                                send_wifi_stop();
                                 let _ = BLE_COMMANDS.try_send(BleCommand::StartAdvertFastPair);
                             }
                             MenuAction::BleAdvertSamsung => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                                 let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
                                 let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
-                                let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
+                                send_wifi_stop();
                                 let _ = BLE_COMMANDS.try_send(BleCommand::StartAdvertSamsung);
                             }
                             MenuAction::UsbQuickTest => {
@@ -1273,14 +1282,12 @@ async fn handle_input_event(
                                 if !display.audio_mux().speaker_active() {
                                     display.set_brightness(dash.display_brightness);
                                 }
-                                sync_and_save_config(dash).await;
-                                let _ = APP_EVENTS
-                                    .try_send(AppEvent::SavedFile(dash.display_brightness.label()));
+                                save_cfg = true;
+                                send_app_toast(dash.display_brightness.label());
                             }
                             MenuAction::ConfigTheme => {
-                                sync_and_save_config(dash).await;
-                                let _ =
-                                    APP_EVENTS.try_send(AppEvent::SavedFile(dash.theme.label()));
+                                save_cfg = true;
+                                send_app_toast(dash.theme.label());
                             }
                             MenuAction::ConfigRotation => {
                                 if !display.audio_mux().speaker_active() {
@@ -1288,30 +1295,26 @@ async fn handle_input_event(
                                 }
                                 dash.dirty_status = true;
                                 dash.dirty_body = true;
-                                sync_and_save_config(dash).await;
-                                let _ =
-                                    APP_EVENTS.try_send(AppEvent::SavedFile(dash.rotation.label()));
+                                save_cfg = true;
+                                send_app_toast(dash.rotation.label());
                             }
                             MenuAction::ConfigScreenTimeout => {
-                                sync_and_save_config(dash).await;
-                                let _ = APP_EVENTS
-                                    .try_send(AppEvent::SavedFile(dash.screen_timeout_s.label()));
+                                save_cfg = true;
+                                send_app_toast(dash.screen_timeout_s.label());
                             }
                             MenuAction::ConfigBootApp => {
-                                sync_and_save_config(dash).await;
-                                let _ =
-                                    APP_EVENTS.try_send(AppEvent::SavedFile(dash.boot_app.label()));
+                                save_cfg = true;
+                                send_app_toast(dash.boot_app.label());
                             }
                             MenuAction::ConfigKeymap => {
                                 set_active_keymap(dash.keymap);
                                 let _ = USB_COMMANDS.try_send(UsbCommand::SetKeymap(dash.keymap));
-                                sync_and_save_config(dash).await;
-                                let _ =
-                                    APP_EVENTS.try_send(AppEvent::SavedFile(dash.keymap.label()));
+                                save_cfg = true;
+                                send_app_toast(dash.keymap.label());
                             }
                             MenuAction::ConfigVolume => {
                                 send_audio_set_vol(dash.volume);
-                                sync_and_save_config(dash).await;
+                                save_cfg = true;
                                 let msg = match dash.volume {
                                     0 => "VOL: 0%",
                                     1..=25 => "VOL: 20%",
@@ -1319,7 +1322,7 @@ async fn handle_input_event(
                                     56..=85 => "VOL: 80%",
                                     _ => "VOL: 100%",
                                 };
-                                let _ = APP_EVENTS.try_send(AppEvent::SavedFile(msg));
+                                send_app_toast(msg);
                             }
                             MenuAction::ConfigOtgBoost => {
                                 let _ =
@@ -1330,7 +1333,7 @@ async fn handle_input_event(
                                     color: dash.led_color,
                                     brightness: dash.led_brightness,
                                 });
-                                sync_and_save_config(dash).await;
+                                save_cfg = true;
                             }
                             MenuAction::ConfigUsbStorage | MenuAction::ConfigSerialCli => {
                                 let cfg = crate::sys::usb_config::UsbConfig::new(
@@ -1375,7 +1378,7 @@ async fn handle_input_event(
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                                 let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
                                 let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
-                                let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
+                                send_wifi_stop();
                                 let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
                                 let _ = NRF24_COMMANDS.try_send(Nrf24Command::StartScanner);
                             }
@@ -1383,7 +1386,7 @@ async fn handle_input_event(
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                                 let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
                                 let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
-                                let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
+                                send_wifi_stop();
                                 let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
                                 let _ = NRF24_COMMANDS.try_send(Nrf24Command::StartSniffer {
                                     channel: dash.nrf24_channel,
@@ -1413,7 +1416,13 @@ async fn handle_input_event(
                             MenuAction::ConfigDeepSleep => {
                                 let _ = INPUT_EVENTS.try_send(InputEvent::DeepSleepRequested);
                             }
+                            MenuAction::ConfigPowerOff => {
+                                let _ = INPUT_EVENTS.try_send(InputEvent::PowerOffRequested);
+                            }
                             _ => {}
+                        }
+                        if save_cfg {
+                            sync_and_save_config(dash).await;
                         }
                     }
                 }
@@ -1579,17 +1588,17 @@ async fn handle_input_event(
                     let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
                 }
                 ActiveView::WifiScan => {
-                    let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
+                    send_wifi_stop();
                 }
                 ActiveView::WifiAttack => {
-                    let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
+                    send_wifi_stop();
                     dash.clear_wifi_op();
                 }
                 ActiveView::WifiWebUi | ActiveView::WifiMonitor | ActiveView::WifiProbeSniffer => {
-                    let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
+                    send_wifi_stop();
                 }
                 ActiveView::Wardriving => {
-                    let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
+                    send_wifi_stop();
                     #[cfg(feature = "has-ble")]
                     let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
                     let _ = EXT_COMMANDS.try_send(ExtCommand::Stop);
@@ -1649,136 +1658,158 @@ async fn handle_input_event(
             dash.sleep_countdown = if sec == 0 { None } else { Some(sec) };
             dash.dirty_status = true;
         }
-        InputEvent::DeepSleepRequested => {
-            let generation = SLEEP_QUIESCE_SEQ.fetch_add(1, Ordering::AcqRel);
-            // Cancel any running Core 1 script before quiescing storage or halting Core 1.
-            SCRIPT_CANCEL_EPOCH.fetch_add(1, Ordering::AcqRel);
-            INPUT_STOPPED.reset();
-            #[cfg(feature = "has-cc1101")]
-            RF_SLEEP_DONE.reset();
-            #[cfg(feature = "has-pn532")]
-            NFC_SLEEP_DONE.reset();
-            #[cfg(feature = "has-cc1101")]
-            let _ = RF_COMMANDS.try_send(RfCommand::Sleep);
-            #[cfg(feature = "has-ir")]
-            let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
-            #[cfg(feature = "has-pn532")]
-            let _ = NFC_COMMANDS.try_send(NfcCommand::PowerDown);
-            #[cfg(feature = "has-wifi")]
-            let _ = WIFI_COMMANDS.try_send(WifiCommand::Stop);
-            #[cfg(feature = "has-ble")]
-            let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
-            #[cfg(feature = "has-usb")]
-            let _ = USB_COMMANDS.try_send(UsbCommand::Abort);
-            #[cfg(feature = "has-audio")]
-            let _ = AUDIO_COMMANDS.try_send(AudioCommand::Stop);
-            #[cfg(feature = "has-nrf24")]
-            let _ = NRF24_COMMANDS.try_send(Nrf24Command::Stop);
-            #[cfg(any(
-                feature = "has-nrf24",
-                feature = "has-gps",
-                feature = "has-grove-sensors"
-            ))]
-            let ext_stop_queued = EXT_COMMANDS
-                .try_send(ExtCommand::Quiesce { generation })
-                .is_ok();
-            #[cfg(feature = "has-cc1101")]
-            let rf_stopped =
-                embassy_time::with_timeout(Duration::from_secs(1), RF_SLEEP_DONE.wait())
-                    .await
-                    .is_ok();
-            #[cfg(not(feature = "has-cc1101"))]
-            let rf_stopped = true;
-            #[cfg(feature = "has-pn532")]
-            let nfc_stopped =
-                embassy_time::with_timeout(Duration::from_secs(1), NFC_SLEEP_DONE.wait())
-                    .await
-                    .is_ok();
-            #[cfg(not(feature = "has-pn532"))]
-            let nfc_stopped = true;
-            #[cfg(any(
-                feature = "has-nrf24",
-                feature = "has-gps",
-                feature = "has-grove-sensors"
-            ))]
-            let ext_stopped = ext_stop_queued
-                && wait_for_quiesce_ack(&EXT_SLEEP_DONE, generation, Duration::from_secs(6)).await;
-            #[cfg(not(any(
-                feature = "has-nrf24",
-                feature = "has-gps",
-                feature = "has-grove-sensors"
-            )))]
-            let ext_stopped = true;
-            let script_stopped = embassy_time::with_timeout(Duration::from_secs(2), async {
-                while SCRIPT_RUNNING.load(Ordering::Acquire) {
-                    Timer::after(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .is_ok();
-            if !rf_stopped || !nfc_stopped || !ext_stopped || !script_stopped {
-                show_shutdown_error(dash, toast_deadline, "SLEEP STOP ERR");
-                return;
-            }
-
-            #[cfg(feature = "has-sd")]
-            SD_QUIESCING.store(true, Ordering::Release);
-            #[cfg(feature = "has-sd")]
-            let rpc_gates_quiesced = embassy_time::with_timeout(Duration::from_secs(5), async {
-                let _webui_gate = WEBUI_SD_RPC_GATE.lock().await;
-                let _msc_gate = MSC_SD_RPC_GATE.lock().await;
-            })
-            .await
-            .is_ok();
-            #[cfg(feature = "has-sd")]
-            if !rpc_gates_quiesced {
-                SD_QUIESCING.store(false, Ordering::Release);
-                show_shutdown_error(dash, toast_deadline, "SLEEP SD ERR");
-                return;
-            }
-
-            #[cfg(feature = "has-sd")]
-            let storage_quiesced = embassy_time::with_timeout(
-                Duration::from_secs(5),
-                STORAGE_COMMANDS.send(StorageCommand::Quiesce { generation }),
-            )
-            .await
-            .is_ok()
-                && wait_for_quiesce_ack(&STORAGE_SLEEP_DONE, generation, Duration::from_secs(5))
-                    .await;
-            #[cfg(not(feature = "has-sd"))]
-            let storage_quiesced = true;
-            if !storage_quiesced {
-                #[cfg(feature = "has-sd")]
-                SD_QUIESCING.store(false, Ordering::Release);
-                show_shutdown_error(dash, toast_deadline, "SLEEP SD ERR");
-                return;
-            }
-
-            INPUT_STOP.signal(());
-            if embassy_time::with_timeout(Duration::from_secs(1), INPUT_STOPPED.wait())
-                .await
-                .is_err()
-            {
-                #[cfg(feature = "has-sd")]
-                SD_QUIESCING.store(false, Ordering::Release);
-                show_shutdown_error(dash, toast_deadline, "SLEEP STOP ERR");
-                return;
-            }
-            Timer::after(Duration::from_millis(80)).await;
-            #[cfg(feature = "has-led")]
-            let _ = LED_COMMANDS.try_send(LedCommand::SetUser {
-                color: dash.led_color,
-                brightness: LedBrightness::Pct0,
-            });
-            Timer::after(Duration::from_millis(25)).await;
-            display.sleep().await;
-            SLEEP_READY.signal(());
-            // Park until deep sleep powers down the core so ui_task never drains
-            // further input events or renders to the sleeping LCD.
-            core::future::pending::<()>().await;
-        }
+        InputEvent::DeepSleepRequested | InputEvent::PowerOffRequested => {}
     }
+}
+
+async fn dispatch_input_event(
+    event: InputEvent,
+    dash: &mut DashboardState,
+    display: &mut impl DisplayPort,
+    toast_deadline: &mut Option<Instant>,
+) {
+    match event {
+        InputEvent::DeepSleepRequested => {
+            handle_shutdown_request(ShutdownMode::DeepSleep, dash, display, toast_deadline).await;
+        }
+        InputEvent::PowerOffRequested => {
+            handle_shutdown_request(ShutdownMode::PowerOff, dash, display, toast_deadline).await;
+        }
+        other => handle_input_event(other, dash, display).await,
+    }
+}
+
+#[inline(never)]
+async fn handle_shutdown_request(
+    mode: ShutdownMode,
+    dash: &mut DashboardState,
+    display: &mut impl DisplayPort,
+    toast_deadline: &mut Option<Instant>,
+) {
+    let generation = SLEEP_QUIESCE_SEQ.fetch_add(1, Ordering::AcqRel);
+    // Cancel any running Core 1 script before quiescing storage or halting Core 1.
+    SCRIPT_CANCEL_EPOCH.fetch_add(1, Ordering::AcqRel);
+    INPUT_STOPPED.reset();
+    #[cfg(feature = "has-cc1101")]
+    RF_SLEEP_DONE.reset();
+    #[cfg(feature = "has-pn532")]
+    NFC_SLEEP_DONE.reset();
+    #[cfg(feature = "has-cc1101")]
+    let _ = RF_COMMANDS.try_send(RfCommand::Sleep);
+    #[cfg(feature = "has-ir")]
+    let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
+    #[cfg(feature = "has-pn532")]
+    let _ = NFC_COMMANDS.try_send(NfcCommand::PowerDown);
+    #[cfg(feature = "has-wifi")]
+    send_wifi_stop();
+    #[cfg(feature = "has-ble")]
+    let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
+    #[cfg(feature = "has-usb")]
+    let _ = USB_COMMANDS.try_send(UsbCommand::Abort);
+    #[cfg(feature = "has-audio")]
+    send_audio_stop();
+    #[cfg(feature = "has-nrf24")]
+    let _ = NRF24_COMMANDS.try_send(Nrf24Command::Stop);
+    #[cfg(any(
+        feature = "has-nrf24",
+        feature = "has-gps",
+        feature = "has-grove-sensors"
+    ))]
+    let ext_stop_queued = EXT_COMMANDS
+        .try_send(ExtCommand::Quiesce { generation })
+        .is_ok();
+    #[cfg(feature = "has-cc1101")]
+    let rf_stopped = embassy_time::with_timeout(Duration::from_secs(1), RF_SLEEP_DONE.wait())
+        .await
+        .is_ok();
+    #[cfg(not(feature = "has-cc1101"))]
+    let rf_stopped = true;
+    #[cfg(feature = "has-pn532")]
+    let nfc_stopped = embassy_time::with_timeout(Duration::from_secs(1), NFC_SLEEP_DONE.wait())
+        .await
+        .is_ok();
+    #[cfg(not(feature = "has-pn532"))]
+    let nfc_stopped = true;
+    #[cfg(any(
+        feature = "has-nrf24",
+        feature = "has-gps",
+        feature = "has-grove-sensors"
+    ))]
+    let ext_stopped = ext_stop_queued
+        && wait_for_quiesce_ack(&EXT_SLEEP_DONE, generation, Duration::from_secs(6)).await;
+    #[cfg(not(any(
+        feature = "has-nrf24",
+        feature = "has-gps",
+        feature = "has-grove-sensors"
+    )))]
+    let ext_stopped = true;
+    let script_stopped = embassy_time::with_timeout(Duration::from_secs(2), async {
+        while SCRIPT_RUNNING.load(Ordering::Acquire) {
+            Timer::after(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok();
+    if !rf_stopped || !nfc_stopped || !ext_stopped || !script_stopped {
+        show_shutdown_error(dash, toast_deadline, "SLEEP STOP ERR");
+        return;
+    }
+
+    #[cfg(feature = "has-sd")]
+    SD_QUIESCING.store(true, Ordering::Release);
+    #[cfg(feature = "has-sd")]
+    let rpc_gates_quiesced = embassy_time::with_timeout(Duration::from_secs(5), async {
+        let _webui_gate = WEBUI_SD_RPC_GATE.lock().await;
+        let _msc_gate = MSC_SD_RPC_GATE.lock().await;
+    })
+    .await
+    .is_ok();
+    #[cfg(feature = "has-sd")]
+    if !rpc_gates_quiesced {
+        SD_QUIESCING.store(false, Ordering::Release);
+        show_shutdown_error(dash, toast_deadline, "SLEEP SD ERR");
+        return;
+    }
+
+    #[cfg(feature = "has-sd")]
+    let storage_quiesced = embassy_time::with_timeout(
+        Duration::from_secs(5),
+        STORAGE_COMMANDS.send(StorageCommand::Quiesce { generation }),
+    )
+    .await
+    .is_ok()
+        && wait_for_quiesce_ack(&STORAGE_SLEEP_DONE, generation, Duration::from_secs(5)).await;
+    #[cfg(not(feature = "has-sd"))]
+    let storage_quiesced = true;
+    if !storage_quiesced {
+        #[cfg(feature = "has-sd")]
+        SD_QUIESCING.store(false, Ordering::Release);
+        show_shutdown_error(dash, toast_deadline, "SLEEP SD ERR");
+        return;
+    }
+
+    INPUT_STOP.signal(());
+    if embassy_time::with_timeout(Duration::from_secs(1), INPUT_STOPPED.wait())
+        .await
+        .is_err()
+    {
+        #[cfg(feature = "has-sd")]
+        SD_QUIESCING.store(false, Ordering::Release);
+        show_shutdown_error(dash, toast_deadline, "SLEEP STOP ERR");
+        return;
+    }
+    Timer::after(Duration::from_millis(80)).await;
+    #[cfg(feature = "has-led")]
+    let _ = LED_COMMANDS.try_send(LedCommand::SetUser {
+        color: dash.led_color,
+        brightness: LedBrightness::Pct0,
+    });
+    Timer::after(Duration::from_millis(25)).await;
+    display.sleep().await;
+    SLEEP_READY.signal(mode);
+    // Park until deep sleep / power off shuts down the core so ui_task never drains
+    // further input events or renders to the sleeping LCD.
+    core::future::pending::<()>().await;
 }
 
 fn show_shutdown_error(
@@ -2225,27 +2256,32 @@ pub async fn ui_task(
                         idle_stage = 0;
                         while let Ok(queued) = INPUT_EVENTS.try_receive() {
                             if !is_user_input_event(&queued) {
-                                handle_input_event(queued, dash, &mut display, &mut toast_deadline)
-                                    .await;
+                                dispatch_input_event(
+                                    queued,
+                                    dash,
+                                    &mut display,
+                                    &mut toast_deadline,
+                                )
+                                .await;
                             }
                         }
                     } else {
-                        handle_input_event(ev, dash, &mut display, &mut toast_deadline).await;
+                        dispatch_input_event(ev, dash, &mut display, &mut toast_deadline).await;
                         while let Ok(queued) = INPUT_EVENTS.try_receive() {
                             if is_user_input_event(&queued) {
                                 last_activity = Instant::now();
                             }
-                            handle_input_event(queued, dash, &mut display, &mut toast_deadline)
+                            dispatch_input_event(queued, dash, &mut display, &mut toast_deadline)
                                 .await;
                         }
                     }
                 } else {
-                    handle_input_event(ev, dash, &mut display, &mut toast_deadline).await;
+                    dispatch_input_event(ev, dash, &mut display, &mut toast_deadline).await;
                     while let Ok(queued) = INPUT_EVENTS.try_receive() {
                         if is_user_input_event(&queued) {
                             last_activity = Instant::now();
                         }
-                        handle_input_event(queued, dash, &mut display, &mut toast_deadline).await;
+                        dispatch_input_event(queued, dash, &mut display, &mut toast_deadline).await;
                     }
                 }
             }

@@ -2030,7 +2030,7 @@ pub async fn storage_task(dev: SdCardDevice) {
                 }));
             }
             StorageCommand::RunCopyMove => {
-                let req_opt = { COPY_MOVE_REQ_STAGING.lock().await.take() };
+                let req_opt = COPY_MOVE_REQ_STAGING.lock(|cell| cell.borrow_mut().take());
                 if let Some(req) = req_opt {
                     let res = copy_or_move_entry_chunked(
                         &mut storage,

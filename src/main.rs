@@ -36,7 +36,7 @@ use {
         boards::board::{BOARD_INFO, BoardStartup, init as init_board, initialize_board},
         modules::script::vm::ScriptVm,
         sys::{
-            bus::{APP_CORE_RUNNING, SLEEP_READY},
+            bus::{APP_CORE_RUNNING, SLEEP_READY, ShutdownMode},
             power_ctl::enter_deep_sleep_rtc,
             staging::{
                 APP_CORE_EXECUTOR, APP_CORE_STACK, DASHBOARD_STATE, DISPLAY_STRIP_BUF,
@@ -115,6 +115,12 @@ use crate::tasks::wifi::wifi_task;
     any(feature = "has-wifi", feature = "has-ble")
 ))]
 use esp_hal::rng::Rng;
+#[cfg(all(
+    target_arch = "xtensa",
+    has_board_feature,
+    feature = "has-battery-gauge"
+))]
+use crate::sys::bus::{POWER_COMMANDS, POWER_OFF_DONE, PowerCommand};
 #[cfg(all(
     target_arch = "xtensa",
     has_board_feature,
@@ -453,16 +459,44 @@ async fn main(spawner: Spawner) {
         }
     };
 
-    SLEEP_READY.wait().await;
+    let shutdown_mode = SLEEP_READY.wait().await;
     // Allow Core 1's executor to finish returning `ui_task` to `Pending` and enter WFI
     // with no critical-section spinlocks held before stalling APP_CPU.
     Timer::after(Duration::from_millis(20)).await;
     drop(app_core_guard);
     APP_CORE_RUNNING.store(false, Ordering::Release);
-    #[cfg(feature = "has-power-hold")]
-    keep_power.power_off();
-    #[cfg(feature = "has-power-hold")]
-    power_cut_immediate();
+
+    if shutdown_mode == ShutdownMode::PowerOff {
+        println!("[power] Full power off: disabling BQ25896 BATFET & peripheral rail...");
+        // Send BQ25896 ship-mode command BEFORE cutting GPIO15 so I2C0 peripherals cannot clamp
+        // SDA/SCL through unpowered ESD diodes during the PMIC I2C write.
+        #[cfg(feature = "has-battery-gauge")]
+        {
+            POWER_OFF_DONE.reset();
+            if POWER_COMMANDS.try_send(PowerCommand::EnterShipMode).is_ok() {
+                let _ = embassy_time::with_timeout(
+                    Duration::from_millis(1500),
+                    POWER_OFF_DONE.wait(),
+                )
+                .await;
+            }
+        }
+        #[cfg(feature = "has-power-hold")]
+        keep_power.power_off();
+        #[cfg(feature = "has-power-hold")]
+        power_cut_immediate();
+        // On battery power, BQ25896 BATFET_DIS cuts VSYS immediately. Wait briefly before
+        // assuming USB VBUS is keeping the SoC alive and falling back to Deep Sleep cleanly.
+        Timer::after(Duration::from_millis(120)).await;
+        println!("[power] USB VBUS present; falling back to Deep Sleep (wake: Back/GPIO6)");
+    } else {
+        println!("[power] Entering ESP32-S3 Deep Sleep (wake: Back/GPIO6)...");
+        #[cfg(feature = "has-power-hold")]
+        keep_power.power_off();
+        #[cfg(feature = "has-power-hold")]
+        power_cut_immediate();
+    }
+
     #[cfg(feature = "has-power-hold")]
     keep_power.wait_for_power_button_release().await;
     Timer::after(Duration::from_millis(50)).await;

@@ -5,7 +5,7 @@ use crate::{
     boards::board::PowerGaugeDevices,
     hal::{board::recover_i2c0_runtime, power::BatteryMonitor},
     sys::bus::{
-        BATTERY_TELEMETRY, POWER_COMMANDS, PowerCommand, WDT_FEED_SIGNAL,
+        BATTERY_TELEMETRY, POWER_COMMANDS, POWER_OFF_DONE, PowerCommand, WDT_FEED_SIGNAL,
         i2c_recovery_backoff_ticks,
     },
 };
@@ -239,6 +239,13 @@ pub async fn power_gauge_task(
                             i2c_recovery_backoff_ticks(consecutive_recoveries);
                     }
                 }
+            }
+            Either3::Second(PowerCommand::EnterShipMode) => {
+                wdt.feed();
+                let ok = embassy_time::with_timeout(Duration::from_secs(2), mon.enter_ship_mode())
+                    .await
+                    .is_ok_and(|r| r.is_ok());
+                POWER_OFF_DONE.signal(ok);
             }
             Either3::Third(()) => {
                 wdt.feed();

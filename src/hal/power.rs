@@ -52,6 +52,9 @@ impl BatteryMonitor {
         self.pmic_modify_reg(0x06, |r| (r & 0x03) | 0x5C).await?;
         // BQ25896 REG02: enable continuous 1 Hz ADC conversion (CONV_START | CONV_RATE = 0xC0).
         self.pmic_modify_reg(0x02, |r| r | 0xC0).await?;
+        // BQ25896 REG09: ensure BATFET is enabled (clear BATFET_DIS bit 5) so battery discharges
+        // normally if waking from a USB-connected Power Off deep-sleep fallback.
+        self.pmic_modify_reg(0x09, |r| r & !0x20).await?;
 
         // Best-effort programming of the board-configured gauge design capacity.
         let _ = self
@@ -72,10 +75,12 @@ impl BatteryMonitor {
         .await
     }
 
-    /// Enters BQ25896 ship mode by setting `BATFET_DIS` (`REG09` bit 5 = 1).
-    #[allow(dead_code)]
+    /// Enters BQ25896 ship mode (true hardware power off on battery): disables OTG boost,
+    /// clears `BATFET_DLY` (`REG09` bit 3 = 0) for immediate disconnect, and sets `BATFET_DIS`
+    /// (`REG09` bit 5 = 1). When USB VBUS is absent, power to VSYS/ESP32-S3 is cut immediately.
     pub async fn enter_ship_mode(&mut self) -> Result<(), ()> {
-        self.pmic_modify_reg(0x09, |r| r | 0x20).await
+        let _ = self.set_otg_boost(false).await;
+        self.pmic_modify_reg(0x09, |r| (r & !0x08) | 0x20).await
     }
 
     pub async fn read_telemetry(&mut self) -> Result<BatteryTelemetry, ()> {

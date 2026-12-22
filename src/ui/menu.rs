@@ -113,6 +113,7 @@ pub enum MenuAction {
     ConfigSerialCli,
     ConfigDeviceInfo,
     ConfigDeepSleep,
+    ConfigPowerOff,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -304,7 +305,8 @@ pub fn build_menu(id: MenuId) -> OptionList<16> {
                 .push("Serial CLI", MenuAction::ConfigSerialCli);
             list.push("Device Info & I/O", MenuAction::ConfigDeviceInfo);
             #[cfg(feature = "has-power-hold")]
-            list.push("Deep Sleep", MenuAction::ConfigDeepSleep);
+            list.push("Deep Sleep", MenuAction::ConfigDeepSleep)
+                .push("Power Off", MenuAction::ConfigPowerOff);
         }
     }
     list
@@ -570,5 +572,20 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn config_menu_contains_power_actions_within_capacity() {
+        let cfg = build_menu(MenuId::Config);
+        let has_sleep = cfg
+            .as_slice()
+            .iter()
+            .any(|item| item.action == MenuAction::ConfigDeepSleep);
+        let has_poweroff = cfg
+            .as_slice()
+            .iter()
+            .any(|item| item.action == MenuAction::ConfigPowerOff);
+        assert_eq!(has_sleep, cfg!(feature = "has-power-hold"));
+        assert_eq!(has_poweroff, cfg!(feature = "has-power-hold"));
     }
 }

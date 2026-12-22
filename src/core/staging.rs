@@ -319,8 +319,10 @@ pub static DISPLAY_STRIP_BUF: StaticCell<AlignedBytes<DISPLAY_STRIP_BUF_BYTES>> 
 pub static DASHBOARD_STATE: StaticTake<DashboardState> = StaticTake::new(DashboardState::new_const());
 
 pub static DIR_PAGE_STAGING: StagingSlot<DirPage> = StagingSlot::new();
-pub static COPY_MOVE_REQ_STAGING: Mutex<CriticalSectionRawMutex, Option<CopyMoveReq>> =
-    Mutex::new(None);
+pub static COPY_MOVE_REQ_STAGING: embassy_sync::blocking_mutex::Mutex<
+    CriticalSectionRawMutex,
+    core::cell::RefCell<Option<CopyMoveReq>>,
+> = embassy_sync::blocking_mutex::Mutex::new(core::cell::RefCell::new(None));
 pub static FILE_PREVIEW_STAGING: StagingSlot<FilePreview> = StagingSlot::new();
 pub static FILE_VIEWER_STAGING: StagingSlot<FileViewerWindow> = StagingSlot::new();
 pub static DEVICE_CONFIG_STAGING: StagingSlot<DeviceConfig> = StagingSlot::new();

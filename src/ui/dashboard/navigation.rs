@@ -711,7 +711,7 @@ impl DashboardState {
                 self.dirty_body = true;
                 Some(entry.action)
             }
-            MenuAction::ConfigDeepSleep => Some(entry.action),
+            MenuAction::ConfigDeepSleep | MenuAction::ConfigPowerOff => Some(entry.action),
         }
     }
 

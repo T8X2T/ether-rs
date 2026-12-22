@@ -439,9 +439,17 @@ pub enum StorageCommand {
 
 const _: () = assert!(core::mem::size_of::<StorageCommand>() <= 128);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShutdownMode {
+    DeepSleep,
+    PowerOff,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum PowerCommand {
     SetOtg(bool),
+    #[cfg(feature = "has-battery-gauge")]
+    EnterShipMode,
 }
 
 #[derive(Clone, Debug)]
@@ -847,7 +855,9 @@ pub static NFC_SLEEP_DONE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 pub static SLEEP_QUIESCE_SEQ: AtomicU32 = AtomicU32::new(1);
 pub static EXT_SLEEP_DONE: AtomicU32 = AtomicU32::new(0);
 pub static STORAGE_SLEEP_DONE: AtomicU32 = AtomicU32::new(0);
-pub static SLEEP_READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+pub static SLEEP_READY: Signal<CriticalSectionRawMutex, ShutdownMode> = Signal::new();
+#[cfg(feature = "has-battery-gauge")]
+pub static POWER_OFF_DONE: Signal<CriticalSectionRawMutex, bool> = Signal::new();
 
 pub static UI_FIRST_FRAME_USB: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 pub static UI_FIRST_FRAME_EXT: Signal<CriticalSectionRawMutex, ()> = Signal::new();

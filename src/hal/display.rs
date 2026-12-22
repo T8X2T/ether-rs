@@ -50,6 +50,8 @@ impl ScreenRotation {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisplayBrightness {
+    Pct5,
+    Pct10,
     Pct20,
     Pct40,
     Pct60,
@@ -60,6 +62,8 @@ pub enum DisplayBrightness {
 impl DisplayBrightness {
     pub const fn pct(self) -> u8 {
         match self {
+            Self::Pct5 => 5,
+            Self::Pct10 => 10,
             Self::Pct20 => 20,
             Self::Pct40 => 40,
             Self::Pct60 => 60,
@@ -70,6 +74,8 @@ impl DisplayBrightness {
 
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Pct5 => "5%",
+            Self::Pct10 => "10%",
             Self::Pct20 => "20%",
             Self::Pct40 => "40%",
             Self::Pct60 => "60%",
@@ -80,16 +86,20 @@ impl DisplayBrightness {
 
     pub const fn next(self) -> Self {
         match self {
+            Self::Pct5 => Self::Pct10,
+            Self::Pct10 => Self::Pct20,
             Self::Pct20 => Self::Pct40,
             Self::Pct40 => Self::Pct60,
             Self::Pct60 => Self::Pct80,
             Self::Pct80 => Self::Pct100,
-            Self::Pct100 => Self::Pct20,
+            Self::Pct100 => Self::Pct5,
         }
     }
 
     pub const fn from_pct(pct: u8) -> Option<Self> {
         match pct {
+            5 => Some(Self::Pct5),
+            10 => Some(Self::Pct10),
             20 => Some(Self::Pct20),
             40 => Some(Self::Pct40),
             60 => Some(Self::Pct60),
@@ -101,7 +111,9 @@ impl DisplayBrightness {
 
     pub const fn gamma_duty_8bit(self) -> u32 {
         match self {
-            Self::Pct20 => 40,
+            Self::Pct5 => 8,
+            Self::Pct10 => 18,
+            Self::Pct20 => 34,
             Self::Pct40 => 72,
             Self::Pct60 => 118,
             Self::Pct80 => 178,
@@ -412,5 +424,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn display_brightness_steps_gamma_and_roundtrip() {
+        let steps = [
+            DisplayBrightness::Pct5,
+            DisplayBrightness::Pct10,
+            DisplayBrightness::Pct20,
+            DisplayBrightness::Pct40,
+            DisplayBrightness::Pct60,
+            DisplayBrightness::Pct80,
+            DisplayBrightness::Pct100,
+        ];
+        let mut cur = steps[0];
+        let mut prev_duty = 0u32;
+        for &expected in &steps {
+            assert_eq!(cur, expected);
+            assert_eq!(DisplayBrightness::from_pct(cur.pct()), Some(cur));
+            let duty = cur.gamma_duty_8bit();
+            assert!(duty > prev_duty && duty <= 255);
+            prev_duty = duty;
+            cur = cur.next();
+        }
+        assert_eq!(cur, steps[0]);
+        assert_eq!(DisplayBrightness::from_pct(0), None);
+        assert_eq!(DisplayBrightness::from_pct(99), None);
     }
 }

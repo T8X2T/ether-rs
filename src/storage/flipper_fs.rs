@@ -3121,6 +3121,22 @@ mod tests {
         cfg.ir_pin_mode = IrPinMode::Grove4443;
         assert_eq!(parse_config_text(format_config_text(&cfg).as_str()), cfg);
 
+        // New finer low-light brightness steps round-trip cleanly alongside legacy percentages
+        for b in [
+            DisplayBrightness::Pct5,
+            DisplayBrightness::Pct10,
+            DisplayBrightness::Pct20,
+            DisplayBrightness::Pct40,
+            DisplayBrightness::Pct60,
+            DisplayBrightness::Pct80,
+            DisplayBrightness::Pct100,
+        ] {
+            let mut c = DeviceConfig::default();
+            c.display_brightness = b;
+            let txt = format_config_text(&c);
+            assert_eq!(parse_config_text(txt.as_str()).display_brightness, b);
+        }
+
         // Partial/corrupt file falls back cleanly to defaults for invalid fields
         let corrupt = "# comment\ndisplay_brightness=99\nled_color=Purple\nrf_freq_x100=12345\nwifi_hop_all=true\nrotation=90\nvolume=250\nscreen_timeout_s=999\n";
         let parsed = parse_config_text(corrupt);
