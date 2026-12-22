@@ -384,6 +384,75 @@ impl DashboardState {
     }
 
     #[cfg(target_arch = "xtensa")]
+    #[inline(never)]
+    pub(super) fn draw_ble_tracker_radar(
+        &self,
+        display: &mut impl DisplayPort,
+        layout: &Layout,
+        p: &DrawPalette,
+    ) {
+        use crate::modules::ble::advert::{classify_ble_tracker, tracker_proximity_pct};
+        let (pri, warn, dim, text_pri, text_sec, text_warn) =
+            (p.pri, p.warn, p.dim, p.text_pri, p.text_sec, p.text_warn);
+        let devs = self.ble_devices.as_slice();
+        let mut count = 0usize;
+        for d in devs {
+            if classify_ble_tracker(d).is_some() {
+                count += 1;
+            }
+        }
+        let mut hdr: String<40> = String::new();
+        let _ = write!(hdr, "Trackers: {} (BLE: {})", count, devs.len());
+        let _ = Text::new(&hdr, layout.point(10, 36), text_pri).draw(display);
+
+        if count == 0 {
+            let _ = Text::new(
+                "Scanning AirTag/SmartTag/Tile...",
+                layout.point(10, 68),
+                text_sec,
+            )
+            .draw(display);
+            let _ = Text::new("[BACK: Stop Radar]", layout.point(10, 140), text_sec).draw(display);
+            return;
+        }
+
+        let mut shown = 0usize;
+        for dev in devs {
+            let Some(kind) = classify_ble_tracker(dev) else {
+                continue;
+            };
+            if shown >= 4 {
+                break;
+            }
+            let y = 56 + (shown as i32 * 26);
+            let pct = tracker_proximity_pct(dev.rssi);
+            let mut line: String<40> = String::new();
+            let _ = write!(
+                line,
+                "{:<8} {:02X}:{:02X}:{:02X} {:>4}dBm",
+                kind.label(),
+                dev.mac[3],
+                dev.mac[4],
+                dev.mac[5],
+                dev.rssi
+            );
+            let st = if pct >= 70 { text_warn } else { text_sec };
+            let _ = Text::new(&line, layout.point(10, y), st).draw(display);
+
+            // Proximity radar bar
+            let bar_w = layout.panel_width(10, 10);
+            let fill_w = ((bar_w * pct as u32) / 100).max(2);
+            let _ = Rectangle::new(layout.point(10, y + 5), layout.size(bar_w, 6))
+                .into_styled(PrimitiveStyle::with_stroke(dim, 1))
+                .draw(display);
+            let _ = Rectangle::new(layout.point(10, y + 5), layout.size(fill_w, 6))
+                .into_styled(PrimitiveStyle::with_fill(if pct >= 70 { warn } else { pri }))
+                .draw(display);
+            shown += 1;
+        }
+    }
+
+    #[cfg(target_arch = "xtensa")]
     pub(super) fn draw_ble_detail(
         &self,
         display: &mut impl DisplayPort,

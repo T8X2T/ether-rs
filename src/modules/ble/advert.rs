@@ -5,6 +5,7 @@ pub const MAX_BLE_ADV_LEN: usize = 31;
 pub const AD_TYPE_FLAGS: u8 = 0x01;
 pub const AD_TYPE_INCOMPLETE_UUID16: u8 = 0x02;
 pub const AD_TYPE_COMPLETE_UUID16: u8 = 0x03;
+pub const AD_TYPE_SERVICE_DATA_UUID16: u8 = 0x16;
 pub const AD_TYPE_SHORT_NAME: u8 = 0x08;
 pub const AD_TYPE_COMPLETE_NAME: u8 = 0x09;
 pub const AD_TYPE_TX_POWER: u8 = 0x0A;
@@ -277,7 +278,11 @@ pub fn parse_ble_adv(
             AD_TYPE_TX_POWER if !value.is_empty() => {
                 rec.tx_power = Some(value[0] as i8);
             }
-            AD_TYPE_INCOMPLETE_UUID16 | AD_TYPE_COMPLETE_UUID16 if value.len() >= 2 => {
+            AD_TYPE_INCOMPLETE_UUID16
+            | AD_TYPE_COMPLETE_UUID16
+            | AD_TYPE_SERVICE_DATA_UUID16
+                if value.len() >= 2 =>
+            {
                 rec.service_uuid16 = Some(u16::from_le_bytes([value[0], value[1]]));
             }
             AD_TYPE_MANUFACTURER_DATA if value.len() >= 2 => {
@@ -291,6 +296,44 @@ pub fn parse_ble_adv(
     }
 
     Ok(rec)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BleTrackerKind {
+    AirTag,
+    SmartTag,
+    Tile,
+}
+
+impl BleTrackerKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AirTag => "AirTag",
+            Self::SmartTag => "SmartTag",
+            Self::Tile => "Tile",
+        }
+    }
+}
+
+/// Classifies a passive BLE advertisement as a known personal tracker:
+/// - Apple AirTag / FindMy: Manufacturer ID `0x004C`, Offline Finding payload type `0x12`
+/// - Samsung SmartTag: Service UUID `0xFD5A`
+/// - Tile: Service UUID `0xFEED`
+pub fn classify_ble_tracker(rec: &BleScanRecord) -> Option<BleTrackerKind> {
+    if rec.manufacturer_id == Some(0x004C) && rec.manufacturer_data.first() == Some(&0x12) {
+        return Some(BleTrackerKind::AirTag);
+    }
+    match rec.service_uuid16 {
+        Some(0xFD5A) => Some(BleTrackerKind::SmartTag),
+        Some(0xFEED) => Some(BleTrackerKind::Tile),
+        _ => None,
+    }
+}
+
+/// Maps BLE RSSI (`-95..-35 dBm`) to a `0..=100` proximity percentage for radar bars.
+pub fn tracker_proximity_pct(rssi: i8) -> u8 {
+    let clamped = (rssi as i16).clamp(-95, -35);
+    (((clamped + 95) * 100) / 60) as u8
 }
 
 pub struct BleScanTable<const N: usize> {
@@ -729,5 +772,44 @@ mod tests {
         assert_eq!(buds.len(), 31);
         assert_eq!(buds.as_slice()[0..4], [27, 0xFF, 0x75, 0x00]);
         assert_eq!(buds.as_slice()[28..31], [0x10, 0xFF, 0x75]);
+    }
+
+    #[test]
+    fn ble_tracker_detector_classifies_airtag_smarttag_tile_and_ignores_others() {
+        // Apple AirTag / FindMy: Manufacturer ID 0x004C + payload type 0x12
+        let airtag_raw = [0x06, 0xFF, 0x4C, 0x00, 0x12, 0x19, 0x10];
+        let airtag = parse_ble_adv([0xAA, 0xBB, 0xCC, 0x11, 0x22, 0x33], 1, -52, &airtag_raw)
+            .expect("airtag adv");
+        assert_eq!(classify_ble_tracker(&airtag), Some(BleTrackerKind::AirTag));
+        assert_eq!(BleTrackerKind::AirTag.label(), "AirTag");
+
+        // Samsung SmartTag: Service Data UUID16 0xFD5A
+        let smarttag_raw = [0x05, 0x16, 0x5A, 0xFD, 0x01, 0x02];
+        let smarttag = parse_ble_adv([0x11, 0x22, 0x33, 0x44, 0x55, 0x66], 0, -68, &smarttag_raw)
+            .expect("smarttag adv");
+        assert_eq!(
+            classify_ble_tracker(&smarttag),
+            Some(BleTrackerKind::SmartTag)
+        );
+        assert_eq!(BleTrackerKind::SmartTag.label(), "SmartTag");
+
+        // Tile: Complete 16-bit Service UUID 0xFEED
+        let tile_raw = [0x03, 0x03, 0xED, 0xFE];
+        let tile =
+            parse_ble_adv([0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01], 1, -80, &tile_raw).expect("tile");
+        assert_eq!(classify_ble_tracker(&tile), Some(BleTrackerKind::Tile));
+        assert_eq!(BleTrackerKind::Tile.label(), "Tile");
+
+        // Non-tracker Apple Continuity (type 0x07 AirPods, not 0x12)
+        let other_raw = [0x05, 0xFF, 0x4C, 0x00, 0x07, 0x19];
+        let other = parse_ble_adv([0x01, 0x02, 0x03, 0x04, 0x05, 0x06], 0, -60, &other_raw)
+            .expect("other");
+        assert_eq!(classify_ble_tracker(&other), None);
+
+        // Proximity percentage mapping
+        assert_eq!(tracker_proximity_pct(-95), 0);
+        assert_eq!(tracker_proximity_pct(-65), 50);
+        assert_eq!(tracker_proximity_pct(-35), 100);
+        assert_eq!(tracker_proximity_pct(-20), 100);
     }
 }

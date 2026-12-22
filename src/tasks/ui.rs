@@ -1251,7 +1251,7 @@ async fn handle_input_event(
                                     });
                                 }
                             }
-                            MenuAction::BleScan => {
+                            MenuAction::BleScan | MenuAction::BleTrackerDetector => {
                                 let _ = RF_COMMANDS.try_send(RfCommand::StopRx);
                                 let _ = IR_COMMANDS.try_send(IrCommand::StopRx);
                                 let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
@@ -1634,7 +1634,7 @@ async fn handle_input_event(
                         let _ = NFC_COMMANDS.try_send(NfcCommand::StopPoll);
                     }
                 }
-                ActiveView::BleLive { .. } => {
+                ActiveView::BleLive { .. } | ActiveView::BleTrackerRadar => {
                     let _ = BLE_COMMANDS.try_send(BleCommand::Stop);
                 }
                 ActiveView::UsbDucky => {
@@ -2083,7 +2083,9 @@ async fn handle_app_event(
             dash.ble_devices.sort_by_rssi();
             if matches!(
                 dash.active_view,
-                ActiveView::BleLive { advert_mode: false } | ActiveView::BleDetail
+                ActiveView::BleLive { advert_mode: false }
+                    | ActiveView::BleDetail
+                    | ActiveView::BleTrackerRadar
             ) {
                 dash.dirty_body = true;
             }

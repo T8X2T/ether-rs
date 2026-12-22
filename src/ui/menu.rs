@@ -71,6 +71,7 @@ pub enum MenuAction {
     #[allow(dead_code)]
     WifiDeauthSelected,
     BleScan,
+    BleTrackerDetector,
     BleAdvertIBeacon,
     BleAdvertSwiftPair,
     BleAdvertApple,
@@ -236,7 +237,8 @@ pub fn build_menu(id: MenuId) -> OptionList<16> {
                 .push("Advert: SwiftPair", MenuAction::BleAdvertSwiftPair)
                 .push("Advert: Apple", MenuAction::BleAdvertApple)
                 .push("Advert: FastPair", MenuAction::BleAdvertFastPair)
-                .push("Advert: Samsung", MenuAction::BleAdvertSamsung);
+                .push("Advert: Samsung", MenuAction::BleAdvertSamsung)
+                .push("Tracker Detector", MenuAction::BleTrackerDetector);
         }
         MenuId::UsbHid => {
             #[cfg(feature = "has-usb")]
@@ -503,13 +505,14 @@ mod tests {
         assert_eq!(wifi.as_slice()[10].action, MenuAction::WifiStaConnect);
 
         let ble = build_menu(MenuId::Ble);
-        assert_eq!(ble.as_slice().len(), 6);
+        assert_eq!(ble.as_slice().len(), 7);
         assert_eq!(ble.as_slice()[0].action, MenuAction::BleScan);
         assert_eq!(ble.as_slice()[1].action, MenuAction::BleAdvertIBeacon);
         assert_eq!(ble.as_slice()[2].action, MenuAction::BleAdvertSwiftPair);
         assert_eq!(ble.as_slice()[3].action, MenuAction::BleAdvertApple);
         assert_eq!(ble.as_slice()[4].action, MenuAction::BleAdvertFastPair);
         assert_eq!(ble.as_slice()[5].action, MenuAction::BleAdvertSamsung);
+        assert_eq!(ble.as_slice()[6].action, MenuAction::BleTrackerDetector);
 
         let usb = build_menu(MenuId::UsbHid);
         assert_eq!(usb.as_slice().len(), 5);
