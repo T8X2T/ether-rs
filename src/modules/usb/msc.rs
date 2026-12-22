@@ -36,7 +36,7 @@ pub const SCSI_SYNCHRONIZE_CACHE_10: u8 = 0x35;
 pub const SCSI_MODE_SENSE_10: u8 = 0x5A;
 
 pub const SECTOR_SIZE: u32 = 512;
-pub const MSC_BATCH_BLOCKS: usize = 16; // 8 KiB per CMD18/CMD25 batch (static in Dedicated MSC)
+pub const MSC_BATCH_BLOCKS: usize = 128; // 64 KiB per CMD18/CMD25 batch (heap-allocated in Dedicated MSC)
 
 /// Returns `true` when a BOT Data-In transfer needs a 0-byte ZLP before the 13-byte CSW so the
 /// host terminates its Bulk IN URB cleanly instead of consuming the CSW as Data-In payload.
@@ -1037,12 +1037,12 @@ mod xtensa_impl {
         }
 
         /// Runs the Bulk-Only Transport SCSI command loop directly against `EspSdCard`
-        /// using an externally staged static 8 KiB batch buffer (zero stack bloat, zero `block_on`).
+        /// using a caller-provided batch buffer (up to 64 KiB in Dedicated MSC; zero `.bss` cost).
         #[cfg(feature = "has-sd")]
         pub async fn run_direct(
             &mut self,
             sd: &mut EspSdCard,
-            batch_buf: &mut [[u8; 512]; MSC_BATCH_BLOCKS],
+            batch_buf: &mut [[u8; 512]],
         ) -> ! {
             let mut backend = DirectSdBackend { sd };
             let mut io = EmbassyBulkIo::<D> {
@@ -1322,7 +1322,7 @@ mod tests {
         engine.set_initial_blocks(32);
         let mut backend = MockBackend::new(32);
         let mut io = MockBulkIo::new();
-        let mut batch = [[0u8; 512]; MSC_BATCH_BLOCKS];
+        let mut batch = [[0u8; 512]; 16];
 
         // Multi-batch READ_10: 20 sectors starting at LBA 2 -> batches of 16 + 4, NO ZLP!
         let mut cdb = [0u8; 10];
@@ -1479,5 +1479,59 @@ mod tests {
         io.push_cbw(make_cbw(10, 0, 0x00, 0, &[SCSI_TEST_UNIT_READY; 6]));
         block_on_host(engine.process_one(&mut io, &mut backend, &mut batch));
         assert_eq!(parse_csw(&io.take_in()), (10, 0, CSW_STATUS_PASSED));
+    }
+
+    #[test]
+    fn scsi_read10_write10_64k_batch_and_partial_lengths() {
+        assert_eq!(MSC_BATCH_BLOCKS, 128);
+        let mut engine = MscEngine::new();
+        engine.set_initial_blocks(512);
+        let mut backend = MockBackend::new(512);
+        let mut io = MockBulkIo::new();
+        let mut batch = vec![[0u8; 512]; MSC_BATCH_BLOCKS];
+
+        // 200-sector READ_10 starting at LBA 10 -> 128 (64 KiB) + 72 partial tail
+        let mut cdb = [0u8; 10];
+        cdb[0] = SCSI_READ_10;
+        cdb[2..6].copy_from_slice(&10u32.to_be_bytes());
+        cdb[7..9].copy_from_slice(&200u16.to_be_bytes());
+        io.push_cbw(make_cbw(41, 200 * 512, 0x80, 0, &cdb));
+        block_on_host(engine.process_one(&mut io, &mut backend, &mut batch));
+        let resp = io.take_in();
+        assert_eq!(resp.len(), 200 * 512 + CSW_LEN);
+        assert_eq!(io.zlp_count, 0);
+        assert_eq!(backend.read_calls, vec![(10, 128), (138, 72)]);
+        for i in 0..200 {
+            assert!(resp[i * 512..(i + 1) * 512].iter().all(|&b| b == ((10 + i) as u8)));
+        }
+        assert_eq!(parse_csw(&resp[200 * 512..]), (41, 0, CSW_STATUS_PASSED));
+
+        // 129-sector WRITE_10 starting at LBA 3 -> 128 (64 KiB) + 1 unaligned tail
+        cdb[0] = SCSI_WRITE_10;
+        cdb[2..6].copy_from_slice(&3u32.to_be_bytes());
+        cdb[7..9].copy_from_slice(&129u16.to_be_bytes());
+        io.push_cbw(make_cbw(42, 129 * 512, 0x00, 0, &cdb));
+        for i in 0..129 {
+            io.out_data.extend(core::iter::repeat_n((0xA0u8).wrapping_add(i as u8), 512));
+        }
+        block_on_host(engine.process_one(&mut io, &mut backend, &mut batch));
+        assert_eq!(parse_csw(&io.take_in()), (42, 0, CSW_STATUS_PASSED));
+        assert_eq!(backend.write_calls, vec![(3, 128), (131, 1)]);
+        for i in 0..129 {
+            let expected = (0xA0u8).wrapping_add(i as u8);
+            assert!(backend.sectors[3 + i].iter().all(|&b| b == expected));
+        }
+
+        // Exact 128-sector (64 KiB) boundary READ_10 -> single CMD18 batch
+        backend.read_calls.clear();
+        cdb[0] = SCSI_READ_10;
+        cdb[2..6].copy_from_slice(&0u32.to_be_bytes());
+        cdb[7..9].copy_from_slice(&128u16.to_be_bytes());
+        io.push_cbw(make_cbw(43, 128 * 512, 0x80, 0, &cdb));
+        block_on_host(engine.process_one(&mut io, &mut backend, &mut batch));
+        let exact = io.take_in();
+        assert_eq!(exact.len(), 128 * 512 + CSW_LEN);
+        assert_eq!(backend.read_calls, vec![(0, 128)]);
+        assert_eq!(parse_csw(&exact[128 * 512..]), (43, 0, CSW_STATUS_PASSED));
     }
 }

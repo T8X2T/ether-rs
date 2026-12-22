@@ -60,15 +60,37 @@ use esp_hal::otg_fs::asynch::Driver as OtgDriver;
 #[cfg(feature = "has-sd")]
 use heapless::String;
 use heapless::Vec;
-#[cfg(feature = "has-sd")]
-use static_cell::StaticCell;
 
 /// Initial high-speed SD SPI clock for Boot-Time USB Storage Mode (adaptive ladder: 24 -> 20 -> 16 MHz).
 #[cfg(feature = "has-sd")]
 pub const DEDICATED_MSC_SD_KHZ: u32 = crate::sys::bus_logic::SD_DATA_FREQ_LADDER_KHZ[0];
 
+/// Allocates the Dedicated USB MSC sector batch buffer dynamically in internal DRAM (64 KiB =
+/// 128 sectors, with graceful 32/8/0.5 KiB fallback) so Main Menu mode pays 0 B of `.bss`.
 #[cfg(feature = "has-sd")]
-static MSC_BATCH_BUF: StaticCell<[[u8; 512]; MSC_BATCH_BLOCKS]> = StaticCell::new();
+fn alloc_msc_batch_buf() -> Option<alloc::boxed::Box<[[u8; 512]]>> {
+    for &blocks in &[MSC_BATCH_BLOCKS, 64, 16, 1] {
+        let Ok(layout) = core::alloc::Layout::array::<[u8; 512]>(blocks) else {
+            continue;
+        };
+        // SAFETY: `blocks >= 1`, `layout` matches `[[u8; 512]; blocks]`, all bytes are zeroed
+        // before returning, and `esp_alloc::HEAP` is the global allocator so `Box::drop` frees it.
+        unsafe {
+            let mut raw = esp_alloc::HEAP
+                .alloc_caps(esp_alloc::MemoryCapability::Internal.into(), layout);
+            if raw.is_null() {
+                raw = alloc::alloc::alloc(layout);
+            }
+            if !raw.is_null() {
+                core::ptr::write_bytes(raw, 0, layout.size());
+                let slice_ptr =
+                    core::ptr::slice_from_raw_parts_mut(raw.cast::<[u8; 512]>(), blocks);
+                return Some(alloc::boxed::Box::from_raw(slice_ptr));
+            }
+        }
+    }
+    None
+}
 
 #[cfg(feature = "has-sd")]
 async fn draw_usb_storage_screen(
@@ -207,7 +229,12 @@ pub async fn dedicated_usb_storage_task(
     // compensation: if a high-speed candidate fails init or 1s/32 KiB read verification, step down.
     let mut candidate_khz = DEDICATED_MSC_SD_KHZ;
     let mut sd = EspSdCard::new(sd_dev, candidate_khz);
-    let batch_buf = crate::sys::staging::init_zeroed_blocks(&MSC_BATCH_BUF);
+    let mut heap_batch_buf = alloc_msc_batch_buf();
+    let mut fallback_sector = [[0u8; 512]; 1];
+    let batch_buf: &mut [[u8; 512]] = match heap_batch_buf.as_deref_mut() {
+        Some(buf) => buf,
+        None => &mut fallback_sector,
+    };
 
     // One-time Pre-USB SD self-test (1-sector CMD17 latency + 64 sequential sectors = 32 KiB + MBR 0x55AA)
     let mut selftest_line: String<48> = String::new();
@@ -244,7 +271,7 @@ pub async fn dedicated_usb_storage_task(
                     let mut lba = 0u32;
                     let mut read_err = None;
                     while lba < test_sectors {
-                        let chunk = ((test_sectors - lba) as usize).min(MSC_BATCH_BLOCKS);
+                        let chunk = ((test_sectors - lba) as usize).min(batch_buf.len());
                         if let Err(e) = sd.read_blocks(lba, &mut batch_buf[..chunk]).await {
                             read_err = Some(e);
                             break;
@@ -338,9 +365,10 @@ pub async fn dedicated_usb_storage_task(
         skip_once
     );
     esp_println::println!(
-        "[msc-boot] sd_ok={} sd_khz={} blocks={} 1s_us={} 32k_ms={} mbr={} dirty={} err={}",
+        "[msc-boot] sd_ok={} sd_khz={} batch_kb={} blocks={} 1s_us={} 32k_ms={} mbr={} dirty={} err={}",
         sd_ok,
         sd.data_khz(),
+        (batch_buf.len() * 512) / 1024,
         initial_blocks,
         one_sec_us,
         elapsed_ms,

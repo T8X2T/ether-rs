@@ -235,6 +235,23 @@ async fn main(spawner: Spawner) {
     #[cfg(feature = "has-power-hold")]
     keep_power.latch_on();
 
+    // 71 KiB in reclaimed .dram2_uninit (dram2_seg is 73,744 B) + 40 KiB in primary dram_seg =
+    // 111 KiB internal DRAM heap (registered first so esp-wifi / DMA / Dedicated MSC stay in
+    // internal RAM), followed by external OPI PSRAM. Initialized before the Dedicated USB MSC
+    // branch so Dedicated MSC can dynamically allocate 64 KiB batch buffers with 0 B `.bss` cost.
+    esp_alloc::heap_allocator!(#[unsafe(link_section = ".dram2_uninit")] size: 71 * 1024);
+    esp_alloc::heap_allocator!(size: 40 * 1024);
+    let (_, psram_bytes) = esp_hal::psram::psram_raw_parts(&psram);
+    if psram_bytes > 0 {
+        esp_alloc::psram_allocator!(psram, esp_hal::psram);
+    }
+    let int_free_boot = esp_alloc::HEAP.free_caps(esp_alloc::MemoryCapability::Internal.into());
+    println!(
+        "[boot] Heap: internal_free={} KiB, PSRAM={} KiB",
+        int_free_boot / 1024,
+        psram_bytes / 1024
+    );
+
     let usb_cfg = crate::sys::usb_config::load_from_flash();
     let reset_reason = esp_hal::system::reset_reason();
     let (skip_reg, skip_msc) = crate::sys::usb_config::take_skip_msc_once_with_raw();
@@ -272,22 +289,6 @@ async fn main(spawner: Spawner) {
     wdt0.enable();
     #[cfg(feature = "has-battery-gauge")]
     wdt0.feed();
-
-    // 71 KiB in reclaimed .dram2_uninit (dram2_seg is 73,744 B) + 40 KiB in primary dram_seg =
-    // 111 KiB internal DRAM heap (registered first so esp-wifi / DMA stay in internal RAM),
-    // followed by external OPI PSRAM.
-    esp_alloc::heap_allocator!(#[unsafe(link_section = ".dram2_uninit")] size: 71 * 1024);
-    esp_alloc::heap_allocator!(size: 40 * 1024);
-    let (_, psram_bytes) = esp_hal::psram::psram_raw_parts(&psram);
-    if psram_bytes > 0 {
-        esp_alloc::psram_allocator!(psram, esp_hal::psram);
-    }
-    let int_free_boot = esp_alloc::HEAP.free_caps(esp_alloc::MemoryCapability::Internal.into());
-    println!(
-        "[boot] Heap: internal_free={} KiB, PSRAM={} KiB",
-        int_free_boot / 1024,
-        psram_bytes / 1024
-    );
 
     #[cfg(any(feature = "has-wifi", feature = "has-ble"))]
     let timg1 = TimerGroup::new(timg1);
