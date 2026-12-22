@@ -174,6 +174,10 @@ impl DashboardState {
         match entry.action {
             MenuAction::OpenSubmenu(sub) => {
                 self.nav.enter_submenu(sub);
+                if sub == MenuId::QuickLaunch {
+                    self.nav.list = crate::ui::menu::build_quick_launch_menu(&self.favorites);
+                    self.nav.selected = 0;
+                }
                 self.active_view = ActiveView::Menu;
                 self.active_title = self.nav.list.title;
                 self.dirty_status = true;

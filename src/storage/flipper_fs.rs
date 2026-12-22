@@ -1321,6 +1321,71 @@ pub struct WifiStaProfile {
     pub pass: String<64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FavoriteTool {
+    TvBGone,
+    FreqAnalyzer,
+    WifiScan,
+    NfcRead,
+    PowerDiag,
+    BleRadar,
+    PowerOff,
+}
+
+impl FavoriteTool {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::TvBGone => "TV-B-Gone",
+            Self::FreqAnalyzer => "Freq Analyzer",
+            Self::WifiScan => "Wi-Fi Scan",
+            Self::NfcRead => "NFC Read",
+            Self::PowerDiag => "Power Diagnostics",
+            Self::BleRadar => "Tracker Radar",
+            Self::PowerOff => "Power Off",
+        }
+    }
+
+    pub const fn cfg_key(self) -> &'static str {
+        match self {
+            Self::TvBGone => "tvbgone",
+            Self::FreqAnalyzer => "freq_analyzer",
+            Self::WifiScan => "wifi_scan",
+            Self::NfcRead => "nfc_read",
+            Self::PowerDiag => "power_diag",
+            Self::BleRadar => "ble_radar",
+            Self::PowerOff => "power_off",
+        }
+    }
+
+    pub fn from_cfg_key(s: &str) -> Option<Self> {
+        if s.eq_ignore_ascii_case("tvbgone") {
+            Some(Self::TvBGone)
+        } else if s.eq_ignore_ascii_case("freq_analyzer") {
+            Some(Self::FreqAnalyzer)
+        } else if s.eq_ignore_ascii_case("wifi_scan") {
+            Some(Self::WifiScan)
+        } else if s.eq_ignore_ascii_case("nfc_read") {
+            Some(Self::NfcRead)
+        } else if s.eq_ignore_ascii_case("power_diag") {
+            Some(Self::PowerDiag)
+        } else if s.eq_ignore_ascii_case("ble_radar") {
+            Some(Self::BleRadar)
+        } else if s.eq_ignore_ascii_case("power_off") {
+            Some(Self::PowerOff)
+        } else {
+            None
+        }
+    }
+}
+
+pub const DEFAULT_FAVORITES: [FavoriteTool; 5] = [
+    FavoriteTool::TvBGone,
+    FavoriteTool::FreqAnalyzer,
+    FavoriteTool::WifiScan,
+    FavoriteTool::NfcRead,
+    FavoriteTool::PowerDiag,
+];
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceConfig {
     pub display_brightness: DisplayBrightness,
@@ -1339,6 +1404,7 @@ pub struct DeviceConfig {
     pub rotation: ScreenRotation,
     pub screen_timeout_s: ScreenTimeout,
     pub ir_pin_mode: IrPinMode,
+    pub favorites: [FavoriteTool; 5],
 }
 
 impl Default for DeviceConfig {
@@ -1359,6 +1425,7 @@ impl Default for DeviceConfig {
             rotation: ScreenRotation::Deg0,
             screen_timeout_s: ScreenTimeout::Sec60,
             ir_pin_mode: IrPinMode::Onboard,
+            favorites: DEFAULT_FAVORITES,
         }
     }
 }
@@ -1412,6 +1479,15 @@ pub fn format_config_text(cfg: &DeviceConfig) -> String<768> {
     let _ = writeln!(out, "rotation={}", cfg.rotation.degrees());
     let _ = writeln!(out, "screen_timeout_s={}", cfg.screen_timeout_s.secs());
     let _ = writeln!(out, "ir_pin_mode={}", cfg.ir_pin_mode.label());
+    let _ = writeln!(
+        out,
+        "favorites={},{},{},{},{}",
+        cfg.favorites[0].cfg_key(),
+        cfg.favorites[1].cfg_key(),
+        cfg.favorites[2].cfg_key(),
+        cfg.favorites[3].cfg_key(),
+        cfg.favorites[4].cfg_key()
+    );
     out
 }
 
@@ -1504,6 +1580,13 @@ pub fn parse_config_text(text: &str) -> DeviceConfig {
             "ir_pin_mode" => {
                 if let Some(pm) = IrPinMode::from_label(val) {
                     cfg.ir_pin_mode = pm;
+                }
+            }
+            "favorites" => {
+                for (i, tok) in val.split(',').take(5).enumerate() {
+                    if let Some(tool) = FavoriteTool::from_cfg_key(tok.trim()) {
+                        cfg.favorites[i] = tool;
+                    }
                 }
             }
             _ => {}
@@ -3310,6 +3393,7 @@ mod tests {
             rotation: ScreenRotation::Deg180,
             screen_timeout_s: ScreenTimeout::Sec30,
             ir_pin_mode: IrPinMode::Grove4344,
+            favorites: DEFAULT_FAVORITES,
         };
         let text = format_config_text(&cfg);
         assert_eq!(parse_config_text(text.as_str()), cfg);
@@ -3466,6 +3550,33 @@ ZZZZZZZZZZZZ
         assert_eq!(fkeys[1], [0xD3, 0xF7, 0xD3, 0xF7, 0xD3, 0xF7]);
         assert_eq!(fkeys[2], [0x01, 0x02, 0x03, 0x04, 0x05, 0x06]);
         assert_eq!(parse_mifare_key_line("not-a-key"), None);
+
+        // Favorites config roundtrip & backward-compatible defaults
+        let mut fcfg = DeviceConfig::default();
+        assert_eq!(fcfg.favorites, DEFAULT_FAVORITES);
+        fcfg.favorites = [
+            FavoriteTool::BleRadar,
+            FavoriteTool::PowerOff,
+            FavoriteTool::TvBGone,
+            FavoriteTool::WifiScan,
+            FavoriteTool::NfcRead,
+        ];
+        let text = format_config_text(&fcfg);
+        assert!(text.contains("favorites=ble_radar,power_off,tvbgone,wifi_scan,nfc_read"));
+        let parsed_fcfg = parse_config_text(text.as_str());
+        assert_eq!(parsed_fcfg.favorites, fcfg.favorites);
+
+        // Old config without favorites= falls back cleanly to DEFAULT_FAVORITES
+        let legacy = parse_config_text("display_brightness=80\n");
+        assert_eq!(legacy.favorites, DEFAULT_FAVORITES);
+
+        // Partial/invalid entries preserve default for invalid slots
+        let partial = parse_config_text("favorites=power_off,bogus_tool,ble_radar\n");
+        assert_eq!(partial.favorites[0], FavoriteTool::PowerOff);
+        assert_eq!(partial.favorites[1], DEFAULT_FAVORITES[1]);
+        assert_eq!(partial.favorites[2], FavoriteTool::BleRadar);
+        assert_eq!(partial.favorites[3], DEFAULT_FAVORITES[3]);
+        assert_eq!(partial.favorites[4], DEFAULT_FAVORITES[4]);
 
         // Full 4K (256 blocks) serialize/parse roundtrip
         let mut uid: Vec<u8, 10> = Vec::new();
