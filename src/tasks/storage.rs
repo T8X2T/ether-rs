@@ -266,41 +266,48 @@ async fn sd_step<T>(
     res
 }
 
-/// Streams `/ether/nfc/KEYS.DIC` in bounded chunks, releasing SPI2 and yielding per chunk.
+/// Streams Flipper-compatible MIFARE Classic key dictionaries (`mf_classic_dict.nfc`,
+/// `mf_classic_dict.dic`, `KEYS.DIC`) from `/ether/nfc` in bounded chunks.
 async fn load_custom_mifare_keys_chunked(storage: &mut StorageManager, spi_bus: SdSpiBus) {
     let mut keys: Vec<[u8; 6], MAX_CUSTOM_MIFARE_KEYS> = Vec::new();
-    let mut offset: u32 = 0;
     let mut buf = [0u8; SD_CHUNK_BYTES];
     let mut line: String<64> = String::new();
 
-    loop {
+    for &filename in &crate::storage::flipper_fs::MIFARE_DICT_FILENAMES {
         if keys.len() >= MAX_CUSTOM_MIFARE_KEYS {
             break;
         }
-        let Ok((n, eof)) = sd_step(spi_bus, spi_bus.profile.data_khz, || {
-            storage.read_file_chunk_at_offset("/ether/nfc", "KEYS.DIC", offset, &mut buf)
-        })
-        .await
-        else {
-            break;
-        };
-        offset = offset.saturating_add(n as u32);
-        for &b in &buf[..n] {
+        let mut offset: u32 = 0;
+        line.clear();
+        loop {
             if keys.len() >= MAX_CUSTOM_MIFARE_KEYS {
                 break;
             }
-            if b == b'\n' {
-                parse_mifare_keys_dic(line.as_str(), &mut keys);
-                line.clear();
-            } else if b != b'\r' {
-                let _ = line.push(b as char);
+            let Ok((n, eof)) = sd_step(spi_bus, spi_bus.profile.data_khz, || {
+                storage.read_file_chunk_at_offset("/ether/nfc", filename, offset, &mut buf)
+            })
+            .await
+            else {
+                break;
+            };
+            offset = offset.saturating_add(n as u32);
+            for &b in &buf[..n] {
+                if keys.len() >= MAX_CUSTOM_MIFARE_KEYS {
+                    break;
+                }
+                if b == b'\n' {
+                    parse_mifare_keys_dic(line.as_str(), &mut keys);
+                    line.clear();
+                } else if b != b'\r' {
+                    let _ = line.push(b as char);
+                }
             }
-        }
-        if eof {
-            if !line.is_empty() && keys.len() < MAX_CUSTOM_MIFARE_KEYS {
-                parse_mifare_keys_dic(line.as_str(), &mut keys);
+            if eof {
+                if !line.is_empty() && keys.len() < MAX_CUSTOM_MIFARE_KEYS {
+                    parse_mifare_keys_dic(line.as_str(), &mut keys);
+                }
+                break;
             }
-            break;
         }
     }
 

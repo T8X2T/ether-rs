@@ -1514,27 +1514,35 @@ pub fn parse_config_text(text: &str) -> DeviceConfig {
 
 pub const MAX_CUSTOM_MIFARE_KEYS: usize = 64;
 
-/// Parses a Flipper/Bruce MIFARE key dictionary (`/ether/nfc/KEYS.DIC`):
-/// one 12-hex-char (6-byte) key per line, ignoring `#` comments and blank lines.
+/// Flipper-compatible MIFARE Classic key dictionary filenames checked in `/ether/nfc/`.
+pub const MIFARE_DICT_FILENAMES: [&str; 3] = [
+    "mf_classic_dict.nfc",
+    "mf_classic_dict.dic",
+    "KEYS.DIC",
+];
+
+/// Parses a single line from a Flipper `.nfc`/`.dic` MIFARE Classic key dictionary:
+/// strips `#` comments and whitespace, accepts 12 contiguous hex chars (6 bytes).
+pub fn parse_mifare_key_line(raw_line: &str) -> Option<[u8; 6]> {
+    let line = raw_line.split('#').next().unwrap_or("").trim();
+    if line.len() != 12 {
+        return None;
+    }
+    let mut key = [0u8; 6];
+    for (i, slot) in key.iter_mut().enumerate() {
+        let byte_str = line.get(i * 2..i * 2 + 2)?;
+        *slot = u8::from_str_radix(byte_str, 16).ok()?;
+    }
+    Some(key)
+}
+
+/// Parses a Flipper/Bruce MIFARE key dictionary (`mf_classic_dict.nfc` / `.dic` / `KEYS.DIC`):
+/// one 12-hex-char (6-byte) key per line, ignoring `#` comments and blank lines, deduplicating.
 pub fn parse_mifare_keys_dic(text: &str, out: &mut Vec<[u8; 6], MAX_CUSTOM_MIFARE_KEYS>) {
     for raw_line in text.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.len() != 12 {
-            continue;
-        }
-        let mut key = [0u8; 6];
-        let mut ok = true;
-        for (i, slot) in key.iter_mut().enumerate() {
-            if let Some(byte_str) = line.get(i * 2..i * 2 + 2)
-                && let Ok(v) = u8::from_str_radix(byte_str, 16)
-            {
-                *slot = v;
-            } else {
-                ok = false;
-                break;
-            }
-        }
-        if ok && !out.contains(&key) {
+        if let Some(key) = parse_mifare_key_line(raw_line)
+            && !out.contains(&key)
+        {
             let _ = out.push(key);
         }
     }
@@ -3436,6 +3444,28 @@ A0A1A2A3A4A5
         assert_eq!(keys[0], [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5]);
         assert_eq!(keys[1], [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
         assert_eq!(keys[2], [0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02]);
+
+        // Flipper mf_classic_dict.nfc / .dic format with comments, whitespace, invalid lines & dedup
+        assert_eq!(MIFARE_DICT_FILENAMES[0], "mf_classic_dict.nfc");
+        assert_eq!(MIFARE_DICT_FILENAMES[1], "mf_classic_dict.dic");
+        let flipper_dict = "\
+# Flipper Zero MIFARE Classic User Dictionary
+   \t
+a0a1a2a3a4a5   # lowercase MAD key
+A0A1A2A3A4A5   # duplicate uppercase
+D3F7D3F7D3F7
+ZZZZZZZZZZZZ
+123456
+00112233445566
+  010203040506  
+";
+        let mut fkeys: Vec<[u8; 6], MAX_CUSTOM_MIFARE_KEYS> = Vec::new();
+        parse_mifare_keys_dic(flipper_dict, &mut fkeys);
+        assert_eq!(fkeys.len(), 3);
+        assert_eq!(fkeys[0], [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5]);
+        assert_eq!(fkeys[1], [0xD3, 0xF7, 0xD3, 0xF7, 0xD3, 0xF7]);
+        assert_eq!(fkeys[2], [0x01, 0x02, 0x03, 0x04, 0x05, 0x06]);
+        assert_eq!(parse_mifare_key_line("not-a-key"), None);
 
         // Full 4K (256 blocks) serialize/parse roundtrip
         let mut uid: Vec<u8, 10> = Vec::new();
