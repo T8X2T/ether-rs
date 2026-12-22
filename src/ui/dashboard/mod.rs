@@ -412,6 +412,7 @@ pub struct DashboardState {
     pub analyzer_rssi: [i16; 7],
     pub analyzer_peak_idx: usize,
     pub analyzer_peak_dbm: i16,
+    pub analyzer_hold: crate::modules::rf::cc1101::AnalyzerPeakHold,
     pub waterfall_band_idx: u8,
     pub waterfall_cursor_bin: u8,
     pub waterfall_peak_bin: u8,
@@ -627,6 +628,7 @@ impl DashboardState {
             analyzer_rssi: [-120; 7],
             analyzer_peak_idx: 4,
             analyzer_peak_dbm: -120,
+            analyzer_hold: crate::modules::rf::cc1101::AnalyzerPeakHold::new(),
             waterfall_band_idx: 1, // 433.92 MHz default
             waterfall_cursor_bin: (WATERFALL_BINS / 2) as u8,
             waterfall_peak_bin: (WATERFALL_BINS / 2) as u8,

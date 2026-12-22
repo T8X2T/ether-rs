@@ -281,16 +281,39 @@ impl DashboardState {
         };
         let _ = write!(
             hdr,
-            "Peak: {}.{:02} MHz ({} dBm)",
+            "Live: {}.{:02}M ({}dBm)",
             mhz_int, mhz_frac, self.analyzer_peak_dbm
         );
-        let _ = Text::new(&hdr, layout.point(10, 36), peak_style).draw(display);
+        let _ = Text::new(&hdr, layout.point(10, 34), peak_style).draw(display);
+
+        let mut hold_line: String<44> = String::new();
+        if self.analyzer_hold.locked {
+            let hold_mhz = self.analyzer_hold.target_freq_mhz(self.analyzer_peak_idx);
+            let h_int = hold_mhz as u32;
+            let h_frac = ((hold_mhz - h_int as f64) * 100.0 + 0.5) as u32;
+            let _ = write!(
+                hold_line,
+                "Lock: {}.{:02}M ({}dBm) [OK]=Cap",
+                h_int, h_frac, self.analyzer_hold.hold_dbm
+            );
+            let _ = Text::new(&hold_line, layout.point(10, 48), text_warn).draw(display);
+        } else {
+            let _ = Text::new("Lock: scanning... [OK]=Capture", layout.point(10, 48), text_sec)
+                .draw(display);
+        }
 
         let peak_bar_idx = crate::modules::rf::cc1101::analyzer_bar_for_freq(peak_mhz);
+        let hold_bar_idx = if self.analyzer_hold.locked {
+            Some(crate::modules::rf::cc1101::analyzer_bar_for_freq(
+                self.analyzer_hold.target_freq_mhz(self.analyzer_peak_idx),
+            ))
+        } else {
+            None
+        };
         for (i, &rssi) in self.analyzer_rssi.iter().enumerate() {
             let x = 14 + (i as i32 * 42);
             let norm = (rssi.clamp(-120, -20) + 120) as i32;
-            let h = ((norm * 92) / 100).max(2);
+            let h = ((norm * 80) / 100).max(2);
             let color = if i == peak_bar_idx
                 && self.analyzer_peak_dbm
                     > crate::modules::rf::cc1101::PEAK_RSSI_THRESHOLD_DBM
@@ -302,6 +325,13 @@ impl DashboardState {
             let _ = Rectangle::new(layout.point(x, 142 - h), layout.size(26, h as u32))
                 .into_styled(PrimitiveStyle::with_fill(color))
                 .draw(display);
+            if hold_bar_idx == Some(i) {
+                let h_norm = (self.analyzer_hold.hold_dbm.clamp(-120, -20) + 120) as i32;
+                let hh = ((h_norm * 80) / 100).max(2);
+                let _ = Rectangle::new(layout.point(x - 1, 142 - hh), layout.size(28, 2))
+                    .into_styled(PrimitiveStyle::with_fill(warn))
+                    .draw(display);
+            }
             let _ = Text::new(LABELS[i], layout.point(x + 3, 156), text_sec).draw(display);
         }
     }

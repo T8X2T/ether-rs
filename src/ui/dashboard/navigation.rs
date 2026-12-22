@@ -192,6 +192,7 @@ impl DashboardState {
             MenuAction::SubGhzFreqAnalyzer => {
                 self.active_view = ActiveView::SubGhzAnalyzer;
                 self.active_title = "Freq Analyzer";
+                self.analyzer_hold.reset();
                 self.dirty_status = true;
                 self.dirty_body = true;
                 Some(entry.action)
