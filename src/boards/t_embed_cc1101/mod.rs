@@ -77,17 +77,12 @@ mod xtensa_impl {
         dma_buffers,
         gpio::{DriveMode, Flex, Input, InputConfig, Level, Output, OutputConfig, Pull},
         i2c::master::I2c,
-        ledc::{
-            LSGlobalClkSource, Ledc, LowSpeed,
-            channel::{self as ledc_channel, ChannelIFace as _},
-            timer::{self as ledc_timer, TimerIFace as _},
-        },
         peripherals::{
             BT, CPU_CTRL, DMA_CH0, DMA_CH1, GPIO0, GPIO1, GPIO2, GPIO3, GPIO4, GPIO5, GPIO6, GPIO7,
             GPIO8,
             GPIO9, GPIO10, GPIO11, GPIO12, GPIO13, GPIO14, GPIO15, GPIO16, GPIO17, GPIO18, GPIO19,
             GPIO20, GPIO21, GPIO38, GPIO39, GPIO40, GPIO41, GPIO42, GPIO43, GPIO44, GPIO45, GPIO46,
-            GPIO47, GPIO48, I2C0, I2S0, LEDC, LPWR, PCNT, PSRAM, Peripherals, RMT, RNG, SENS, SPI2,
+            GPIO47, GPIO48, I2C0, I2S0, LPWR, PCNT, PSRAM, Peripherals, RMT, RNG, SENS, SPI2,
             SW_INTERRUPT, TIMG0, TIMG1, TWAI0, UART1, USB0, WIFI,
         },
         pcnt::{
@@ -102,7 +97,6 @@ mod xtensa_impl {
         },
         time::Rate,
     };
-    use static_cell::StaticCell;
 
     #[path = "led.rs"]
     mod led;
@@ -121,8 +115,6 @@ mod xtensa_impl {
     pub type Nrf24CsPin = GPIO44<'static>;
     pub type Nrf24CePin = GPIO43<'static>;
     pub type RfGdoPin = GPIO3<'static>;
-
-    static LEDC_TIMER: StaticCell<ledc_timer::Timer<'static, LowSpeed>> = StaticCell::new();
 
     pub struct Cc1101Device {
         pub spi: SharedSpiDevice,
@@ -379,7 +371,6 @@ mod xtensa_impl {
         pub tft_cs: GPIO41<'static>,
         pub tft_dc: GPIO16<'static>,
         pub tft_bl: GPIO21<'static>,
-        pub ledc: LEDC<'static>,
         pub cc_cs: GPIO12<'static>,
         pub cc_gdo0: GPIO3<'static>,
         pub cc_gdo2: GPIO38<'static>,
@@ -441,7 +432,6 @@ mod xtensa_impl {
             GPIO41,
             GPIO16,
             GPIO21,
-            LEDC,
             GPIO12,
             GPIO3,
             GPIO38,
@@ -500,7 +490,6 @@ mod xtensa_impl {
                 tft_cs: GPIO41,
                 tft_dc: GPIO16,
                 tft_bl: GPIO21,
-                ledc: LEDC,
                 cc_cs: GPIO12,
                 cc_gdo0: GPIO3,
                 cc_gdo2: GPIO38,
@@ -564,24 +553,12 @@ mod xtensa_impl {
         );
         let _ = Output::new(res.nrf24_ce.reborrow(), Level::Low, OutputConfig::default());
 
-        let mut ledc = Ledc::new(res.ledc);
-        ledc.set_global_slow_clock(LSGlobalClkSource::APBClk);
-        let lstimer0 = LEDC_TIMER.init(ledc.timer::<LowSpeed>(ledc_timer::Number::Timer0));
-        lstimer0
-            .configure(ledc_timer::config::Config {
-                duty: ledc_timer::config::Duty::Duty8Bit,
-                clock_source: ledc_timer::LSClockSource::APBClk,
-                frequency: Rate::from_khz(1),
-            })
-            .expect("LEDC timer config");
-        let mut tft_bl = ledc.channel(ledc_channel::Number::Channel0, res.tft_bl);
-        tft_bl
-            .configure(ledc_channel::config::Config {
-                timer: lstimer0,
-                duty_pct: 0,
-                pin_config: ledc_channel::config::PinConfig::PushPull,
-            })
-            .expect("LEDC backlight channel config");
+        // IO21 drives the AW9364 1-wire 16-level backlight IC (LOW = off, 1-wire pulses = dim).
+        let tft_bl = display::BacklightDriver::new_aw9364(Output::new(
+            res.tft_bl,
+            Level::Low,
+            OutputConfig::default(),
+        ));
 
         let tft_cs = Output::new(res.tft_cs, Level::High, OutputConfig::default());
         let cc_cs = Output::new(res.cc_cs, Level::High, OutputConfig::default());

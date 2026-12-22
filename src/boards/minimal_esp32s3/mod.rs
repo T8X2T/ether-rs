@@ -276,7 +276,7 @@ mod xtensa_impl {
                 spi: SpiDevice::new(spi_bus, display_cs),
                 spi_bus,
                 dc: Output::new(res.tft_dc, Level::Low, OutputConfig::default()),
-                bl: backlight,
+                bl: display::BacklightDriver::new_ledc(backlight),
                 spi_profile: SpiFrequencyProfile {
                     khz: SPI_FREQ_DISPLAY_KHZ,
                 },

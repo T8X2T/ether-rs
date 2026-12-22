@@ -59,6 +59,42 @@ pub enum DisplayBrightness {
     Pct100,
 }
 
+/// AW9364 1-wire pulse-dimming LED driver constants (LilyGO T-Embed CC1101 `IO21`).
+#[allow(dead_code)]
+pub const AW9364_MIN_LEVEL: u8 = 1;
+#[allow(dead_code)]
+pub const AW9364_MAX_LEVEL: u8 = 16;
+#[allow(dead_code)]
+pub const AW9364_DIM_LEVEL: u8 = 1;
+/// Shutdown LOW pulse duration (`>= 2.5 ms` per AW9364 datasheet).
+#[allow(dead_code)]
+pub const AW9364_SHUTDOWN_US: u32 = 3_500;
+/// Power-on start HIGH settle time before first dimming pulse (`>= 20–30 us` per datasheet).
+#[allow(dead_code)]
+pub const AW9364_START_US: u32 = 35;
+/// Single dimming pulse LOW duration (`0.5..500 us` per datasheet).
+#[allow(dead_code)]
+pub const AW9364_PULSE_LOW_US: u32 = 2;
+/// Single dimming pulse HIGH duration (`>= 0.5 us` per datasheet).
+#[allow(dead_code)]
+pub const AW9364_PULSE_HIGH_US: u32 = 2;
+
+/// Computes the number of AW9364 1-wire dimming pulses required after power-on (`t_START`, which
+/// initializes at level `16` = 100%) to select `level` (`1..=16`).
+///
+/// Level `16` (100%) emits `0` pulses; level `1` (5% / lowest) emits `15` pulses.
+#[allow(dead_code)]
+pub const fn aw9364_pulses_for_level(level: u8) -> u8 {
+    let clamped = if level < AW9364_MIN_LEVEL {
+        AW9364_MIN_LEVEL
+    } else if level > AW9364_MAX_LEVEL {
+        AW9364_MAX_LEVEL
+    } else {
+        level
+    };
+    AW9364_MAX_LEVEL - clamped
+}
+
 impl DisplayBrightness {
     pub const fn pct(self) -> u8 {
         match self {
@@ -109,6 +145,7 @@ impl DisplayBrightness {
         }
     }
 
+    #[allow(dead_code)]
     pub const fn gamma_duty_8bit(self) -> u32 {
         match self {
             Self::Pct5 => 8,
@@ -119,6 +156,26 @@ impl DisplayBrightness {
             Self::Pct80 => 178,
             Self::Pct100 => 255,
         }
+    }
+
+    /// Maps the 7 UI brightness presets to native AW9364 1-wire current levels (`1..=16`).
+    #[allow(dead_code)]
+    pub const fn aw9364_level(self) -> u8 {
+        match self {
+            Self::Pct5 => 1,
+            Self::Pct10 => 2,
+            Self::Pct20 => 4,
+            Self::Pct40 => 7,
+            Self::Pct60 => 10,
+            Self::Pct80 => 13,
+            Self::Pct100 => 16,
+        }
+    }
+
+    /// Returns the number of AW9364 dimming pulses after `t_START` for this preset.
+    #[allow(dead_code)]
+    pub const fn aw9364_pulses(self) -> u8 {
+        aw9364_pulses_for_level(self.aw9364_level())
     }
 }
 
@@ -450,5 +507,35 @@ mod tests {
         assert_eq!(cur, steps[0]);
         assert_eq!(DisplayBrightness::from_pct(0), None);
         assert_eq!(DisplayBrightness::from_pct(99), None);
+    }
+
+    #[test]
+    fn aw9364_level_and_pulse_count_mapping() {
+        let expected = [
+            (DisplayBrightness::Pct5, 1u8, 15u8),
+            (DisplayBrightness::Pct10, 2, 14),
+            (DisplayBrightness::Pct20, 4, 12),
+            (DisplayBrightness::Pct40, 7, 9),
+            (DisplayBrightness::Pct60, 10, 6),
+            (DisplayBrightness::Pct80, 13, 3),
+            (DisplayBrightness::Pct100, 16, 0),
+        ];
+
+        let mut prev_level = 0u8;
+        for &(preset, level, pulses) in &expected {
+            assert_eq!(preset.aw9364_level(), level);
+            assert_eq!(preset.aw9364_pulses(), pulses);
+            assert_eq!(aw9364_pulses_for_level(level), pulses);
+            assert!(level > prev_level && level <= AW9364_MAX_LEVEL);
+            prev_level = level;
+        }
+
+        // Clamping behavior for out-of-range levels
+        assert_eq!(aw9364_pulses_for_level(0), 15);
+        assert_eq!(aw9364_pulses_for_level(1), 15);
+        assert_eq!(aw9364_pulses_for_level(16), 0);
+        assert_eq!(aw9364_pulses_for_level(17), 0);
+        assert_eq!(aw9364_pulses_for_level(255), 0);
+        assert_eq!(aw9364_pulses_for_level(AW9364_DIM_LEVEL), 15);
     }
 }

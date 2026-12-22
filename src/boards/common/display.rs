@@ -6,6 +6,13 @@ use crate::{
         display::{DisplayBrightness, DisplayPort, ScreenRotation, StripCanvas},
     },
 };
+#[cfg(all(target_arch = "xtensa", feature = "board-t-embed-cc1101"))]
+use crate::hal::display::{
+    AW9364_DIM_LEVEL, AW9364_MAX_LEVEL, AW9364_MIN_LEVEL, AW9364_PULSE_HIGH_US,
+    AW9364_PULSE_LOW_US, AW9364_SHUTDOWN_US, AW9364_START_US, aw9364_pulses_for_level,
+};
+#[cfg(all(target_arch = "xtensa", feature = "board-t-embed-cc1101"))]
+use embassy_sync::blocking_mutex::raw::{CriticalSectionRawMutex, RawMutex as _};
 #[cfg(target_arch = "xtensa")]
 use embassy_time::{Duration, Timer};
 #[cfg(target_arch = "xtensa")]
@@ -18,12 +25,11 @@ use embedded_graphics_core::{
 #[cfg(target_arch = "xtensa")]
 use embedded_hal_async::spi::SpiDevice;
 #[cfg(target_arch = "xtensa")]
-use esp_hal::{
-    gpio::Output,
-    ledc::{
-        LowSpeed,
-        channel::{self as ledc_channel, ChannelHW as _},
-    },
+use esp_hal::gpio::Output;
+#[cfg(all(target_arch = "xtensa", not(feature = "board-t-embed-cc1101")))]
+use esp_hal::ledc::{
+    LowSpeed,
+    channel::{self as ledc_channel, ChannelHW as _},
 };
 
 #[cfg(target_arch = "xtensa")]
@@ -32,8 +38,105 @@ use crate::boards::board::{
     STRIP_HEIGHT,
 };
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(all(target_arch = "xtensa", not(feature = "board-t-embed-cc1101")))]
 const IDLE_DIM_DUTY_8BIT: u32 = 18;
+
+#[cfg(all(target_arch = "xtensa", feature = "board-t-embed-cc1101"))]
+pub struct BacklightDriver {
+    pin: Output<'static>,
+    /// Cached AW9364 current level (`0` = off, `1..=16` = active).
+    current_level: u8,
+}
+
+#[cfg(all(target_arch = "xtensa", feature = "board-t-embed-cc1101"))]
+impl BacklightDriver {
+    pub fn new_aw9364(mut pin: Output<'static>) -> Self {
+        pin.set_low();
+        Self {
+            pin,
+            current_level: 0,
+        }
+    }
+
+    /// Programs the AW9364 1-wire LED driver to `level` (`1..=16`, where `16` = 100% full current).
+    /// Resets via `>= 3 ms` LOW before pulsing so the selected current level is always deterministic.
+    pub fn set_level(&mut self, level: u8) {
+        let target = level.clamp(AW9364_MIN_LEVEL, AW9364_MAX_LEVEL);
+        if self.current_level == target {
+            return;
+        }
+        let delay = esp_hal::delay::Delay::new();
+        self.pin.set_low();
+        delay.delay_micros(AW9364_SHUTDOWN_US);
+
+        let pulses = aw9364_pulses_for_level(target);
+        // Mask interrupts only for the short (< 100 us) start + pulse burst so no ISR can stretch
+        // a 2 us LOW pulse past AW9364's 500 us shutdown threshold.
+        CriticalSectionRawMutex::new().lock(|| {
+            self.pin.set_high();
+            delay.delay_micros(AW9364_START_US);
+            for _ in 0..pulses {
+                self.pin.set_low();
+                delay.delay_micros(AW9364_PULSE_LOW_US);
+                self.pin.set_high();
+                delay.delay_micros(AW9364_PULSE_HIGH_US);
+            }
+        });
+        self.current_level = target;
+    }
+
+    pub fn set_brightness(&mut self, level: DisplayBrightness) {
+        self.set_level(level.aw9364_level());
+    }
+
+    pub fn set_dim(&mut self) {
+        self.set_level(AW9364_DIM_LEVEL);
+    }
+
+    pub fn set_off(&mut self) {
+        self.pin.set_low();
+        if self.current_level != 0 {
+            esp_hal::delay::Delay::new().delay_micros(AW9364_SHUTDOWN_US);
+            self.current_level = 0;
+        }
+    }
+
+    /// Unconditionally holds `IO21` LOW for `>= 3.5 ms` to guarantee AW9364 hardware shutdown
+    /// even when `current_level` starts at `0` after a soft reset.
+    pub fn force_off(&mut self) {
+        self.pin.set_low();
+        esp_hal::delay::Delay::new().delay_micros(AW9364_SHUTDOWN_US);
+        self.current_level = 0;
+    }
+}
+
+#[cfg(all(target_arch = "xtensa", not(feature = "board-t-embed-cc1101")))]
+pub struct BacklightDriver {
+    channel: ledc_channel::Channel<'static, LowSpeed>,
+}
+
+#[cfg(all(target_arch = "xtensa", not(feature = "board-t-embed-cc1101")))]
+impl BacklightDriver {
+    pub fn new_ledc(channel: ledc_channel::Channel<'static, LowSpeed>) -> Self {
+        Self { channel }
+    }
+
+    pub fn set_brightness(&mut self, level: DisplayBrightness) {
+        self.channel.set_duty_hw(level.gamma_duty_8bit());
+    }
+
+    pub fn set_dim(&mut self) {
+        self.channel.set_duty_hw(IDLE_DIM_DUTY_8BIT);
+    }
+
+    pub fn set_off(&mut self) {
+        self.channel.set_duty_hw(0);
+    }
+
+    pub fn force_off(&mut self) {
+        self.channel.set_duty_hw(0);
+    }
+}
 
 #[cfg(target_arch = "xtensa")]
 mod cmd {
@@ -42,6 +145,7 @@ mod cmd {
     pub const SLPOUT: u8 = 0x11;
     pub const NORON: u8 = 0x13;
     pub const INVON: u8 = 0x21;
+    pub const DISPOFF: u8 = 0x28;
     pub const DISPON: u8 = 0x29;
     pub const CASET: u8 = 0x2A;
     pub const RASET: u8 = 0x2B;
@@ -55,7 +159,7 @@ pub struct DisplayDevice<M: AudioDisplayMuxContract> {
     pub spi: SharedSpiDevice,
     pub spi_bus: &'static SharedSpiBus,
     pub dc: Output<'static>,
-    pub bl: ledc_channel::Channel<'static, LowSpeed>,
+    pub bl: BacklightDriver,
     pub spi_profile: SpiFrequencyProfile,
     pub audio_display_mux: M,
 }
@@ -65,7 +169,7 @@ pub struct St7789<M: AudioDisplayMuxContract> {
     spi: SharedSpiDevice,
     spi_bus: &'static SharedSpiBus,
     dc: Output<'static>,
-    bl: ledc_channel::Channel<'static, LowSpeed>,
+    bl: BacklightDriver,
     canvas: StripCanvas,
     spi_profile: SpiFrequencyProfile,
     audio_mux: M,
@@ -100,20 +204,20 @@ impl<M: AudioDisplayMuxContract> St7789<M> {
     }
 
     pub fn set_brightness(&mut self, level: DisplayBrightness) {
-        self.bl.set_duty_hw(level.gamma_duty_8bit());
+        self.bl.set_brightness(level);
     }
 
     pub fn set_backlight_dim(&mut self) {
-        self.bl.set_duty_hw(IDLE_DIM_DUTY_8BIT);
+        self.bl.set_dim();
     }
 
     pub fn set_backlight_off(&mut self) {
-        self.bl.set_duty_hw(0);
+        self.bl.set_off();
     }
 
     #[inline(never)]
     pub async fn init(&mut self) {
-        self.set_backlight_off();
+        self.bl.force_off();
         let _ = self.write_cmd(cmd::SWRESET).await;
         Timer::after(Duration::from_millis(150)).await;
 
@@ -199,7 +303,8 @@ impl<M: AudioDisplayMuxContract> St7789<M> {
     }
 
     pub async fn sleep(&mut self) {
-        self.set_backlight_off();
+        self.bl.force_off();
+        let _ = self.write_cmd(cmd::DISPOFF).await;
         let _ = self.write_cmd(cmd::SLPIN).await;
         Timer::after(Duration::from_millis(120)).await;
     }
