@@ -815,10 +815,32 @@ pub async fn webui_sd_rpc_read(req: WebUiSdRequest, out: &mut [u8]) -> Option<(u
     }
 }
 /// Allocates a zeroed `Box<[u8; N]>` fallibly without constructing an `N`-byte temporary on stack.
+/// On ESP32-S3 (`xtensa`), prefers external OPI PSRAM (`MemoryCapability::External`) first so
+/// CPU-only staging and TCP buffers preserve internal DRAM headroom for `esp-wifi` and DMA,
+/// falling back to the default internal DRAM heap when PSRAM is unavailable.
 pub fn alloc_zeroed_boxed_bytes<const N: usize>() -> Option<alloc::boxed::Box<[u8; N]>> {
+    if N == 0 {
+        return None;
+    }
     let layout = core::alloc::Layout::new::<[u8; N]>();
-    // SAFETY: `N > 0` for all callers, all-zero bytes are valid for `[u8; N]`, and we check for
-    // null before transferring ownership to `Box::from_raw`.
+    #[cfg(target_arch = "xtensa")]
+    // SAFETY: `N > 0`, `layout` matches `[u8; N]`, all `layout.size()` bytes are zero-initialized
+    // before returning, and `esp_alloc::HEAP` is the global allocator so `Box::drop` cleanly frees
+    // both External (PSRAM) and Internal allocations.
+    unsafe {
+        let mut raw = esp_alloc::HEAP.alloc_caps(esp_alloc::MemoryCapability::External.into(), layout);
+        if raw.is_null() {
+            raw = alloc::alloc::alloc(layout);
+        }
+        if raw.is_null() {
+            return None;
+        }
+        core::ptr::write_bytes(raw, 0, layout.size());
+        Some(alloc::boxed::Box::from_raw(raw.cast::<[u8; N]>()))
+    }
+    #[cfg(not(target_arch = "xtensa"))]
+    // SAFETY: `N > 0`, all-zero bytes are valid for `[u8; N]`, and we check for null before
+    // transferring ownership to `Box::from_raw`.
     unsafe {
         let raw = alloc::alloc::alloc_zeroed(layout) as *mut [u8; N];
         if raw.is_null() {

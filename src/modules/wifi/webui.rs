@@ -44,7 +44,7 @@ use heapless::String;
 pub const WEBUI_CHANNEL: u8 = 6;
 pub const WEBUI_PORT: u16 = 80;
 
-const TCP_BUF_LEN: usize = 1024;
+const TCP_BUF_LEN: usize = 4096;
 const REQ_BUF_LEN: usize = 2048;
 const SD_XFER_CHUNK: usize = WEBUI_STREAM_CHUNK;
 
@@ -710,10 +710,21 @@ async fn handle_delete(socket: &mut TcpSocket<'_>, target: &str) {
 
 /// Runs the HTTP/1.1 WebUI server on TCP port 80 forever (cancelled via `select` on stop).
 pub async fn run_webui_server(stack: Stack<'_>) {
-    let mut scratch = crate::sys::staging::WIFI_HTTP_SCRATCH.lock().await;
-    let (rx_buf, rest) = scratch.split_at_mut(TCP_BUF_LEN);
-    let (tx_buf, req_buf) = rest.split_at_mut(TCP_BUF_LEN);
-    let req_buf = &mut req_buf[..REQ_BUF_LEN];
+    let Some(mut rx_box) = alloc_zeroed_boxed_bytes::<TCP_BUF_LEN>() else {
+        println!("[webui] OOM allocating {}B TCP RX buffer", TCP_BUF_LEN);
+        return;
+    };
+    let Some(mut tx_box) = alloc_zeroed_boxed_bytes::<TCP_BUF_LEN>() else {
+        println!("[webui] OOM allocating {}B TCP TX buffer", TCP_BUF_LEN);
+        return;
+    };
+    let Some(mut req_box) = alloc_zeroed_boxed_bytes::<REQ_BUF_LEN>() else {
+        println!("[webui] OOM allocating {}B HTTP request buffer", REQ_BUF_LEN);
+        return;
+    };
+    let rx_buf: &mut [u8] = &mut *rx_box;
+    let tx_buf: &mut [u8] = &mut *tx_box;
+    let req_buf: &mut [u8] = &mut *req_box;
     let mut req_count: u32 = 0;
 
     let _ = APP_EVENTS.try_send(AppEvent::WebUiStatus {
