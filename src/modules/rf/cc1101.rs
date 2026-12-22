@@ -602,13 +602,19 @@ impl Cc1101 {
         Ok(())
     }
 
+    /// Enters CC1101 ~0.2 uA hardware power-down (`SIDLE` 0x36 followed by `SPWD` 0x39) and parks
+    /// antenna-switch control GPIOs (`SW1`/`SW0`) LOW so VDD3V3 sleep current is minimized.
     pub async fn sleep(
         &mut self,
     ) -> Result<(), Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>>
     {
-        self.set_idle().await?;
-        self.strobe(strobe::SPWD).await?;
-        Ok(())
+        // Best-effort SIDLE + idle settle so a transient MARCSTATE timeout never skips SPWD.
+        let _ = self.set_idle().await;
+        let res = self.strobe(strobe::SPWD).await.map(|_| ());
+        self.sw1.set_low();
+        self.sw0.set_low();
+        self.current_band = None;
+        res
     }
 }
 

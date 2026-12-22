@@ -35,6 +35,9 @@ pub const CMD_GETFIRMWAREVERSION: u8 = 0x02;
 pub const CMD_SAMCONFIGURATION: u8 = 0x14;
 #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
 pub const CMD_POWERDOWN: u8 = 0x16;
+/// PN532 `PowerDown` WakeUpEnable bit 7: I2C-only wakeup (RF level detector OFF for ~22 uA sleep).
+#[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
+pub const PN532_WAKEUP_I2C: u8 = 0x80;
 #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
 pub const CMD_INDATAEXCHANGE: u8 = 0x40;
 #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]

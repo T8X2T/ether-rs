@@ -430,7 +430,7 @@ async fn handle_rf_cmd(
             mode
         }
         RfCommand::Sleep => {
-            let _ = radio.sleep().await;
+            let _ = embassy_time::with_timeout(Duration::from_millis(200), radio.sleep()).await;
             RF_SLEEP_DONE.signal(());
             RfMode::Idle
         }

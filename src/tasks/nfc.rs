@@ -66,6 +66,11 @@ async fn probe_and_configure_pn532(pn532: &mut Pn532) -> Option<(u8, u8)> {
     }
 }
 
+async fn power_down_and_ack(pn532: &mut Pn532) {
+    let _ = embassy_time::with_timeout(Duration::from_millis(200), pn532.power_down()).await;
+    NFC_SLEEP_DONE.signal(());
+}
+
 async fn flash_nfc_led_and_restore(rgb: Rgb, pending_cmd: &mut Option<NfcCommand>) {
     let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(rgb));
     if let Either::First(cmd) = select(
@@ -212,8 +217,7 @@ pub async fn nfc_task(dev: Pn532Device) {
                 }
                 NfcCommand::PowerDown => {
                     armed = false;
-                    let _ = pn532.power_down().await;
-                    NFC_SLEEP_DONE.signal(());
+                    power_down_and_ack(&mut pn532).await;
                 }
             },
             NfcMode::Emulate => match select(
@@ -229,8 +233,7 @@ pub async fn nfc_task(dev: Pn532Device) {
                         mode = NfcMode::Idle;
                     }
                     NfcCommand::PowerDown => {
-                        let _ = pn532.power_down().await;
-                        NFC_SLEEP_DONE.signal(());
+                        power_down_and_ack(&mut pn532).await;
                         mode = NfcMode::Idle;
                     }
                     other => {
@@ -254,8 +257,7 @@ pub async fn nfc_task(dev: Pn532Device) {
                             mode = NfcMode::Idle;
                         }
                         NfcCommand::PowerDown => {
-                            let _ = pn532.power_down().await;
-                            NFC_SLEEP_DONE.signal(());
+                            power_down_and_ack(&mut pn532).await;
                             mode = NfcMode::Idle;
                         }
                         other => {
@@ -318,8 +320,7 @@ pub async fn nfc_task(dev: Pn532Device) {
                                             mode = NfcMode::Idle;
                                         }
                                         NfcCommand::PowerDown => {
-                                            let _ = pn532.power_down().await;
-                                            NFC_SLEEP_DONE.signal(());
+                                            power_down_and_ack(&mut pn532).await;
                                             mode = NfcMode::Idle;
                                         }
                                         other => {
@@ -387,8 +388,7 @@ pub async fn nfc_task(dev: Pn532Device) {
                                 mode = NfcMode::Idle;
                             }
                             NfcCommand::PowerDown => {
-                                let _ = pn532.power_down().await;
-                                NFC_SLEEP_DONE.signal(());
+                                power_down_and_ack(&mut pn532).await;
                                 mode = NfcMode::Idle;
                             }
                         },
@@ -455,8 +455,7 @@ pub async fn nfc_task(dev: Pn532Device) {
                         }
                         NfcCommand::PowerDown => {
                             armed = false;
-                            let _ = pn532.power_down().await;
-                            NFC_SLEEP_DONE.signal(());
+                            power_down_and_ack(&mut pn532).await;
                             mode = NfcMode::Idle;
                         }
                     },
@@ -512,8 +511,7 @@ pub async fn nfc_task(dev: Pn532Device) {
                                                     mode = NfcMode::Idle;
                                                 }
                                                 NfcCommand::PowerDown => {
-                                                    let _ = pn532.power_down().await;
-                                                    NFC_SLEEP_DONE.signal(());
+                                                    power_down_and_ack(&mut pn532).await;
                                                     mode = NfcMode::Idle;
                                                 }
                                                 other => {

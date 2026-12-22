@@ -130,17 +130,28 @@ pub async fn input_task(mut enc: EncoderInputs) {
             };
 
             if held_3s {
-                // Immediately shut off backlight and board power latch right at 3.0 s.
-                power_cut_immediate();
-                // Wait for finger release + debounce so USB-powered boards do not EXT0 wake-loop.
-                if enc.back.is_low() {
-                    enc.back.wait_for_high().await;
+                // Request full graceful Deep Sleep (PN532 PowerDown, CC1101 SPWD, SD quiesce,
+                // ST7789 DISPOFF/SLPIN, AW9364 >= 3.5 ms LOW, and RTC pad hold on IO15/IO21).
+                // Wait up to 3.5 s for `ui_task` to acknowledge via `INPUT_STOP`; if Thread-Mode
+                // or Core 1 is ever hung, fall back to immediate hang-proof power cut + sleep.
+                let _ = INPUT_EVENTS.try_send(InputEvent::DeepSleepRequested);
+                match select(INPUT_STOP.wait(), Timer::after(Duration::from_millis(3500))).await {
+                    Either::First(()) => {
+                        let _ = enc;
+                        INPUT_STOPPED.signal(());
+                        return;
+                    }
+                    Either::Second(()) => {
+                        power_cut_immediate();
+                        if enc.back.is_low() {
+                            enc.back.wait_for_high().await;
+                        }
+                        Timer::after(Duration::from_millis(50)).await;
+                        let _ = enc;
+                        // SAFETY: Emergency terminal deep sleep from Priority2 when UI is hung.
+                        enter_deep_sleep_rtc(unsafe { LPWR::steal() });
+                    }
                 }
-                Timer::after(Duration::from_millis(50)).await;
-                // End EncoderInputs ownership (releasing GPIO6) before stealing GPIO6 for EXT0 wakeup.
-                let _ = enc;
-                // SAFETY: Terminal deep sleep from Priority2; LPWR is exclusively used for sleep.
-                enter_deep_sleep_rtc(unsafe { LPWR::steal() });
             } else {
                 let held_ms = release_at
                     .unwrap_or_else(Instant::now)

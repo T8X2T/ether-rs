@@ -201,6 +201,9 @@ fn spawn_core1_tasks(spawner: Spawner, tasks: Core1Tasks) {
 async fn main(spawner: Spawner) {
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let startup = init_board(esp_hal::init(config));
+    // Release any ESP32-S3 RTC pad holds latched on GPIO15/GPIO21 during Deep Sleep before
+    // `initialize_board` drives the peripheral rail and AW9364 backlight.
+    crate::sys::power_ctl::release_deep_sleep_pin_holds();
     // Ensure internal USB PHY is routed back to hardware USB-Serial/JTAG after any prior USB-OTG session.
     crate::sys::usb_config::restore_usb_serial_jtag_phy();
     println!("[boot] ether-rs ({})", BOARD_INFO.name);

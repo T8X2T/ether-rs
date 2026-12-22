@@ -11,7 +11,7 @@ use super::protocols::{
 use super::protocols::{
     CMD_GETFIRMWAREVERSION, CMD_INCOMMUNICATETHRU, CMD_INDATAEXCHANGE, CMD_INLISTPASSIVETARGET,
     CMD_POWERDOWN, CMD_SAMCONFIGURATION, CMD_TGINITASTARGET, DEFAULT_MIFARE_KEYS, FirmwareVersion,
-    PN532_I2C_READY, build_pn532_command_frame, parse_firmware_version,
+    PN532_I2C_READY, PN532_WAKEUP_I2C, build_pn532_command_frame, parse_firmware_version,
     parse_in_list_passive_target, parse_pn532_ack, parse_pn532_response,
 };
 #[cfg(all(target_arch = "xtensa", feature = "has-pn532"))]
@@ -931,14 +931,22 @@ impl Pn532 {
         write_dump_with(self, tag, dump, custom_keys).await
     }
 
+    /// Sends PN532 `PowerDown (0x16)` with I2C-only wakeup (`0x80`, RF detector OFF) under a
+    /// strict bounded timeout so an absent or busy PN532 never stalls Deep Sleep entry.
     pub async fn power_down(
         &mut self,
     ) -> Result<(), Pn532Error<<SharedI2cDevice as embedded_hal_async::i2c::ErrorType>::Error>> {
         let mut resp = [0u8; 8];
-        let _ = self
-            .command(&[CMD_POWERDOWN, 0x20], &mut resp, 50)
-            .await?;
-        Ok(())
+        match embassy_time::with_timeout(
+            Duration::from_millis(120),
+            self.command(&[CMD_POWERDOWN, PN532_WAKEUP_I2C], &mut resp, 50),
+        )
+        .await
+        {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(Pn532Error::Timeout),
+        }
     }
 
     async fn send_command_check_ack(
@@ -1376,5 +1384,18 @@ mod tests {
         assert!(ops.written_pages.contains(&4));
         assert!(!ops.written_pages.contains(&5));
         assert!(!ops.written_pages.contains(&40));
+    }
+
+    #[test]
+    fn pn532_powerdown_i2c_command_frame_encoding() {
+        use super::super::protocols::{
+            CMD_POWERDOWN, PN532_WAKEUP_I2C, build_pn532_command_frame,
+        };
+        let frame = build_pn532_command_frame(&[CMD_POWERDOWN, PN532_WAKEUP_I2C]).unwrap();
+        // Preamble(00) Start(00 FF) Len(03) LCS(FD) TFI(D4) Cmd(16) WakeUp(80) DCS(96) Post(00)
+        assert_eq!(
+            frame.as_slice(),
+            &[0x00, 0x00, 0xFF, 0x03, 0xFD, 0xD4, 0x16, 0x80, 0x96, 0x00]
+        );
     }
 }
