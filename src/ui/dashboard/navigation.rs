@@ -421,6 +421,15 @@ impl DashboardState {
                 self.dirty_body = true;
                 Some(entry.action)
             }
+            MenuAction::BleTrackerDetector => {
+                self.active_view = ActiveView::BleTrackerRadar;
+                self.active_title = "Tracker Radar";
+                self.ble_devices.clear();
+                self.ble_selected = 0;
+                self.dirty_status = true;
+                self.dirty_body = true;
+                Some(entry.action)
+            }
             MenuAction::BleAdvertIBeacon => {
                 self.active_view = ActiveView::BleLive { advert_mode: true };
                 self.active_title = "BLE Advert";
