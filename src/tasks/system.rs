@@ -300,9 +300,12 @@ pub async fn rgb_led_task(pin: LedPin, tx_creator: LedTxChannel) {
                 if !wanted {
                     continue;
                 }
-                let _ = ring
-                    .set_rgb(LedColor::Red.base_color(), user_brightness)
-                    .await;
+                let keep_off = matches!(override_rgb, Some(Rgb { r: 0, g: 0, b: 0 }));
+                if !keep_off {
+                    let _ = ring
+                        .set_rgb(Rgb { r: 0, g: 0, b: 0 }, LedBrightness::Pct0)
+                        .await;
+                }
                 let released = {
                     let mut st = RMT_BORROW_STATE.lock().await;
                     if st.try_grant() {
@@ -321,10 +324,12 @@ pub async fn rgb_led_task(pin: LedPin, tx_creator: LedTxChannel) {
                     let SendCh0(ch0) = LED_RMT_RETURN.wait().await;
                     ring.reattach(ch0);
                 }
-                if let Some(ov) = override_rgb {
-                    let _ = ring.set_rgb(ov, user_brightness).await;
-                } else {
-                    let _ = ring.set_color(user_color, user_brightness).await;
+                if !keep_off {
+                    if let Some(ov) = override_rgb {
+                        let _ = ring.set_rgb(ov, user_brightness).await;
+                    } else {
+                        let _ = ring.set_color(user_color, user_brightness).await;
+                    }
                 }
             }
         }
