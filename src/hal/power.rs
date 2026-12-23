@@ -14,8 +14,16 @@ pub enum ChargeState {
 pub struct BatteryTelemetry {
     pub voltage_mv: u16,
     pub current_ma: i16,
+    pub power_mw: i32,
     pub soc_pct: u8,
     pub charge_state: ChargeState,
+    pub temp_c_x10: Option<i16>,
+    pub time_to_empty_min: Option<u16>,
+    pub time_to_full_min: Option<u16>,
+    pub vbus_mv: u16,
+    pub vbus_attached: bool,
+    pub ichg_limit_ma: u16,
+    pub otg_enabled: bool,
 }
 
 pub struct BatteryMonitor {
@@ -87,9 +95,15 @@ impl BatteryMonitor {
         let gauge_mv = self.read_gauge_u16(0x08).await;
         let gauge_ma = self.read_gauge_u16(0x0C).await;
         let gauge_soc = self.read_gauge_u16(0x2C).await;
+        let gauge_temp = self.read_gauge_u16(0x06).await;
+        let gauge_tte = self.read_gauge_u16(0x16).await;
+        let gauge_ttf = self.read_gauge_u16(0x18).await;
 
         let pmic_vbat = self.read_pmic_vbat_mv().await;
         let charge_state = self.read_pmic_charge_state().await;
+        let pmic_vbus = self.read_pmic_vbus().await;
+        let pmic_ichg = self.read_pmic_ichg_limit_ma().await;
+        let pmic_otg = self.read_pmic_otg_enabled().await;
 
         // If both BQ27220 and BQ25896 fail I2C transactions, signal a bus error for recovery.
         if gauge_mv.is_err() && pmic_vbat.is_err() && charge_state.is_err() {
@@ -133,11 +147,47 @@ impl BatteryMonitor {
             Err(()) => prev.map_or(ChargeState::NotCharging, |last| last.charge_state),
         };
 
+        let power_mw = crate::sys::bus_logic::compute_power_mw(voltage_mv, current_ma);
+        let temp_c_x10 = match gauge_temp {
+            Ok(raw) => crate::sys::bus_logic::bq27220_temp_dk_to_c_x10(raw),
+            Err(()) => prev.and_then(|last| last.temp_c_x10),
+        };
+        let time_to_empty_min = match gauge_tte {
+            Ok(raw) if raw < 0xFFFE => Some(raw),
+            Ok(_) => None,
+            Err(()) => prev.and_then(|last| last.time_to_empty_min),
+        };
+        let time_to_full_min = match gauge_ttf {
+            Ok(raw) if raw < 0xFFFE => Some(raw),
+            Ok(_) => None,
+            Err(()) => prev.and_then(|last| last.time_to_full_min),
+        };
+        let (vbus_attached, vbus_mv) = match pmic_vbus {
+            Ok(v) => v,
+            Err(()) => prev.map_or((false, 0), |last| (last.vbus_attached, last.vbus_mv)),
+        };
+        let ichg_limit_ma = match pmic_ichg {
+            Ok(ma) => ma,
+            Err(()) => prev.map_or(832, |last| last.ichg_limit_ma),
+        };
+        let otg_enabled = match pmic_otg {
+            Ok(en) => en,
+            Err(()) => prev.is_some_and(|last| last.otg_enabled),
+        };
+
         let telem = BatteryTelemetry {
             voltage_mv,
             current_ma,
+            power_mw,
             soc_pct,
             charge_state: resolved_charge_state,
+            temp_c_x10,
+            time_to_empty_min,
+            time_to_full_min,
+            vbus_mv,
+            vbus_attached,
+            ichg_limit_ma,
+            otg_enabled,
         };
         if (2500..=4500).contains(&telem.voltage_mv) {
             self.last_valid = Some(telem);
@@ -292,6 +342,24 @@ impl BatteryMonitor {
             0x03 => ChargeState::ChargeDone,
             _ => ChargeState::NotCharging,
         })
+    }
+
+    async fn read_pmic_vbus(&mut self) -> Result<(bool, u16), ()> {
+        let reg11 = self.pmic_read_reg(0x11).await?;
+        let attached = (reg11 & 0x80) != 0;
+        let raw = (reg11 & 0x7F) as u16;
+        let mv = if attached { 2600 + raw * 100 } else { 0 };
+        Ok((attached, mv))
+    }
+
+    async fn read_pmic_ichg_limit_ma(&mut self) -> Result<u16, ()> {
+        let reg04 = self.pmic_read_reg(0x04).await?;
+        Ok(((reg04 & 0x7F) as u16) * 64)
+    }
+
+    async fn read_pmic_otg_enabled(&mut self) -> Result<bool, ()> {
+        let reg03 = self.pmic_read_reg(0x03).await?;
+        Ok((reg03 & 0x20) != 0)
     }
 }
 

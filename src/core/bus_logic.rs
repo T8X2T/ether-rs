@@ -847,4 +847,74 @@ mod tests {
             86, 4134, true, 86, 4134, false
         ));
     }
+
+    #[test]
+    fn power_diagnostics_formatting_and_conversions() {
+        assert_eq!(compute_power_mw(4000, -250), -1000);
+        assert_eq!(compute_power_mw(4200, 832), 3494);
+        assert_eq!(compute_power_mw(3700, 0), 0);
+
+        assert_eq!(format_power_mw(1250).as_str(), "+1250mW");
+        assert_eq!(format_power_mw(-420).as_str(), "-420mW");
+        assert_eq!(format_power_mw(0).as_str(), "0mW");
+
+        assert_eq!(bq27220_temp_dk_to_c_x10(2982), Some(250)); // 25.0 C
+        assert_eq!(bq27220_temp_dk_to_c_x10(2732), Some(0)); // 0.0 C
+        assert_eq!(bq27220_temp_dk_to_c_x10(0), None);
+        assert_eq!(bq27220_temp_dk_to_c_x10(0xFFFF), None);
+
+        assert_eq!(format_duration_min(Some(135)).as_str(), "2h15m");
+        assert_eq!(format_duration_min(Some(45)).as_str(), "45m");
+        assert_eq!(format_duration_min(Some(0)).as_str(), "0m");
+        assert_eq!(format_duration_min(Some(0xFFFF)).as_str(), "--");
+        assert_eq!(format_duration_min(None).as_str(), "--");
+    }
+}
+
+/// Computes signed battery power in milliwatts from voltage (mV) and signed current (mA).
+pub const fn compute_power_mw(voltage_mv: u16, current_ma: i16) -> i32 {
+    ((voltage_mv as i32) * (current_ma as i32)) / 1000
+}
+
+/// Converts a BQ27220 raw temperature register (0.1 K units) to decidegrees Celsius (`°C × 10`).
+/// Returns `None` for out-of-range/invalid readings (`< -50.0°C` or `> 120.0°C`).
+pub const fn bq27220_temp_dk_to_c_x10(raw_dk: u16) -> Option<i16> {
+    if raw_dk < 2232 || raw_dk > 3932 {
+        None
+    } else {
+        Some((raw_dk as i32 - 2732) as i16)
+    }
+}
+
+/// Formats signed power in milliwatts (e.g. `"+1250mW"`, `"-420mW"`, `"0mW"`).
+pub fn format_power_mw(power_mw: i32) -> heapless::String<16> {
+    use core::fmt::Write;
+    let mut s: heapless::String<16> = heapless::String::new();
+    if power_mw > 0 {
+        let _ = write!(s, "+{}mW", power_mw);
+    } else {
+        let _ = write!(s, "{}mW", power_mw);
+    }
+    s
+}
+
+/// Formats BQ27220 time-to-empty or time-to-full in minutes (e.g. `"2h15m"`, `"45m"`, `"--"`).
+pub fn format_duration_min(mins: Option<u16>) -> heapless::String<12> {
+    use core::fmt::Write;
+    let mut s: heapless::String<12> = heapless::String::new();
+    match mins {
+        Some(m) if m < 0xFFFE => {
+            let h = m / 60;
+            let rem = m % 60;
+            if h > 0 {
+                let _ = write!(s, "{}h{:02}m", h, rem);
+            } else {
+                let _ = write!(s, "{}m", rem);
+            }
+        }
+        _ => {
+            let _ = s.push_str("--");
+        }
+    }
+    s
 }

@@ -633,7 +633,7 @@ impl DashboardState {
             }
             MenuAction::ConfigBatteryPmic => {
                 self.active_view = ActiveView::BatteryPmic;
-                self.active_title = "Battery & PMIC";
+                self.active_title = "Power Diagnostics";
                 self.dirty_status = true;
                 self.dirty_body = true;
                 Some(entry.action)

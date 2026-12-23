@@ -286,7 +286,7 @@ pub fn build_menu(id: MenuId) -> OptionList<16> {
         }
         MenuId::Config => {
             #[cfg(feature = "has-battery-gauge")]
-            list.push("Battery & PMIC", MenuAction::ConfigBatteryPmic);
+            list.push("Power Diagnostics", MenuAction::ConfigBatteryPmic);
             list.push("Display Brightness", MenuAction::ConfigDisplayBrightness)
                 .push("UI Theme", MenuAction::ConfigTheme)
                 .push("Screen Rotation", MenuAction::ConfigRotation)
@@ -409,7 +409,7 @@ mod tests {
         nav.enter_submenu(MenuId::Config);
         assert_eq!(nav.current, MenuId::Config);
         assert_eq!(nav.selected, 0);
-        assert_eq!(nav.selected_item().unwrap().label, "Battery & PMIC");
+        assert_eq!(nav.selected_item().unwrap().label, "Power Diagnostics");
 
         nav.move_by(1);
         assert_eq!(nav.selected_item().unwrap().label, "Display Brightness");
