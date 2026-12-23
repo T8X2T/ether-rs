@@ -1026,6 +1026,17 @@ async fn handle_input_event(
                         dash.open_file_viewer(dash.file_preview.size_bytes);
                     }
                 }
+                ActiveView::SubGhzAnalyzer => {
+                    let target_freq = dash.analyzer_hold.target_freq_mhz(dash.analyzer_peak_idx);
+                    dash.freq_mhz = target_freq;
+                    dash.active_view = ActiveView::SubGhzLive;
+                    dash.active_title = "Sub-GHz Capture";
+                    dash.dirty_status = true;
+                    dash.dirty_body = true;
+                    let _ = RF_COMMANDS.try_send(RfCommand::SetFreq(target_freq));
+                    let _ = RF_COMMANDS.try_send(RfCommand::StartRx);
+                    send_app_toast("LOCKED -> RAW RX");
+                }
                 ActiveView::BatteryPmic => {
                     #[cfg(feature = "has-battery-gauge")]
                     {
@@ -2345,6 +2356,7 @@ pub async fn ui_task(
                     dash.analyzer_rssi = rssi;
                     dash.analyzer_peak_idx = peak_idx;
                     dash.analyzer_peak_dbm = peak_dbm;
+                    dash.analyzer_hold.update(peak_idx, peak_dbm);
                     if dash.active_view == ActiveView::SubGhzAnalyzer {
                         dash.dirty_body = true;
                     }

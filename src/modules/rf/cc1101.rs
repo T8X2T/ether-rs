@@ -38,6 +38,57 @@ pub const ISM_SCAN_FREQS_MHZ: [f64; 57] = [
 #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
 pub const PEAK_RSSI_THRESHOLD_DBM: i16 = -75;
 
+/// Tracks peak-hold RSSI and locked frequency across CC1101 Frequency Analyzer sweeps.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AnalyzerPeakHold {
+    pub hold_idx: usize,
+    pub hold_dbm: i16,
+    pub locked: bool,
+}
+
+impl AnalyzerPeakHold {
+    pub const fn new() -> Self {
+        Self {
+            hold_idx: 36, // 433.920 MHz default
+            hold_dbm: -120,
+            locked: false,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Updates peak-hold state when a sweep exceeds the current held peak and
+    /// meets `PEAK_RSSI_THRESHOLD_DBM`.
+    pub fn update(&mut self, idx: usize, dbm: i16) {
+        if idx < ISM_SCAN_FREQS_MHZ.len() && dbm > PEAK_RSSI_THRESHOLD_DBM && dbm >= self.hold_dbm {
+            self.hold_idx = idx;
+            self.hold_dbm = dbm;
+            self.locked = true;
+        }
+    }
+
+    /// Returns the locked peak frequency (or fallback frequency for `current_idx`).
+    pub fn target_freq_mhz(&self, current_idx: usize) -> f64 {
+        let idx = if self.locked {
+            self.hold_idx
+        } else {
+            current_idx
+        };
+        ISM_SCAN_FREQS_MHZ
+            .get(idx)
+            .copied()
+            .unwrap_or(433.92)
+    }
+}
+
+impl Default for AnalyzerPeakHold {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Maps any frequency in `ISM_SCAN_FREQS_MHZ` to one of the 7 UI analyzer bars
 /// (`300 / 304 / 315 / 390 / 434 / 868 / 915`).
 #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
@@ -653,5 +704,45 @@ mod tests {
             Some([reg::FREQ2 | WRITE_BURST, 0x10, 0xB0, 0x71])
         );
         assert_eq!(fast_tune_freq_burst(500.0), None);
+    }
+
+    #[test]
+    fn analyzer_freq_table_and_peak_hold_tracking() {
+        // Verify key ISM frequencies exist in the scan table and map to expected bars.
+        assert!(ISM_SCAN_FREQS_MHZ.contains(&315.000));
+        assert!(ISM_SCAN_FREQS_MHZ.contains(&433.920));
+        assert!(ISM_SCAN_FREQS_MHZ.contains(&868.350));
+        assert!(ISM_SCAN_FREQS_MHZ.contains(&915.000));
+        assert_eq!(analyzer_bar_for_freq(315.000), 2);
+        assert_eq!(analyzer_bar_for_freq(433.920), 4);
+        assert_eq!(analyzer_bar_for_freq(868.350), 5);
+        assert_eq!(analyzer_bar_for_freq(915.000), 6);
+
+        let mut hold = AnalyzerPeakHold::new();
+        assert!(!hold.locked);
+        // Below threshold (-75 dBm) does not lock.
+        hold.update(18, -80);
+        assert!(!hold.locked);
+        assert_eq!(hold.target_freq_mhz(18), 315.000);
+
+        // Above threshold locks onto 433.920 MHz (index 36).
+        hold.update(36, -52);
+        assert!(hold.locked);
+        assert_eq!(hold.hold_dbm, -52);
+        assert_eq!(hold.target_freq_mhz(0), 433.920);
+
+        // Weaker signal does not overwrite peak hold.
+        hold.update(49, -65);
+        assert_eq!(hold.hold_idx, 36);
+        assert_eq!(hold.hold_dbm, -52);
+
+        // Stronger signal updates peak hold to 868.350 MHz (index 49).
+        hold.update(49, -41);
+        assert_eq!(hold.hold_idx, 49);
+        assert_eq!(hold.hold_dbm, -41);
+        assert_eq!(hold.target_freq_mhz(0), 868.350);
+
+        hold.reset();
+        assert!(!hold.locked);
     }
 }
