@@ -256,84 +256,143 @@ impl DashboardState {
     }
 
     #[cfg(target_arch = "xtensa")]
+    #[inline(never)]
     pub(super) fn draw_subghz_analyzer(
         &self,
         display: &mut impl DisplayPort,
         layout: &Layout,
         p: &DrawPalette,
     ) {
-        let (pri, warn, text_pri, text_sec, text_warn) =
-            (p.pri, p.warn, p.text_pri, p.text_sec, p.text_warn);
+        use crate::ui::theme::{
+            BG_DARK, BORDER_SUBTLE, SIGNAL_GREEN, SURFACE_CARD, TEXT_HIGH, TEXT_MUTED, WARN_AMBER,
+        };
+        use embedded_graphics::{mono_font::ascii::FONT_9X18_BOLD, primitives::RoundedRectangle};
+
+        let pri = p.pri;
         const LABELS: [&str; 7] = ["300", "304", "315", "390", "434", "868", "915"];
         let peak_mhz = crate::modules::rf::cc1101::ISM_SCAN_FREQS_MHZ
             .get(self.analyzer_peak_idx)
             .copied()
             .unwrap_or(crate::modules::rf::cc1101::ISM_SCAN_FREQS_MHZ[0]);
-        let mut hdr: String<40> = String::new();
-        let mhz_int = peak_mhz as u32;
-        let mhz_frac = ((peak_mhz - mhz_int as f64) * 100.0 + 0.5) as u32;
-        let peak_style = if self.analyzer_peak_dbm
-            > crate::modules::rf::cc1101::PEAK_RSSI_THRESHOLD_DBM
-        {
-            text_warn
+        let disp_mhz = if self.analyzer_hold.locked {
+            self.analyzer_hold.target_freq_mhz(self.analyzer_peak_idx)
         } else {
-            text_pri
+            peak_mhz
         };
-        let _ = write!(
-            hdr,
-            "Live: {}.{:02}M ({}dBm)",
-            mhz_int, mhz_frac, self.analyzer_peak_dbm
-        );
-        let _ = Text::new(&hdr, layout.point(10, 34), peak_style).draw(display);
-
-        let mut hold_line: String<44> = String::new();
-        if self.analyzer_hold.locked {
-            let hold_mhz = self.analyzer_hold.target_freq_mhz(self.analyzer_peak_idx);
-            let h_int = hold_mhz as u32;
-            let h_frac = ((hold_mhz - h_int as f64) * 100.0 + 0.5) as u32;
-            let _ = write!(
-                hold_line,
-                "Lock: {}.{:02}M ({}dBm) [OK]=Cap",
-                h_int, h_frac, self.analyzer_hold.hold_dbm
-            );
-            let _ = Text::new(&hold_line, layout.point(10, 48), text_warn).draw(display);
+        let disp_dbm = if self.analyzer_hold.locked {
+            self.analyzer_hold.hold_dbm
         } else {
-            let _ = Text::new("Lock: scanning... [OK]=Capture", layout.point(10, 48), text_sec)
+            self.analyzer_peak_dbm
+        };
+
+        let mhz_int = disp_mhz as u32;
+        let mhz_frac = ((disp_mhz - mhz_int as f64) * 1000.0 + 0.5) as u32;
+        let mut freq_hdr: String<24> = String::new();
+        let _ = write!(freq_hdr, "{}.{:03} MHz", mhz_int, mhz_frac);
+        let _ = Text::new(
+            &freq_hdr,
+            layout.point(10, 42),
+            MonoTextStyle::new(&FONT_9X18_BOLD, TEXT_HIGH),
+        )
+        .draw(display);
+
+        // OOK/ASK & Peak dBm pill badges
+        let _ = RoundedRectangle::with_equal_corners(
+            Rectangle::new(layout.point(164, 28), layout.size(64, 16)),
+            Size::new(4, 4),
+        )
+        .into_styled(PrimitiveStyle::with_fill(SURFACE_CARD))
+        .draw(display);
+        let _ = Text::new("OOK/ASK", layout.point(175, 39), MonoTextStyle::new(&FONT_6X10, pri))
+            .draw(display);
+
+        let pk_bg = if disp_dbm > crate::modules::rf::cc1101::PEAK_RSSI_THRESHOLD_DBM {
+            WARN_AMBER
+        } else {
+            SURFACE_CARD
+        };
+        let pk_fg = if disp_dbm > crate::modules::rf::cc1101::PEAK_RSSI_THRESHOLD_DBM {
+            BG_DARK
+        } else {
+            TEXT_MUTED
+        };
+        let _ = RoundedRectangle::with_equal_corners(
+            Rectangle::new(layout.point(234, 28), layout.size(76, 16)),
+            Size::new(4, 4),
+        )
+        .into_styled(PrimitiveStyle::with_fill(pk_bg))
+        .draw(display);
+        let mut pk_buf: String<16> = String::new();
+        let _ = write!(pk_buf, "{} dBm", disp_dbm);
+        let _ = Text::new(&pk_buf, layout.point(244, 39), MonoTextStyle::new(&FONT_6X10, pk_fg))
+            .draw(display);
+
+        // Dark-card spectrum histogram box (Y: 48..126)
+        let _ = Rectangle::new(layout.point(10, 48), layout.size(300, 78))
+            .into_styled(PrimitiveStyle::with_fill(SURFACE_CARD))
+            .draw(display);
+        let _ = Rectangle::new(layout.point(10, 48), layout.size(300, 78))
+            .into_styled(PrimitiveStyle::with_stroke(BORDER_SUBTLE, 1))
+            .draw(display);
+
+        // Threshold dashed line (-75 dBm)
+        let thresh_y = 48 + 38;
+        let mut dx = 14;
+        while dx < 306 {
+            let _ = Line::new(layout.point(dx, thresh_y), layout.point(dx + 4, thresh_y))
+                .into_styled(PrimitiveStyle::with_stroke(WARN_AMBER, 1))
                 .draw(display);
+            dx += 8;
         }
 
         let peak_bar_idx = crate::modules::rf::cc1101::analyzer_bar_for_freq(peak_mhz);
         let hold_bar_idx = if self.analyzer_hold.locked {
-            Some(crate::modules::rf::cc1101::analyzer_bar_for_freq(
-                self.analyzer_hold.target_freq_mhz(self.analyzer_peak_idx),
-            ))
+            Some(crate::modules::rf::cc1101::analyzer_bar_for_freq(disp_mhz))
         } else {
             None
         };
         for (i, &rssi) in self.analyzer_rssi.iter().enumerate() {
-            let x = 14 + (i as i32 * 42);
+            let x = 20 + (i as i32 * 41);
             let norm = (rssi.clamp(-120, -20) + 120) as i32;
-            let h = ((norm * 80) / 100).max(2);
+            let h = ((norm * 60) / 100).max(2);
             let color = if i == peak_bar_idx
-                && self.analyzer_peak_dbm
-                    > crate::modules::rf::cc1101::PEAK_RSSI_THRESHOLD_DBM
+                && self.analyzer_peak_dbm > crate::modules::rf::cc1101::PEAK_RSSI_THRESHOLD_DBM
             {
-                warn
+                WARN_AMBER
             } else {
-                pri
+                SIGNAL_GREEN
             };
-            let _ = Rectangle::new(layout.point(x, 142 - h), layout.size(26, h as u32))
+            let _ = Rectangle::new(layout.point(x, 114 - h), layout.size(26, h as u32))
                 .into_styled(PrimitiveStyle::with_fill(color))
                 .draw(display);
             if hold_bar_idx == Some(i) {
                 let h_norm = (self.analyzer_hold.hold_dbm.clamp(-120, -20) + 120) as i32;
-                let hh = ((h_norm * 80) / 100).max(2);
-                let _ = Rectangle::new(layout.point(x - 1, 142 - hh), layout.size(28, 2))
-                    .into_styled(PrimitiveStyle::with_fill(warn))
+                let hh = ((h_norm * 60) / 100).max(2);
+                let _ = Rectangle::new(layout.point(x - 1, 114 - hh), layout.size(28, 2))
+                    .into_styled(PrimitiveStyle::with_fill(pri))
                     .draw(display);
             }
-            let _ = Text::new(LABELS[i], layout.point(x + 3, 156), text_sec).draw(display);
+            let _ = Text::new(
+                LABELS[i],
+                layout.point(x + 4, 124),
+                MonoTextStyle::new(&FONT_6X10, TEXT_MUTED),
+            )
+            .draw(display);
         }
+
+        let mut strip: String<52> = String::new();
+        let _ = write!(
+            strip,
+            "LIVE:{}dBm | HOLD:{} | MOD:AM650",
+            self.analyzer_peak_dbm,
+            if self.analyzer_hold.locked { "LOCK" } else { "SCAN" }
+        );
+        let _ = Text::new(
+            &strip,
+            layout.point(10, 140),
+            MonoTextStyle::new(&FONT_6X10, TEXT_MUTED),
+        )
+        .draw(display);
     }
 
     #[cfg(target_arch = "xtensa")]

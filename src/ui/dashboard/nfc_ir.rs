@@ -197,6 +197,7 @@ impl DashboardState {
     }
 
     #[cfg(target_arch = "xtensa")]
+    #[inline(never)]
     pub(super) fn draw_nfc_live(
         &self,
         display: &mut impl DisplayPort,
@@ -330,31 +331,84 @@ impl DashboardState {
                 if dev_type == NfcDeviceType::Srix4k {
                     let _ = write!(l3, "Proto: ISO14443-2B (ST25TB)");
                     let _ = write!(l4, "SRIX4K: {}x32b (OTP:0-6)", self.nfc_pages);
+                    let _ = Text::new(&l1, layout.point(10, 56), text_pri).draw(display);
+                    let _ = Text::new(&l2, layout.point(10, 74), text_sec).draw(display);
+                    let _ = Text::new(&l3, layout.point(10, 92), text_sec).draw(display);
+                    let _ = Text::new(&l4, layout.point(10, 110), text_chg).draw(display);
                 } else {
+                    use crate::ui::theme::{
+                        BORDER_SUBTLE, SIGNAL_GREEN, SURFACE_CARD, TEXT_HIGH, TEXT_MUTED,
+                    };
+                    use embedded_graphics::primitives::{Circle, RoundedRectangle};
+
+                    // Header: UID / ATQA / SAK
                     let _ = write!(
                         l3,
-                        "ATQA:{:02X}{:02X} SAK:{:02X} ATS:{}B",
+                        "{}  ATQA:{:02X}{:02X} SAK:{:02X}",
+                        l2.as_str(),
                         self.last_nfc_atqa[0],
                         self.last_nfc_atqa[1],
-                        self.last_nfc_sak,
-                        ats_len
+                        self.last_nfc_sak
                     );
+                    let _ = Text::new(&l3, layout.point(10, 52), text_pri).draw(display);
+
+                    // 16-sector status dot matrix card (Y: 58..126)
+                    let _ = RoundedRectangle::with_equal_corners(
+                        Rectangle::new(layout.point(10, 58), layout.size(300, 68)),
+                        Size::new(5, 5),
+                    )
+                    .into_styled(PrimitiveStyle::with_fill(SURFACE_CARD))
+                    .draw(display);
+                    let _ = RoundedRectangle::with_equal_corners(
+                        Rectangle::new(layout.point(10, 58), layout.size(300, 68)),
+                        Size::new(5, 5),
+                    )
+                    .into_styled(PrimitiveStyle::with_stroke(BORDER_SUBTLE, 1))
+                    .draw(display);
+
+                    let cracked_sectors = (self.nfc_blocks as usize / 4).min(16);
+                    for sec in 0..16usize {
+                        let col = (sec % 4) as i32;
+                        let row = (sec / 4) as i32;
+                        let x = 16 + col * 74;
+                        let y = 63 + row * 16;
+                        let ok = sec < cracked_sectors;
+                        let _ = Circle::new(layout.point(x, y + 2), 6)
+                            .into_styled(PrimitiveStyle::with_fill(if ok {
+                                SIGNAL_GREEN
+                            } else {
+                                BORDER_SUBTLE
+                            }))
+                            .draw(display);
+                        let mut sl: String<12> = String::new();
+                        if ok {
+                            let _ = write!(sl, "S{:02} A:OK", sec);
+                        } else {
+                            let _ = write!(sl, "S{:02} ----", sec);
+                        }
+                        let _ = Text::new(
+                            &sl,
+                            layout.point(x + 10, y + 8),
+                            MonoTextStyle::new(&FONT_6X10, if ok { TEXT_HIGH } else { TEXT_MUTED }),
+                        )
+                        .draw(display);
+                    }
+
                     let _ = write!(
                         l4,
-                        "Dump: {} blks / {} pgs",
-                        self.nfc_blocks, self.nfc_pages
+                        "{}  DUMP: {}b/{}p  ATS:{}B",
+                        dev_type.flipper_name(),
+                        self.nfc_blocks,
+                        self.nfc_pages,
+                        ats_len
                     );
+                    let _ = Text::new(
+                        &l4,
+                        layout.point(10, 140),
+                        MonoTextStyle::new(&FONT_6X10, SIGNAL_GREEN),
+                    )
+                    .draw(display);
                 }
-                let _ = Text::new(&l1, layout.point(10, 56), text_pri).draw(display);
-                let _ = Text::new(&l2, layout.point(10, 74), text_sec).draw(display);
-                let _ = Text::new(&l3, layout.point(10, 92), text_sec).draw(display);
-                let _ = Text::new(&l4, layout.point(10, 110), text_chg).draw(display);
-                let hint = if self.nfc_blocks > 0 || self.nfc_pages > 0 {
-                    "[ENC:Inspect SEL:Scan H:Save]"
-                } else {
-                    "[SEL: Rescan  HOLD: Save .nfc]"
-                };
-                let _ = Text::new(hint, layout.point(10, 144), text_sec).draw(display);
             }
         } else {
             let scan_msg = match self.active_title {
