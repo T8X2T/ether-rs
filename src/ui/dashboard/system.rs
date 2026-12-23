@@ -23,6 +23,7 @@ impl DashboardState {
 
 
     #[cfg(target_arch = "xtensa")]
+    #[inline(never)]
     pub(super) fn draw_header(
         &self,
         display: &mut impl DisplayPort,
@@ -30,72 +31,235 @@ impl DashboardState {
         strip_y: u16,
         p: &DrawPalette,
     ) {
-        let (pri, dim, warn, text_pri, text_sec, text_sel, text_warn, text_chg) = (
-            p.pri, p.dim, p.warn, p.text_pri, p.text_sec, p.text_sel, p.text_warn, p.text_chg,
-        );
+        use crate::ui::theme::{BORDER_SUBTLE, SIGNAL_GREEN, SURFACE_CARD, TEXT_HIGH, TEXT_MUTED, WARN_AMBER};
+        let (pri, warn, text_pri, text_sel, text_warn) =
+            (p.pri, p.warn, p.text_pri, p.text_sel, p.text_warn);
         if strip_y < layout.header().bottom() {
             if let Some(sec_left) = self.sleep_countdown {
-                let _ = Rectangle::new(layout.point(0, 0), layout.panel_size(0, 0, 22))
+                let _ = Rectangle::new(layout.point(0, 0), layout.panel_size(0, 0, 24))
                     .into_styled(PrimitiveStyle::with_fill(warn))
                     .draw(display);
                 let mut msg: String<32> = String::new();
                 let _ = write!(msg, "DEEP SLEEP IN {}/3", sec_left);
                 let _ = Text::new(&msg, layout.header_point(96), text_sel).draw(display);
             } else if let Some(toast) = self.toast_msg {
-                let _ = Rectangle::new(layout.point(0, 0), layout.panel_size(0, 0, 22))
+                let _ = Rectangle::new(layout.point(0, 0), layout.panel_size(0, 0, 24))
                     .into_styled(PrimitiveStyle::with_fill(pri))
                     .draw(display);
                 let _ = Text::new(toast, layout.header_point(8), text_sel).draw(display);
             } else {
-                let _ = Text::new(self.active_title, layout.header_point(6), text_pri)
+                let _ = Rectangle::new(layout.point(0, 0), layout.panel_size(0, 0, 24))
+                    .into_styled(PrimitiveStyle::with_fill(SURFACE_CARD))
+                    .draw(display);
+                let _ = Text::new(self.active_title, layout.header_point(8), text_pri)
                     .draw(display);
 
                 if BOARD_CAPABILITIES.sd {
-                    let sd_style = if self.sd_mounted { text_pri } else { text_warn };
+                    let sd_style = if self.sd_mounted {
+                        MonoTextStyle::new(&FONT_6X10, SIGNAL_GREEN)
+                    } else {
+                        text_warn
+                    };
                     let _ = Text::new(
-                        if self.sd_mounted { "SD:OK" } else { "NO SD" },
-                        layout.header_point(164),
+                        if self.sd_mounted { "SD[OK]" } else { "NO SD" },
+                        layout.header_point(202),
                         sd_style,
                     )
                     .draw(display);
                 }
 
                 if BOARD_CAPABILITIES.battery_gauge {
-                    let mut bat: String<24> = String::new();
-                    format_battery_status(
-                        self.battery_soc,
-                        self.battery_mv,
-                        self.battery_charging,
-                        &mut bat,
-                    );
-                    let bat_style = if self.battery_charging {
-                        text_chg
+                    // Graphical battery icon + % (matches tools/ui-sim status bar)
+                    let bat_x = 250;
+                    let bat_y = 7;
+                    let _ = Rectangle::new(layout.point(bat_x, bat_y), layout.size(22, 10))
+                        .into_styled(PrimitiveStyle::with_stroke(TEXT_MUTED, 1))
+                        .draw(display);
+                    let _ = Rectangle::new(layout.point(bat_x + 22, bat_y + 3), layout.size(2, 4))
+                        .into_styled(PrimitiveStyle::with_fill(TEXT_MUTED))
+                        .draw(display);
+                    let fill_w = ((self.battery_soc.min(100) as u32) * 18) / 100;
+                    let fill_col = if self.battery_charging {
+                        SIGNAL_GREEN
+                    } else if self.battery_soc <= 20 {
+                        WARN_AMBER
                     } else {
-                        text_sec
+                        pri
                     };
-                    let _ = Text::new(&bat, layout.header_point(204), bat_style).draw(display);
+                    if fill_w > 0 {
+                        let _ = Rectangle::new(
+                            layout.point(bat_x + 2, bat_y + 2),
+                            layout.size(fill_w, 6),
+                        )
+                        .into_styled(PrimitiveStyle::with_fill(fill_col))
+                        .draw(display);
+                    }
+                    let mut pct: String<8> = String::new();
+                    let _ = write!(pct, "{}%", self.battery_soc.min(100));
+                    let _ = Text::new(
+                        &pct,
+                        layout.header_point(278),
+                        MonoTextStyle::new(&FONT_6X10, TEXT_HIGH),
+                    )
+                    .draw(display);
                 }
             }
 
             let _ = Line::new(
-                layout.point(0, 21),
-                layout.point(DESIGN_WIDTH as i32 - 1, 21),
+                layout.point(0, 23),
+                layout.point(DESIGN_WIDTH as i32 - 1, 23),
             )
-            .into_styled(PrimitiveStyle::with_stroke(dim, 1))
+            .into_styled(PrimitiveStyle::with_stroke(BORDER_SUBTLE, 1))
             .draw(display);
         }
     }
 
     #[cfg(target_arch = "xtensa")]
+    #[inline(never)]
+    pub(super) fn draw_footer(
+        &self,
+        display: &mut impl DisplayPort,
+        layout: &Layout,
+        strip_y: u16,
+        _p: &DrawPalette,
+    ) {
+        use crate::ui::theme::{BORDER_SUBTLE, SURFACE_CARD, TEXT_MUTED, grid_page_info};
+        let footer_y = layout.footer().y;
+        if strip_y.saturating_add(STRIP_HEIGHT) <= footer_y {
+            return;
+        }
+        // Full-screen QWERTY keyboard uses Y: 24..170 for key rows
+        if self.active_view == ActiveView::QwertyKeyboard {
+            return;
+        }
+        let _ = Rectangle::new(layout.point(0, 146), layout.panel_size(0, 0, 24))
+            .into_styled(PrimitiveStyle::with_fill(SURFACE_CARD))
+            .draw(display);
+        let _ = Line::new(
+            layout.point(0, 146),
+            layout.point(DESIGN_WIDTH as i32 - 1, 146),
+        )
+        .into_styled(PrimitiveStyle::with_stroke(BORDER_SUBTLE, 1))
+        .draw(display);
+
+        let muted = MonoTextStyle::new(&FONT_6X10, TEXT_MUTED);
+        if self.active_view == ActiveView::Menu && self.nav.current == MenuId::Root {
+            let (page, total_pages, _) =
+                grid_page_info(self.nav.selected, self.nav.list.as_slice().len());
+            let mut hint: String<52> = String::new();
+            let _ = write!(
+                hint,
+                "[TURN] NAV  [PRESS] OPEN  P{}/{}",
+                page + 1,
+                total_pages
+            );
+            let _ = Text::new(&hint, layout.point(8, 161), muted).draw(display);
+            return;
+        }
+        let hints = match self.active_view {
+            ActiveView::Menu => "[TURN] NAV  [PRESS] SELECT  [BACK] UP",
+            ActiveView::SubGhzAnalyzer => "[PRESS] RAW CAPTURE  *  [BACK] EXIT",
+            ActiveView::SubGhzLive => "[PRESS] TX REPLAY  [HOLD] SAVE  [BACK] EXIT",
+            ActiveView::SubGhzWaterfall => "[TURN] CUR  [PRESS] RX  [HOLD] BAND",
+            ActiveView::BatteryPmic => "[PRESS] TOGGLE OTG 5V  *  [BACK] EXIT",
+            ActiveView::WifiScan => "[TURN] AP  [PRESS] INFO  [BACK] EXIT",
+            ActiveView::BleTrackerRadar => "AIRTAG/SMARTTAG/TILE  *  [BACK] EXIT",
+            ActiveView::UsbDucky => "BADUSB DUCKY RUNNER  *  [BACK] ABORT",
+            ActiveView::NfcLive => "[PRESS] INSPECT  [HOLD] SAVE  [BACK] EXIT",
+            ActiveView::FileBrowser(_) => "[PRESS] OPEN  [HOLD] ACTIONS  [BACK] UP",
+            _ => "[TURN] NAV  [PRESS] ACTION  [BACK] EXIT",
+        };
+        let _ = Text::new(hints, layout.point(8, 161), muted).draw(display);
+    }
+
+    #[cfg(target_arch = "xtensa")]
+    #[inline(never)]
     pub(super) fn draw_menu(
         &self,
         display: &mut impl DisplayPort,
         layout: &Layout,
         p: &DrawPalette,
     ) {
-        let (pri, dim, text_pri, text_sec, text_sel) =
-            (p.pri, p.dim, p.text_pri, p.text_sec, p.text_sel);
-        let visible_rows = layout.visible_rows(28, 26, 22, false);
+        use crate::ui::icons::{
+            ICON_AUDIO, ICON_BADUSB, ICON_BLE, ICON_CONFIG, ICON_EXTERNAL, ICON_INFRARED,
+            ICON_NFC, ICON_POWER, ICON_QUICK, ICON_SCRIPTS, ICON_SD, ICON_SUBGHZ, ICON_WIFI,
+            draw_icon,
+        };
+        use crate::ui::theme::{
+            ACCENT_CYAN_DIM, BORDER_SUBTLE, GRID_PAGE_SIZE, SURFACE_CARD, TEXT_HIGH, TEXT_MUTED,
+            grid_page_info, grid_slot_rect,
+        };
+        use embedded_graphics::primitives::RoundedRectangle;
+
+        let (pri, text_pri) = (p.pri, p.text_pri);
+
+        if self.nav.current == MenuId::Root {
+            let items = self.nav.list.as_slice();
+            let (_, _, page_start) = grid_page_info(self.nav.selected, items.len());
+            for (slot, (idx, entry)) in items
+                .iter()
+                .enumerate()
+                .skip(page_start)
+                .take(GRID_PAGE_SIZE)
+                .enumerate()
+            {
+                let (x, y, w, h) = grid_slot_rect(slot);
+                let is_sel = idx == self.nav.selected;
+                let rect = Rectangle::new(layout.point(x, y), layout.size(w, h));
+                let bg = if is_sel { ACCENT_CYAN_DIM } else { SURFACE_CARD };
+                let border = if is_sel { pri } else { BORDER_SUBTLE };
+                let _ = RoundedRectangle::with_equal_corners(rect, Size::new(6, 6))
+                    .into_styled(PrimitiveStyle::with_fill(bg))
+                    .draw(display);
+                let _ = RoundedRectangle::with_equal_corners(rect, Size::new(6, 6))
+                    .into_styled(PrimitiveStyle::with_stroke(border, if is_sel { 2 } else { 1 }))
+                    .draw(display);
+                if is_sel {
+                    let _ = Rectangle::new(
+                        layout.point(x + 10, y + 2),
+                        layout.size(w.saturating_sub(20), 2),
+                    )
+                    .into_styled(PrimitiveStyle::with_fill(pri))
+                    .draw(display);
+                }
+
+                let icon: &[u8; 32] = match entry.action {
+                    MenuAction::OpenSubmenu(MenuId::Wifi) => &ICON_WIFI,
+                    MenuAction::OpenSubmenu(MenuId::Ble) => &ICON_BLE,
+                    MenuAction::OpenSubmenu(MenuId::SubGhz) => &ICON_SUBGHZ,
+                    MenuAction::OpenSubmenu(MenuId::UsbHid) => &ICON_BADUSB,
+                    MenuAction::OpenSubmenu(MenuId::Infrared) => &ICON_INFRARED,
+                    MenuAction::OpenSubmenu(MenuId::Nfc) => &ICON_NFC,
+                    MenuAction::OpenSubmenu(MenuId::Scripts) => &ICON_SCRIPTS,
+                    MenuAction::ConfigBatteryPmic => &ICON_POWER,
+                    MenuAction::OpenSubmenu(MenuId::QuickLaunch) => &ICON_QUICK,
+                    MenuAction::OpenSubmenu(MenuId::Files) => &ICON_SD,
+                    MenuAction::OpenSubmenu(MenuId::Audio) => &ICON_AUDIO,
+                    MenuAction::OpenSubmenu(MenuId::External) => &ICON_EXTERNAL,
+                    _ => &ICON_CONFIG,
+                };
+                draw_icon(
+                    display,
+                    icon,
+                    layout.point(x + (w as i32 - 16) / 2, y + 10),
+                    if is_sel { pri } else { TEXT_MUTED },
+                );
+
+                let lbl = entry.label;
+                let text_w = (lbl.len() as i32) * 6;
+                let tx = x + ((w as i32 - text_w) / 2).max(2);
+                let _ = Text::new(
+                    lbl,
+                    layout.point(tx, y + 42),
+                    MonoTextStyle::new(&FONT_6X10, if is_sel { TEXT_HIGH } else { TEXT_MUTED }),
+                )
+                .draw(display);
+            }
+            return;
+        }
+
+        // Submenus: dark-card rows strictly inside Y: 24..146 (4 visible rows * 28 px = 112 px)
+        let visible_rows = 4usize;
         let start = visible_window_start(self.nav.selected, visible_rows);
         for (row, entry) in self
             .nav
@@ -106,21 +270,28 @@ impl DashboardState {
             .skip(start)
             .take(visible_rows)
         {
-            let y = 28 + ((row - start) as i32 * 26);
-            let rect = Rectangle::new(layout.point(8, y), layout.panel_size(8, 8, 22));
-            if row == self.nav.selected {
-                let _ = rect
-                    .into_styled(PrimitiveStyle::with_fill(pri))
-                    .draw(display);
-                let _ = Text::new(entry.label, layout.point(16, y + 14), text_sel)
-                    .draw(display);
-            } else {
-                let _ = rect
-                    .into_styled(PrimitiveStyle::with_stroke(dim, 1))
-                    .draw(display);
-                let _ = Text::new(entry.label, layout.point(16, y + 14), text_sec)
-                    .draw(display);
-            }
+            let y = 30 + ((row - start) as i32 * 28);
+            let is_sel = row == self.nav.selected;
+            let rect = Rectangle::new(layout.point(8, y), layout.panel_size(8, 8, 24));
+            let _ = RoundedRectangle::with_equal_corners(rect, Size::new(4, 4))
+                .into_styled(PrimitiveStyle::with_fill(if is_sel {
+                    ACCENT_CYAN_DIM
+                } else {
+                    SURFACE_CARD
+                }))
+                .draw(display);
+            let _ = RoundedRectangle::with_equal_corners(rect, Size::new(4, 4))
+                .into_styled(PrimitiveStyle::with_stroke(
+                    if is_sel { pri } else { BORDER_SUBTLE },
+                    if is_sel { 2 } else { 1 },
+                ))
+                .draw(display);
+            let _ = Text::new(
+                entry.label,
+                layout.point(16, y + 15),
+                MonoTextStyle::new(&FONT_6X10, if is_sel { TEXT_HIGH } else { TEXT_MUTED }),
+            )
+            .draw(display);
             if matches!(
                 entry.action,
                 MenuAction::ConfigDisplayBrightness
@@ -134,11 +305,6 @@ impl DashboardState {
                     | MenuAction::SubGhzCycleFreq
                     | MenuAction::WifiToggleHopMode
             ) {
-                let st = if row == self.nav.selected {
-                    text_sel
-                } else {
-                    text_pri
-                };
                 let mut badge: String<12> = String::new();
                 match entry.action {
                     MenuAction::ConfigDisplayBrightness => {
@@ -188,7 +354,7 @@ impl DashboardState {
                     }
                     _ => {}
                 }
-                let _ = Text::new(&badge, layout.point(242, y + 14), st).draw(display);
+                let _ = Text::new(&badge, layout.point(242, y + 15), text_pri).draw(display);
             }
         }
     }

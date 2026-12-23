@@ -54,7 +54,7 @@ impl Layout {
     pub const fn new(width: u16, height: u16, font: FontMetrics) -> Self {
         let width = if width == 0 { 1 } else { width };
         let height = if height == 0 { 1 } else { height };
-        let scaled_header = scale_u16(22, height, DESIGN_HEIGHT);
+        let scaled_header = scale_u16(24, height, DESIGN_HEIGHT);
         let header_height = if scaled_header == 0 {
             1
         } else if scaled_header > height {
@@ -62,7 +62,7 @@ impl Layout {
         } else {
             scaled_header
         };
-        let scaled_footer_y = scale_u16(152, height, DESIGN_HEIGHT);
+        let scaled_footer_y = scale_u16(146, height, DESIGN_HEIGHT);
         let footer_y = if scaled_footer_y < header_height {
             header_height
         } else if scaled_footer_y > height {
@@ -284,10 +284,10 @@ mod tests {
         );
         assert_eq!(layout.point(319, 169), Point::new(319, 169));
         assert_eq!(layout.size(304, 22), Size::new(304, 22));
-        assert_eq!(layout.header().height, 22);
-        assert_eq!(layout.footer().y, 152);
+        assert_eq!(layout.header().height, 24);
+        assert_eq!(layout.footer().y, 146);
         assert_eq!(layout.header_point(6), Point::new(6, 14));
-        assert_eq!(layout.footer_point(10, 6), Point::new(10, 158));
+        assert_eq!(layout.footer_point(10, 6), Point::new(10, 152));
         assert_eq!(layout.row_height(8), 18);
         assert_eq!(layout.row_height(12), 22);
         let clipped = layout.clipped_rect(300, 160, 50, 30);

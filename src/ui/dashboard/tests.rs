@@ -9,7 +9,7 @@ fn hierarchical_menu_enter_back_and_wrap() {
     assert_eq!(dash.nav.selected, 0);
 
     dash.move_selection(-1);
-    assert_eq!(dash.nav.selected, 13);
+    assert_eq!(dash.nav.selected, 12);
     assert_eq!(dash.nav.selected_item().unwrap().label, "Config / Info");
 
     assert_eq!(dash.select(), None);
@@ -25,7 +25,7 @@ fn hierarchical_menu_enter_back_and_wrap() {
 
     assert!(dash.back());
     assert_eq!(dash.nav.current, MenuId::Root);
-    assert_eq!(dash.nav.selected, 13);
+    assert_eq!(dash.nav.selected, 12);
     assert!(!dash.back());
 }
 
@@ -35,7 +35,11 @@ fn led_color_and_brightness_cycle_independently() {
     assert_eq!(dash.led_color, LedColor::Teal);
     assert_eq!(dash.led_brightness, LedBrightness::Pct25);
 
-    dash.move_selection(8);
+    // Enter Config / Info (index 12) -> LED Color (index 9) / LED Brightness (index 10)
+    dash.move_selection(-1);
+    assert_eq!(dash.select(), None);
+    assert_eq!(dash.nav.current, MenuId::Config);
+    dash.move_selection(9);
     assert_eq!(dash.select(), Some(MenuAction::ConfigLedColor));
     assert_eq!(dash.led_color, LedColor::Purple);
     assert_eq!(dash.select(), Some(MenuAction::ConfigLedColor));
@@ -58,7 +62,7 @@ fn sd_explorer_arbitrary_path_capacity_and_preview() {
     dash.set_sd_capacity(32 * 1_073_741_824);
     assert_eq!(dash.sd_cap_label.as_str(), "32.0 GB");
 
-    dash.move_selection(7);
+    dash.move_selection(9);
     assert_eq!(dash.select(), None);
     assert_eq!(dash.nav.current, MenuId::Files);
 
@@ -132,7 +136,7 @@ fn sd_explorer_arbitrary_path_capacity_and_preview() {
 #[test]
 fn subghz_menu_and_freq_cycle() {
     let mut dash = DashboardState::new();
-    dash.move_selection(1);
+    dash.move_selection(2);
     assert_eq!(dash.select(), None);
     assert_eq!(dash.nav.current, MenuId::SubGhz);
 
@@ -239,7 +243,7 @@ fn interactive_views_select_scroll_and_back() {
 #[test]
 fn ir_and_nfc_menus_open_live_and_saved_views() {
     let mut dash = DashboardState::new();
-    dash.move_selection(2);
+    dash.move_selection(4);
     assert_eq!(dash.select(), None);
     assert_eq!(dash.nav.current, MenuId::Infrared);
 
@@ -476,8 +480,8 @@ fn subghz_waterfall_and_custom_tx_builder_flow() {
     assert_eq!(step_valid_cc1101_freq(387.0, -1), 350.0);
 
     let mut dash = DashboardState::new();
-    // Enter Sub-GHz (index 1 after Quick Launch) -> Spectrum Waterfall (index 2)
-    dash.move_selection(1);
+    // Enter Sub-GHz (index 2 on Page 1) -> Spectrum Waterfall (index 2)
+    dash.move_selection(2);
     assert_eq!(dash.select(), None);
     dash.move_selection(2);
     assert_eq!(dash.select(), Some(MenuAction::SubGhzWaterfall));
