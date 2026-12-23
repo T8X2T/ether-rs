@@ -1,9 +1,11 @@
+use crate::storage::flipper_fs::{DEFAULT_FAVORITES, FavoriteTool};
 use heapless::Vec;
 
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuId {
     Root,
+    QuickLaunch,
     SubGhz,
     Infrared,
     Nfc,
@@ -21,6 +23,7 @@ impl MenuId {
     pub const fn title(self) -> &'static str {
         match self {
             Self::Root => "ETHER-RS // FULL",
+            Self::QuickLaunch => "Quick Launch",
             Self::SubGhz => "Sub-GHz (CC1101)",
             Self::Infrared => "Infrared (RMT)",
             Self::Nfc => "RFID / NFC (PN532)",
@@ -156,6 +159,7 @@ pub fn build_menu(id: MenuId) -> OptionList<16> {
     let mut list = OptionList::new(id.title());
     match id {
         MenuId::Root => {
+            list.push("Quick Launch", MenuAction::OpenSubmenu(MenuId::QuickLaunch));
             #[cfg(feature = "has-cc1101")]
             list.push("Sub-GHz", MenuAction::OpenSubmenu(MenuId::SubGhz));
             #[cfg(feature = "has-ir")]
@@ -183,6 +187,9 @@ pub fn build_menu(id: MenuId) -> OptionList<16> {
             list.push("External / 2.4G", MenuAction::OpenSubmenu(MenuId::External));
             list.push("Scripts (.js)", MenuAction::OpenSubmenu(MenuId::Scripts))
                 .push("Config / Info", MenuAction::OpenSubmenu(MenuId::Config));
+        }
+        MenuId::QuickLaunch => {
+            return build_quick_launch_menu(&DEFAULT_FAVORITES);
         }
         MenuId::SubGhz => {
             #[cfg(feature = "has-cc1101")]
@@ -314,6 +321,23 @@ pub fn build_menu(id: MenuId) -> OptionList<16> {
     list
 }
 
+pub fn build_quick_launch_menu(favorites: &[FavoriteTool; 5]) -> OptionList<16> {
+    let mut list = OptionList::new(MenuId::QuickLaunch.title());
+    for &fav in favorites {
+        let action = match fav {
+            FavoriteTool::TvBGone => MenuAction::IrTvBGone,
+            FavoriteTool::FreqAnalyzer => MenuAction::SubGhzFreqAnalyzer,
+            FavoriteTool::WifiScan => MenuAction::WifiScanAps,
+            FavoriteTool::NfcRead => MenuAction::NfcReadTag,
+            FavoriteTool::PowerDiag => MenuAction::ConfigBatteryPmic,
+            FavoriteTool::BleRadar => MenuAction::BleTrackerDetector,
+            FavoriteTool::PowerOff => MenuAction::ConfigPowerOff,
+        };
+        list.push(fav.label(), action);
+    }
+    list
+}
+
 pub struct MenuNavigator {
     pub current: MenuId,
     pub list: OptionList<16>,
@@ -403,7 +427,8 @@ mod tests {
     fn option_list_builder_and_navigator() {
         let mut nav = MenuNavigator::new();
         assert_eq!(nav.current, MenuId::Root);
-        assert_eq!(nav.list.as_slice().len(), 13);
+        assert_eq!(nav.list.as_slice().len(), 14);
+        assert_eq!(nav.selected_item().unwrap().label, "Quick Launch");
 
         nav.move_by(-1);
         assert_eq!(nav.selected_item().unwrap().label, "Config / Info");
@@ -448,7 +473,7 @@ mod tests {
 
         assert!(nav.pop());
         assert_eq!(nav.current, MenuId::Root);
-        assert_eq!(nav.selected, 12);
+        assert_eq!(nav.selected, 13);
 
         let files = build_menu(MenuId::Files);
         assert_eq!(files.as_slice().len(), 7);

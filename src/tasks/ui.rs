@@ -265,6 +265,7 @@ async fn sync_and_save_config(dash: &DashboardState) {
         cfg.keymap = dash.keymap;
         cfg.volume = dash.volume;
         cfg.ir_pin_mode = dash.ir_pin_mode;
+        cfg.favorites = dash.favorites;
         cfg.wifi_sta_ssid = dash.wifi_sta_ssid.clone();
         cfg.wifi_sta_pass = dash.wifi_sta_pass.clone();
     }
@@ -285,6 +286,7 @@ fn apply_config_to_dashboard(dash: &mut DashboardState, cfg: &DeviceConfig) {
     dash.keymap = cfg.keymap;
     dash.volume = cfg.volume;
     dash.ir_pin_mode = cfg.ir_pin_mode;
+    dash.favorites = cfg.favorites;
     dash.wifi_sta_ssid = cfg.wifi_sta_ssid.clone();
     dash.wifi_sta_pass = cfg.wifi_sta_pass.clone();
     set_active_keymap(dash.keymap);
