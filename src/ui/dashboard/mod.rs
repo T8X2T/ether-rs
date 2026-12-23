@@ -836,7 +836,6 @@ impl DashboardState {
     ) {
         let p = DrawPalette::from_theme(self.theme, layout, false);
         self.draw_header(display, layout, strip_y, &p);
-        self.draw_footer(display, layout, strip_y, &p);
 
         match self.active_view {
             ActiveView::Menu => self.draw_menu(display, layout, &p),
@@ -882,6 +881,7 @@ impl DashboardState {
             | ActiveView::ExtCan
             | ActiveView::ScriptRunner => {}
         }
+        self.draw_footer(display, layout, strip_y, &p);
     }
 
     #[cfg(target_arch = "xtensa")]
@@ -912,5 +912,6 @@ impl DashboardState {
             ActiveView::ScriptRunner => self.draw_script_runner(display, layout, &p).await,
             _ => {}
         }
+        self.draw_footer(display, layout, strip_y, &p);
     }
 }

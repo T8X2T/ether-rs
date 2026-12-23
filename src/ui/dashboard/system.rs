@@ -161,13 +161,45 @@ impl DashboardState {
             ActiveView::SubGhzAnalyzer => "[PRESS] RAW CAPTURE  *  [BACK] EXIT",
             ActiveView::SubGhzLive => "[PRESS] TX REPLAY  [HOLD] SAVE  [BACK] EXIT",
             ActiveView::SubGhzWaterfall => "[TURN] CUR  [PRESS] RX  [HOLD] BAND",
-            ActiveView::BatteryPmic => "[PRESS] TOGGLE OTG 5V  *  [BACK] EXIT",
-            ActiveView::WifiScan => "[TURN] AP  [PRESS] INFO  [BACK] EXIT",
+            ActiveView::SubGhzCustomTx => "[TURN] FIELD  [PRESS] EDIT  [HOLD] TX",
+            ActiveView::IrLive => "[PRESS] TX REPLAY  [HOLD] SAVE  [BACK] EXIT",
+            ActiveView::IrTvBGone => "TV-B-GONE SWEEP  *  [BACK] ABORT",
+            ActiveView::IrUniversal => "[TURN] CAT  [PRESS] SWEEP  [BACK] STOP",
+            ActiveView::NfcLive => "[PRESS] INSPECT/SCAN  [HOLD] SAVE  [BACK] EXIT",
+            ActiveView::NfcInspector => "[TURN] SCROLL BLOCKS  *  [BACK] RETURN",
+            ActiveView::WifiScan => "[TURN] AP  [PRESS] DETAIL  [BACK] STOP",
+            ActiveView::WifiDetail => "[TURN] ACT  [PRESS] RUN  [BACK] SCAN",
+            ActiveView::WifiAttack => "WIFI OP ACTIVE  *  [BACK] STOP",
+            ActiveView::WifiWebUi => "[PRESS] EDIT AP  *  [BACK] STOP SOFTAP",
+            ActiveView::WifiMonitor => "13-CH MONITOR  *  [BACK] STOP",
+            ActiveView::WifiProbeSniffer => "[TURN] SCROLL PROBES  *  [BACK] STOP",
+            ActiveView::Wardriving => "WIGLE CSV LOGGER  *  [BACK] STOP",
+            ActiveView::BleLive { advert_mode: true } => "BLE ADVERT ACTIVE  *  [BACK] STOP",
+            ActiveView::BleLive { advert_mode: false } => "[TURN] DEV  [PRESS] INFO  [BACK] STOP",
+            ActiveView::BleDetail => "BLE DEVICE INFO  *  [BACK] RETURN",
             ActiveView::BleTrackerRadar => "AIRTAG/SMARTTAG/TILE  *  [BACK] EXIT",
-            ActiveView::UsbDucky => "BADUSB DUCKY RUNNER  *  [BACK] ABORT",
-            ActiveView::NfcLive => "[PRESS] INSPECT  [HOLD] SAVE  [BACK] EXIT",
+            ActiveView::UsbDucky => "[PRESS] RE-RUN  *  [BACK] ABORT",
+            ActiveView::UsbRemote => "[TURN] KEY  [PRESS] SEND  [BACK] EXIT",
+            ActiveView::UsbMsc => "USB MASS STORAGE  *  [BACK] EJECT",
+            ActiveView::AudioPlayer => "[TURN] TRACK  [PRESS] PLAY  [BACK] STOP",
+            ActiveView::AudioMic => "[PRESS] REC / STOP  *  [BACK] EXIT",
+            ActiveView::AudioSpectrum => "PDM MIC FFT  *  [BACK] STOP",
+            ActiveView::Nrf24Scanner => "2.4G 126-CH SCAN  *  [BACK] STOP",
+            ActiveView::Nrf24Sniffer => "[TURN] CH  [PRESS] RATE  [BACK] STOP",
+            ActiveView::ExtGps => "[PRESS] GPX LOG  [HOLD] BAUD  [BACK] EXIT",
+            ActiveView::ExtSensors => "GROVE I2C SENSORS  *  [BACK] EXIT",
+            ActiveView::ExtI2cScan => "[TURN] SCROLL  [PRESS] RESCAN  [BACK] EXIT",
+            ActiveView::ExtCan => "[TURN] FRAME  [PRESS] MODE  [BACK] STOP",
+            ActiveView::ScriptRunner => "SCRIPT VM ACTIVE  *  [BACK] STOP",
             ActiveView::FileBrowser(_) => "[PRESS] OPEN  [HOLD] ACTIONS  [BACK] UP",
-            _ => "[TURN] NAV  [PRESS] ACTION  [BACK] EXIT",
+            ActiveView::FilePreview => "[PRESS] RUN/VIEW  [HOLD] ACTIONS  [BACK] UP",
+            ActiveView::FileViewer => "[TURN] SCROLL PAGE  *  [BACK] RETURN",
+            ActiveView::FileActions => "[TURN] ACTION  [PRESS] OK  [BACK] CANCEL",
+            ActiveView::ConfirmDelete => "[PRESS] CONFIRM DEL  *  [BACK] CANCEL",
+            ActiveView::SdInfo => "[PRESS] REFRESH SD  *  [BACK] EXIT",
+            ActiveView::BatteryPmic => "[PRESS] TOGGLE OTG 5V  *  [BACK] EXIT",
+            ActiveView::DeviceInfo => "ETHER-RS SYSTEM INFO  *  [BACK] EXIT",
+            ActiveView::QwertyKeyboard => "",
         };
         let _ = Text::new(hints, layout.point(8, 161), muted).draw(display);
     }
@@ -956,11 +988,11 @@ impl DashboardState {
         let (text_pri, text_sec, text_chg) = (p.text_pri, p.text_sec, p.text_chg);
         let mut board_line: String<52> = String::new();
         let _ = write!(board_line, "Board : {}", BOARD_INFO.name);
-        let _ = Text::new(&board_line, layout.point(14, 42), text_pri).draw(display);
+        let _ = Text::new(&board_line, layout.point(14, 38), text_pri).draw(display);
         let temp_str = crate::sys::bus_logic::format_soc_temp_c(self.soc_temp_c_x10, "--.-C");
         let mut soc_line: String<44> = String::new();
         let _ = write!(soc_line, "SoC   : {}  ({})", BOARD_INFO.soc, temp_str);
-        let _ = Text::new(&soc_line, layout.point(14, 58), text_sec).draw(display);
+        let _ = Text::new(&soc_line, layout.point(14, 53), text_sec).draw(display);
         let mut ui_line: String<48> = String::new();
         let _ = write!(
             ui_line,
@@ -969,7 +1001,7 @@ impl DashboardState {
             self.rotation.label(),
             self.screen_timeout_s.label()
         );
-        let _ = Text::new(&ui_line, layout.point(14, 76), text_sec).draw(display);
+        let _ = Text::new(&ui_line, layout.point(14, 68), text_sec).draw(display);
         let mut cfg_line: String<48> = String::new();
         let _ = write!(
             cfg_line,
@@ -978,14 +1010,14 @@ impl DashboardState {
             self.keymap.label(),
             self.volume
         );
-        let _ = Text::new(&cfg_line, layout.point(14, 94), text_sec).draw(display);
+        let _ = Text::new(&cfg_line, layout.point(14, 83), text_sec).draw(display);
         let mut io_line: String<44> = String::new();
         let _ = write!(
             io_line,
             "Input : {} (ticks: {})",
             self.last_input_label, self.encoder_ticks
         );
-        let _ = Text::new(&io_line, layout.point(14, 112), text_chg).draw(display);
+        let _ = Text::new(&io_line, layout.point(14, 98), text_chg).draw(display);
         let mut hardware: String<42> = String::new();
         let mut radios: String<42> = String::new();
         let _ = hardware.push_str("HW:");
@@ -1038,8 +1070,8 @@ impl DashboardState {
         if radios.len() == 4 {
             let _ = radios.push_str(" none");
         }
-        let _ = Text::new(&hardware, layout.point(14, 132), text_sec).draw(display);
-        let _ = Text::new(&radios, layout.point(14, 148), text_sec).draw(display);
+        let _ = Text::new(&hardware, layout.point(14, 116), text_sec).draw(display);
+        let _ = Text::new(&radios, layout.point(14, 134), text_sec).draw(display);
     }
 
     #[cfg(all(target_arch = "xtensa", feature = "has-gps"))]
