@@ -61,7 +61,9 @@ pub struct Ws2812Ring {
 }
 
 impl Ws2812Ring {
-    pub fn new(pin: LedPin, tx_creator: LedTxChannel) -> Self {
+    pub fn new(mut pin: LedPin, tx_creator: LedTxChannel) -> Self {
+        // Hold IO14 (LED_DI) LOW before RMT attaches so VCC3V3 power-up cannot latch a glitch bit.
+        let _ = Output::new(pin.reborrow(), Level::Low, OutputConfig::default());
         let mut ring = Self {
             pin,
             tx: None,
@@ -106,10 +108,11 @@ impl Ws2812Ring {
     }
 
     pub async fn set_rgb(&mut self, rgb: Rgb, brightness: LedBrightness) -> bool {
-        self.write_all([rgb.scaled_brightness(brightness); LED_COUNT])
+        self.write_all(crate::hal::led::render_strip::<LED_COUNT>(rgb, brightness))
             .await
     }
 
+    #[allow(dead_code)]
     pub async fn set_color(&mut self, color: LedColor, brightness: LedBrightness) -> bool {
         self.set_rgb(color.base_color(), brightness).await
     }

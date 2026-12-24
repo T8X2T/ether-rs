@@ -12,12 +12,14 @@ use crate::{
 #[cfg(feature = "has-led")]
 use crate::{
     boards::board::{LED_COUNT, LedDevice, LedPin, LedTxChannel},
-    hal::led::{LedBrightness, LedColor, Rgb},
+    hal::led::{LedBrightness, LedControllerState, Rgb},
     sys::bus::{
         LED_COMMANDS, LED_CONFIG_READY, LED_RMT_RELEASED, LED_RMT_RETURN, LedCommand,
         RMT_BORROW_STATE, RmtBorrowState, SendCh0,
     },
 };
+#[cfg(feature = "has-led")]
+use embassy_futures::select::{Either, select};
 use crate::sys::{
     bus::{TELEMETRY_SNAPSHOT, store_soc_temp_c_x10},
     bus_logic::{celsius_to_decidegrees, tsens_raw_to_celsius},
@@ -258,50 +260,42 @@ pub async fn power_gauge_task(
 #[embassy_executor::task]
 pub async fn rgb_led_task(pin: LedPin, tx_creator: LedTxChannel) {
     let mut ring = LedDevice::new(pin, tx_creator);
-    let mut user_color = LedColor::Teal;
-    let mut user_brightness = LedBrightness::Pct25;
-    let mut override_rgb: Option<Rgb> = None;
+    let mut state = LedControllerState::new_boot_dark();
 
-    Timer::after(Duration::from_millis(10)).await;
-    // Keep the ring dark at boot until /ether/CONFIG.CFG is loaded (avoids default Teal flash).
-    let _ = ring
-        .set_rgb(Rgb { r: 0, g: 0, b: 0 }, LedBrightness::Pct0)
-        .await;
-
-    if let Ok((color, brightness)) =
-        embassy_time::with_timeout(Duration::from_millis(1200), LED_CONFIG_READY.wait()).await
-    {
-        user_color = color;
-        user_brightness = brightness;
-    }
-
-    if ring.set_color(user_color, user_brightness).await {
-        println!("[led] init ok ({} pixels)", LED_COUNT);
+    // Clean reset delay + double all-zero flush so WS2812C strip is guaranteed dark on boot
+    // (eliminates spurious blue/teal latch before SD /ether/CONFIG.CFG finishes loading).
+    Timer::after(Duration::from_millis(15)).await;
+    let _ = ring.write_all([Rgb { r: 0, g: 0, b: 0 }; LED_COUNT]).await;
+    Timer::after(Duration::from_millis(2)).await;
+    if ring.write_all(state.render_pixels::<LED_COUNT>()).await {
+        println!("[led] init ok ({} pixels, dark)", LED_COUNT);
     }
 
     loop {
-        match LED_COMMANDS.receive().await {
-            LedCommand::SetUser { color, brightness } => {
-                user_color = color;
-                user_brightness = brightness;
-                override_rgb = None;
-                let _ = ring.set_color(user_color, user_brightness).await;
+        match select(LED_COMMANDS.receive(), LED_CONFIG_READY.wait()).await {
+            Either::Second((color, brightness)) => {
+                state.apply_config(color, brightness);
+                let _ = ring.write_all(state.render_pixels::<LED_COUNT>()).await;
             }
-            LedCommand::SetOverride(rgb) => {
-                override_rgb = Some(rgb);
-                let _ = ring.set_rgb(rgb, user_brightness).await;
+            Either::First(LedCommand::SetUser { color, brightness }) => {
+                state.set_user(color, brightness);
+                let _ = ring.write_all(state.render_pixels::<LED_COUNT>()).await;
             }
-            LedCommand::RestoreUser => {
-                override_rgb = None;
-                let _ = ring.set_color(user_color, user_brightness).await;
+            Either::First(LedCommand::SetOverride(rgb)) => {
+                state.set_override(rgb);
+                let _ = ring.write_all(state.render_pixels::<LED_COUNT>()).await;
             }
-            LedCommand::ReleaseForTx => {
+            Either::First(LedCommand::RestoreUser) => {
+                state.restore_user();
+                let _ = ring.write_all(state.render_pixels::<LED_COUNT>()).await;
+            }
+            Either::First(LedCommand::ReleaseForTx) => {
                 let wanted = { *RMT_BORROW_STATE.lock().await == RmtBorrowState::Requested };
                 if !wanted {
                     continue;
                 }
-                let keep_off = matches!(override_rgb, Some(Rgb { r: 0, g: 0, b: 0 }));
-                if !keep_off {
+                let already_off = state.effective_rgb() == (Rgb { r: 0, g: 0, b: 0 });
+                if !already_off {
                     let _ = ring
                         .set_rgb(Rgb { r: 0, g: 0, b: 0 }, LedBrightness::Pct0)
                         .await;
@@ -324,12 +318,8 @@ pub async fn rgb_led_task(pin: LedPin, tx_creator: LedTxChannel) {
                     let SendCh0(ch0) = LED_RMT_RETURN.wait().await;
                     ring.reattach(ch0);
                 }
-                if !keep_off {
-                    if let Some(ov) = override_rgb {
-                        let _ = ring.set_rgb(ov, user_brightness).await;
-                    } else {
-                        let _ = ring.set_color(user_color, user_brightness).await;
-                    }
+                if !already_off {
+                    let _ = ring.write_all(state.render_pixels::<LED_COUNT>()).await;
                 }
             }
         }

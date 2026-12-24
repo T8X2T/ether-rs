@@ -207,6 +207,10 @@ impl Rgb {
 
     #[inline]
     pub const fn scaled_brightness(self, brightness: LedBrightness) -> Self {
+        // Hard master-off gate: 0% brightness MUST always yield (0, 0, 0).
+        if matches!(brightness, LedBrightness::Pct0) {
+            return Rgb { r: 0, g: 0, b: 0 };
+        }
         let scale = brightness.gamma_scale();
         if scale == 0 {
             return Rgb { r: 0, g: 0, b: 0 };
@@ -222,6 +226,71 @@ impl Rgb {
             out.b = 1;
         }
         out
+    }
+}
+
+/// Pure, centrally-gated strip renderer: enforces hard master-off `[0, 0, 0]` at `0%` brightness
+/// regardless of color, override, or animation state.
+#[inline]
+pub const fn render_strip<const N: usize>(rgb: Rgb, brightness: LedBrightness) -> [Rgb; N] {
+    [rgb.scaled_brightness(brightness); N]
+}
+
+/// Pure state machine for `rgb_led_task` ensuring zero boot flash before SD config loads
+/// and strict master-off enforcement at `LedBrightness::Pct0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LedControllerState {
+    pub user_color: LedColor,
+    pub user_brightness: LedBrightness,
+    pub override_rgb: Option<Rgb>,
+}
+
+impl LedControllerState {
+    /// Starts completely dark (`Pct0`) so no default blue/teal flash occurs before SD config loads.
+    pub const fn new_boot_dark() -> Self {
+        Self {
+            user_color: LedColor::Teal,
+            user_brightness: LedBrightness::Pct0,
+            override_rgb: None,
+        }
+    }
+
+    pub fn apply_config(&mut self, color: LedColor, brightness: LedBrightness) {
+        self.user_color = color;
+        self.user_brightness = brightness;
+        self.override_rgb = None;
+    }
+
+    pub fn set_user(&mut self, color: LedColor, brightness: LedBrightness) {
+        self.user_color = color;
+        self.user_brightness = brightness;
+        self.override_rgb = None;
+    }
+
+    pub fn set_override(&mut self, rgb: Rgb) {
+        self.override_rgb = Some(rgb);
+    }
+
+    pub fn restore_user(&mut self) {
+        self.override_rgb = None;
+    }
+
+    /// Returns the effective hardware RGB after enforcing the `Pct0` master-off gate.
+    #[inline]
+    pub const fn effective_rgb(&self) -> Rgb {
+        if matches!(self.user_brightness, LedBrightness::Pct0) {
+            return Rgb { r: 0, g: 0, b: 0 };
+        }
+        let raw = match self.override_rgb {
+            Some(ov) => ov,
+            None => self.user_color.base_color(),
+        };
+        raw.scaled_brightness(self.user_brightness)
+    }
+
+    #[inline]
+    pub const fn render_pixels<const N: usize>(&self) -> [Rgb; N] {
+        [self.effective_rgb(); N]
     }
 }
 
@@ -280,6 +349,34 @@ mod tests {
                 }
                 prev_sum = sum;
             }
+        }
+    }
+
+    #[test]
+    fn master_off_at_zero_brightness_and_boot_amber_zero_never_emits_blue() {
+        const OFF: Rgb = Rgb { r: 0, g: 0, b: 0 };
+
+        // Boot dark: all 8 pixels strictly OFF before SD config loads.
+        let mut ctrl = LedControllerState::new_boot_dark();
+        assert_eq!(ctrl.render_pixels::<8>(), [OFF; 8]);
+
+        // Even if a task sends a status override while brightness is 0%, all 8 pixels stay OFF.
+        ctrl.set_override(LedColor::Teal.base_color());
+        assert_eq!(ctrl.render_pixels::<8>(), [OFF; 8]);
+        assert_eq!(
+            render_strip::<8>(LedColor::Teal.base_color(), LedBrightness::Pct0),
+            [OFF; 8]
+        );
+
+        // SD config loads (Amber, 0%): strip remains strictly OFF, never flashes blue.
+        ctrl.apply_config(LedColor::Amber, LedBrightness::Pct0);
+        assert_eq!(ctrl.render_pixels::<8>(), [OFF; 8]);
+
+        // Raising brightness from menu immediately renders Amber (r > 0, g > 0, b == 0).
+        ctrl.set_user(LedColor::Amber, LedBrightness::Pct25);
+        let px = ctrl.render_pixels::<8>();
+        for p in px {
+            assert!(p.r > 0 && p.g > 0 && p.b == 0, "expected Amber, got {:?}", p);
         }
     }
 }
