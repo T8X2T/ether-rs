@@ -240,17 +240,17 @@ impl DashboardState {
                     let _ = write!(k_line, "Key: 0x{:X}  [SEL:TX HOLD:Save]", dec.key);
                 }
             }
-            let _ = Text::new(&p_line, layout.point(10, 136), text_pri).draw(display);
-            let _ = Text::new(&k_line, layout.footer_point(10, 0), text_sec).draw(display);
+            let _ = Text::new(&p_line, layout.point(10, 122), text_pri).draw(display);
+            let _ = Text::new(&k_line, layout.point(10, 138), text_sec).draw(display);
         } else if self.pulse_count > 0 {
             let _ = Text::new(
-                "RAW OOK Captured [SEL:TX HOLD:Save]",
-                layout.point(10, 144),
+                "RAW OOK Captured",
+                layout.point(10, 136),
                 text_chg,
             )
             .draw(display);
         } else {
-            let _ = Text::new("Waiting OOK frame...", layout.point(10, 144), text_sec)
+            let _ = Text::new("Waiting OOK frame...", layout.point(10, 136), text_sec)
                 .draw(display);
         }
     }
