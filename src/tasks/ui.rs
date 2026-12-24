@@ -55,7 +55,7 @@ use crate::{
     },
 };
 use core::sync::atomic::{AtomicU32, Ordering};
-use embassy_futures::select::{Either3, Either6, select3, select6};
+use embassy_futures::select::{Either4, Either6, select4, select6};
 use embassy_time::{Duration, Instant, Timer};
 use heapless::String;
 
@@ -250,26 +250,32 @@ fn send_copy_move_from_clipboard(dash: &mut DashboardState) {
 
 #[inline(never)]
 async fn sync_and_save_config(dash: &DashboardState) {
-    {
+    let should_save = {
         let mut slot = DEVICE_CONFIG_STAGING.lock().await;
-        let cfg = slot.get_or_insert_with(DeviceConfig::default);
-        cfg.display_brightness = dash.display_brightness;
-        cfg.led_color = dash.led_color;
-        cfg.led_brightness = dash.led_brightness;
-        cfg.rf_freq_mhz_x100 = (dash.freq_mhz * 100.0 + 0.5) as u32;
-        cfg.wifi_hop_all = dash.wifi_hop_all;
-        cfg.theme = dash.theme;
-        cfg.rotation = dash.rotation;
-        cfg.screen_timeout_s = dash.screen_timeout_s;
-        cfg.boot_app = dash.boot_app;
-        cfg.keymap = dash.keymap;
-        cfg.volume = dash.volume;
-        cfg.ir_pin_mode = dash.ir_pin_mode;
-        cfg.favorites = dash.favorites;
-        cfg.wifi_sta_ssid = dash.wifi_sta_ssid.clone();
-        cfg.wifi_sta_pass = dash.wifi_sta_pass.clone();
+        if let Some(cfg) = slot.as_mut() {
+            cfg.display_brightness = dash.display_brightness;
+            cfg.led_color = dash.led_color;
+            cfg.led_brightness = dash.led_brightness;
+            cfg.rf_freq_mhz_x100 = (dash.freq_mhz * 100.0 + 0.5) as u32;
+            cfg.wifi_hop_all = dash.wifi_hop_all;
+            cfg.theme = dash.theme;
+            cfg.rotation = dash.rotation;
+            cfg.screen_timeout_s = dash.screen_timeout_s;
+            cfg.boot_app = dash.boot_app;
+            cfg.keymap = dash.keymap;
+            cfg.volume = dash.volume;
+            cfg.ir_pin_mode = dash.ir_pin_mode;
+            cfg.favorites = dash.favorites;
+            cfg.wifi_sta_ssid = dash.wifi_sta_ssid.clone();
+            cfg.wifi_sta_pass = dash.wifi_sta_pass.clone();
+            true
+        } else {
+            false
+        }
+    };
+    if should_save {
+        let _ = STORAGE_COMMANDS.try_send(StorageCommand::SaveConfig);
     }
-    let _ = STORAGE_COMMANDS.try_send(StorageCommand::SaveConfig);
 }
 
 #[inline(never)]
@@ -2278,14 +2284,35 @@ pub async fn ui_task(
             APP_EVENTS.receive(),
         );
         let mut need_display_reinit = false;
-        match select3(
+        match select4(
             events_fut,
             display.audio_mux().wait_display_reinit(),
             Timer::after(tick_dur),
+            UI_CONFIG_READY.wait(),
         )
         .await
         {
-            Either3::First(Either6::First(ev)) => {
+            Either4::Fourth(()) => {
+                // Late SD config load (> 1200 ms after boot): apply persisted brightness/theme/settings immediately.
+                let cfg_opt = { DEVICE_CONFIG_STAGING.lock().await.clone() };
+                if let Some(cfg) = cfg_opt {
+                    apply_config_to_dashboard(dash, &cfg);
+                    if !display.audio_mux().speaker_active() {
+                        display.set_rotation(dash.rotation).await;
+                        if idle_stage == 0 {
+                            display.set_brightness(dash.display_brightness);
+                        }
+                    }
+                    dash.dirty_status = true;
+                    dash.dirty_body = true;
+                    let _ = RF_COMMANDS.try_send(RfCommand::SetFreq(dash.freq_mhz));
+                    let _ = WIFI_COMMANDS.try_send(WifiCommand::SetHopMode(dash.wifi_hop_all));
+                    let _ = AUDIO_COMMANDS.try_send(AudioCommand::SetVolume(dash.volume));
+                    let _ = IR_COMMANDS.try_send(IrCommand::SetPinMode(dash.ir_pin_mode));
+                    let _ = USB_COMMANDS.try_send(UsbCommand::SetKeymap(dash.keymap));
+                }
+            }
+            Either4::First(Either6::First(ev)) => {
                 let is_user_input_event = |e: &InputEvent| {
                     matches!(
                         e,
@@ -2340,7 +2367,7 @@ pub async fn ui_task(
                     }
                 }
             }
-            Either3::First(Either6::Second(telem)) => match telem {
+            Either4::First(Either6::Second(telem)) => match telem {
                 RfTelemetry::Sniffed {
                     rssi_dbm,
                     pulse_count,
@@ -2373,7 +2400,7 @@ pub async fn ui_task(
                     }
                 }
             },
-            Either3::First(Either6::Third(bat)) => {
+            Either4::First(Either6::Third(bat)) => {
                 let charging = matches!(
                     bat.charge_state,
                     ChargeState::PreCharge | ChargeState::FastCharging
@@ -2398,7 +2425,7 @@ pub async fn ui_task(
                     dash.dirty_body = true;
                 }
             }
-            Either3::First(Either6::Fourth(_mounted)) => {
+            Either4::First(Either6::Fourth(_mounted)) => {
                 let mounted = SD_MOUNTED.load(Ordering::Acquire);
                 if dash.sd_mounted != mounted {
                     dash.sd_mounted = mounted;
@@ -2411,24 +2438,24 @@ pub async fn ui_task(
                     }
                 }
             }
-            Either3::First(Either6::Fifth(ir_ev)) => {
+            Either4::First(Either6::Fifth(ir_ev)) => {
                 dash.last_ir = ir_ev.frame;
                 dash.ir_raw_pulses = ir_ev.raw_pulses;
                 if dash.active_view == ActiveView::IrLive {
                     dash.dirty_body = true;
                 }
             }
-            Either3::First(Either6::Sixth(app_ev)) => {
+            Either4::First(Either6::Sixth(app_ev)) => {
                 handle_app_event(app_ev, dash, &mut display, idle_stage, &mut toast_deadline).await;
                 while let Ok(queued) = APP_EVENTS.try_receive() {
                     handle_app_event(queued, dash, &mut display, idle_stage, &mut toast_deadline)
                         .await;
                 }
             }
-            Either3::Second(()) => {
+            Either4::Second(()) => {
                 need_display_reinit = true;
             }
-            Either3::Third(()) => {}
+            Either4::Third(()) => {}
         }
 
         if has_long_lfn && Instant::now() >= next_marquee_at {

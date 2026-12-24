@@ -1341,7 +1341,7 @@ pub async fn storage_task(dev: SdCardDevice) {
         bus: dev.spi_bus,
         profile: dev.spi_profile,
     };
-    let mut storage = StorageManager::new(dev);
+    let mut storage = alloc::boxed::Box::new(StorageManager::new(dev));
     #[cfg(feature = "has-gps")]
     let wardrive = WardriveSession::init_in_place(&WARDRIVE_SESSION_CELL);
     let mut sub_seq: Option<u16> = None;

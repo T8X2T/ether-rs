@@ -353,11 +353,9 @@ impl DashboardState {
                 Some(entry.action)
             }
             MenuAction::WifiEvilPortal => {
-                self.active_view = ActiveView::WifiWebUi;
+                self.active_view = ActiveView::WifiAttack;
                 self.active_title = "Evil Portal";
-                self.webui_running = false;
-                self.webui_clients = 0;
-                self.webui_requests = 0;
+                self.wifi_op = WifiOpMode::None;
                 self.dirty_status = true;
                 self.dirty_body = true;
                 Some(entry.action)

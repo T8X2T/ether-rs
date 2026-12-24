@@ -226,6 +226,19 @@ pub async fn power_gauge_task(
                     consecutive_i2c_errs = 0;
                     consecutive_recoveries = 0;
                     backoff_ticks_remaining = 0;
+                    if let Ok(Ok(telem)) =
+                        embassy_time::with_timeout(Duration::from_secs(1), mon.read_telemetry())
+                            .await
+                    {
+                        {
+                            let mut snap = TELEMETRY_SNAPSHOT.lock().await;
+                            snap.voltage_mv = telem.voltage_mv;
+                            snap.current_ma = telem.current_ma;
+                            snap.soc_pct = telem.soc_pct;
+                            snap.charge_state = telem.charge_state;
+                        }
+                        let _ = BATTERY_TELEMETRY.try_send(telem);
+                    }
                 } else {
                     consecutive_i2c_errs = consecutive_i2c_errs.saturating_add(1);
                     if consecutive_i2c_errs >= 3 {
