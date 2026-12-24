@@ -360,41 +360,90 @@ impl DashboardState {
     }
 
     #[cfg(target_arch = "xtensa")]
+    #[inline(never)]
     pub(super) fn draw_usb_ducky(
         &self,
         display: &mut impl DisplayPort,
         layout: &Layout,
         p: &DrawPalette,
     ) {
-        let (text_pri, text_sec, text_chg) = (p.text_pri, p.text_sec, p.text_chg);
-        let mut l1: String<48> = String::new();
-        let mut l2: String<40> = String::new();
-        let mut l3: String<40> = String::new();
-        let _ = write!(
-            l1,
-            "Script: {} [{}]",
-            self.ducky_script_name,
-            self.keymap.label()
-        );
-        let _ = write!(
-            l2,
-            "State : {}",
-            if self.ducky_running {
-                "RUNNING"
-            } else {
-                "DONE / IDLE"
-            }
-        );
-        let _ = write!(
-            l3,
-            "Lines : {}  HID Reports: {}",
-            self.ducky_lines, self.ducky_reports_sent
-        );
-        let _ = Text::new(&l1, layout.point(14, 48), text_pri).draw(display);
-        let _ = Text::new(&l2, layout.point(14, 72), text_chg).draw(display);
-        let _ = Text::new(&l3, layout.point(14, 96), text_sec).draw(display);
-        let _ = Text::new("[SEL: Re-Run  BACK: Menu]", layout.point(14, 134), text_sec)
+        use crate::ui::theme::{
+            BG_DARK, BORDER_SUBTLE, SIGNAL_GREEN, SURFACE_CARD, TEXT_HIGH, TEXT_MUTED, WARN_AMBER,
+        };
+        use embedded_graphics::primitives::RoundedRectangle;
+
+        let pri = p.pri;
+        let mut hdr: String<40> = String::new();
+        let _ = write!(hdr, "File: {} [{}]", self.ducky_script_name, self.keymap.label());
+        let _ = Text::new(&hdr, layout.point(10, 39), MonoTextStyle::new(&FONT_6X10, TEXT_HIGH))
             .draw(display);
+
+        let (pill_bg, pill_lbl) = if self.ducky_running {
+            (SIGNAL_GREEN, "RUNNING")
+        } else {
+            (WARN_AMBER, "IDLE")
+        };
+        let _ = RoundedRectangle::with_equal_corners(
+            Rectangle::new(layout.point(248, 28), layout.size(62, 16)),
+            Size::new(4, 4),
+        )
+        .into_styled(PrimitiveStyle::with_fill(pill_bg))
+        .draw(display);
+        let _ = Text::new(pill_lbl, layout.point(258, 39), MonoTextStyle::new(&FONT_6X10, BG_DARK))
+            .draw(display);
+
+        // Progress bar (Y: 50..64)
+        let _ = RoundedRectangle::with_equal_corners(
+            Rectangle::new(layout.point(10, 50), layout.size(264, 14)),
+            Size::new(3, 3),
+        )
+        .into_styled(PrimitiveStyle::with_fill(SURFACE_CARD))
+        .draw(display);
+        let _ = RoundedRectangle::with_equal_corners(
+            Rectangle::new(layout.point(10, 50), layout.size(264, 14)),
+            Size::new(3, 3),
+        )
+        .into_styled(PrimitiveStyle::with_stroke(BORDER_SUBTLE, 1))
+        .draw(display);
+        let pct = if self.ducky_running { 68u32 } else if self.ducky_reports_sent > 0 { 100 } else { 0 };
+        let fill_w = (pct * 260) / 100;
+        if fill_w > 0 {
+            let _ = Rectangle::new(layout.point(12, 52), layout.size(fill_w, 10))
+                .into_styled(PrimitiveStyle::with_fill(SIGNAL_GREEN))
+                .draw(display);
+        }
+        let mut pbuf: String<8> = String::new();
+        let _ = write!(pbuf, "{}%", pct);
+        let _ = Text::new(&pbuf, layout.point(282, 60), MonoTextStyle::new(&FONT_6X10, pri))
+            .draw(display);
+
+        // Execution log card (Y: 72..138)
+        let _ = RoundedRectangle::with_equal_corners(
+            Rectangle::new(layout.point(10, 72), layout.size(300, 66)),
+            Size::new(5, 5),
+        )
+        .into_styled(PrimitiveStyle::with_fill(SURFACE_CARD))
+        .draw(display);
+        let _ = RoundedRectangle::with_equal_corners(
+            Rectangle::new(layout.point(10, 72), layout.size(300, 66)),
+            Size::new(5, 5),
+        )
+        .into_styled(PrimitiveStyle::with_stroke(BORDER_SUBTLE, 1))
+        .draw(display);
+        let mut l1: String<44> = String::new();
+        let mut l2: String<44> = String::new();
+        let _ = write!(l1, "LINES PARSED : {}", self.ducky_lines);
+        let _ = write!(l2, "HID REPORTS  : {}", self.ducky_reports_sent);
+        let _ = Text::new(&l1, layout.point(16, 90), MonoTextStyle::new(&FONT_6X10, TEXT_MUTED))
+            .draw(display);
+        let _ = Text::new(&l2, layout.point(16, 108), MonoTextStyle::new(&FONT_6X10, SIGNAL_GREEN))
+            .draw(display);
+        let _ = Text::new(
+            "[PRESS] Re-Run Script",
+            layout.point(16, 126),
+            MonoTextStyle::new(&FONT_6X10, TEXT_HIGH),
+        )
+        .draw(display);
     }
 
     #[cfg(target_arch = "xtensa")]
@@ -752,8 +801,16 @@ impl DashboardState {
         layout: &Layout,
         p: &DrawPalette,
     ) {
-        let (text_pri, text_sec, text_warn, text_chg, text_sel) =
-            (p.text_pri, p.text_sec, p.text_warn, p.text_chg, p.text_sel);
+        use crate::ui::theme::{
+            BG_DARK, BORDER_SUBTLE, SIGNAL_GREEN, SURFACE_CARD, TEXT_HIGH, TEXT_MUTED, WARN_AMBER,
+        };
+        use embedded_graphics::{
+            geometry::Angle,
+            mono_font::ascii::FONT_9X18_BOLD,
+            primitives::{Arc, RoundedRectangle},
+        };
+
+        let (pri, text_warn, text_sec) = (p.pri, p.text_warn, p.text_sec);
         let soc_t = crate::sys::bus_logic::format_soc_temp_c(self.soc_temp_c_x10, "--.-C");
         if !BOARD_CAPABILITIES.battery_gauge {
             let mut temp_line: String<32> = String::new();
@@ -764,62 +821,129 @@ impl DashboardState {
             return;
         }
 
+        // Left circular SoC progress arc (centered around x=50, y=78, diameter=68)
+        let _ = Arc::new(
+            layout.point(16, 40),
+            68,
+            Angle::from_degrees(0.0),
+            Angle::from_degrees(360.0),
+        )
+        .into_styled(PrimitiveStyle::with_stroke(BORDER_SUBTLE, 5))
+        .draw(display);
+        let sweep = (self.battery_soc.min(100) as f32) * 3.6;
+        let _ = Arc::new(
+            layout.point(16, 40),
+            68,
+            Angle::from_degrees(-90.0),
+            Angle::from_degrees(sweep),
+        )
+        .into_styled(PrimitiveStyle::with_stroke(SIGNAL_GREEN, 5))
+        .draw(display);
+        let mut soc_buf: String<8> = String::new();
+        let _ = write!(soc_buf, "{}%", self.battery_soc.min(100));
+        let _ = Text::new(
+            &soc_buf,
+            layout.point(34, 80),
+            MonoTextStyle::new(&FONT_9X18_BOLD, TEXT_HIGH),
+        )
+        .draw(display);
+        let _ = Text::new(
+            self.battery_charge_label,
+            layout.point(30, 126),
+            MonoTextStyle::new(&FONT_6X10, SIGNAL_GREEN),
+        )
+        .draw(display);
+
+        // Middle BQ27220/BQ25896 telemetry card (X: 96..226, Y: 32..138)
+        let _ = RoundedRectangle::with_equal_corners(
+            Rectangle::new(layout.point(96, 32), layout.size(130, 106)),
+            Size::new(5, 5),
+        )
+        .into_styled(PrimitiveStyle::with_fill(SURFACE_CARD))
+        .draw(display);
+        let _ = RoundedRectangle::with_equal_corners(
+            Rectangle::new(layout.point(96, 32), layout.size(130, 106)),
+            Size::new(5, 5),
+        )
+        .into_styled(PrimitiveStyle::with_stroke(BORDER_SUBTLE, 1))
+        .draw(display);
+
         let pwr = crate::sys::bus_logic::format_power_mw(self.battery_power_mw);
         let bat_t = crate::sys::bus_logic::format_soc_temp_c(self.battery_temp_c_x10, "--.-C");
         let tte = crate::sys::bus_logic::format_duration_min(self.battery_tte_min);
-        let ttf = crate::sys::bus_logic::format_duration_min(self.battery_ttf_min);
 
-        let mut l1: String<48> = String::new();
-        let mut l2: String<48> = String::new();
-        let mut l3: String<48> = String::new();
-        let mut l4: String<48> = String::new();
-        let _ = write!(
-            l1,
-            "SoC:{}%  {}mV  {}mA ({})",
-            self.battery_soc, self.battery_mv, self.battery_ma, pwr
-        );
-        if self.pmic_vbus_attached {
-            let _ = write!(
-                l2,
-                "Chg:{} ({}mA) VBUS:{}mV",
-                self.battery_charge_label, self.pmic_ichg_ma, self.pmic_vbus_mv
-            );
-        } else {
-            let _ = write!(
-                l2,
-                "Chg:{} ({}mA) VBUS:OFF",
-                self.battery_charge_label, self.pmic_ichg_ma
-            );
-        }
-        let _ = write!(l3, "Bat:{}   SoC:{}", bat_t, soc_t);
-        let _ = write!(l4, "TTE:{}   TTF:{}", tte, ttf);
-
-        let _ = Text::new(&l1, layout.point(10, 44), text_pri).draw(display);
+        let mut l1: String<24> = String::new();
+        let mut l2: String<24> = String::new();
+        let mut l3: String<24> = String::new();
+        let mut l4: String<24> = String::new();
+        let mut l5: String<24> = String::new();
+        let _ = write!(l1, "VOLT : {} mV", self.battery_mv);
+        let _ = write!(l2, "CURR : {} mA", self.battery_ma);
+        let _ = write!(l3, "PWR  : {}", pwr);
+        let _ = write!(l4, "TEMP : {}", bat_t);
+        let _ = write!(l5, "TTE  : {}", tte);
+        let _ = Text::new(&l1, layout.point(104, 48), MonoTextStyle::new(&FONT_6X10, TEXT_HIGH))
+            .draw(display);
         let _ = Text::new(
             &l2,
-            layout.point(10, 64),
-            if self.battery_charging {
-                text_chg
-            } else {
-                text_sec
-            },
+            layout.point(104, 66),
+            MonoTextStyle::new(&FONT_6X10, SIGNAL_GREEN),
         )
         .draw(display);
-        let _ = Text::new(&l3, layout.point(10, 84), text_sec).draw(display);
-        let _ = Text::new(&l4, layout.point(10, 104), text_sec).draw(display);
-
-        // Interactive 5V OTG Boost toggle bar
-        let bar = Rectangle::new(layout.point(10, 120), layout.panel_size(10, 10, 22));
-        let fill = if self.otg_boost { p.warn } else { p.pri };
-        let _ = bar
-            .into_styled(PrimitiveStyle::with_fill(fill))
+        let _ = Text::new(&l3, layout.point(104, 84), MonoTextStyle::new(&FONT_6X10, pri))
             .draw(display);
-        let otg_label = if self.otg_boost {
-            "[OK] 5V OTG Boost: ON"
+        let _ = Text::new(&l4, layout.point(104, 102), MonoTextStyle::new(&FONT_6X10, TEXT_MUTED))
+            .draw(display);
+        let _ = Text::new(&l5, layout.point(104, 120), MonoTextStyle::new(&FONT_6X10, TEXT_MUTED))
+            .draw(display);
+
+        // Right OTG 5V Boost card (X: 232..312, Y: 32..138)
+        let _ = RoundedRectangle::with_equal_corners(
+            Rectangle::new(layout.point(232, 32), layout.size(80, 106)),
+            Size::new(5, 5),
+        )
+        .into_styled(PrimitiveStyle::with_fill(SURFACE_CARD))
+        .draw(display);
+        let _ = RoundedRectangle::with_equal_corners(
+            Rectangle::new(layout.point(232, 32), layout.size(80, 106)),
+            Size::new(5, 5),
+        )
+        .into_styled(PrimitiveStyle::with_stroke(
+            if self.otg_boost { WARN_AMBER } else { BORDER_SUBTLE },
+            1,
+        ))
+        .draw(display);
+        let _ = Text::new("OTG 5V", layout.point(254, 52), MonoTextStyle::new(&FONT_6X10, TEXT_HIGH))
+            .draw(display);
+        let _ = Text::new("BOOST", layout.point(257, 66), MonoTextStyle::new(&FONT_6X10, TEXT_MUTED))
+            .draw(display);
+
+        let (obg, ofg, olbl) = if self.otg_boost {
+            (WARN_AMBER, BG_DARK, "ENABLED")
         } else {
-            "[OK] 5V OTG Boost: OFF"
+            (BORDER_SUBTLE, TEXT_MUTED, "OFF")
         };
-        let _ = Text::new(otg_label, layout.point(18, 134), text_sel).draw(display);
+        let _ = RoundedRectangle::with_equal_corners(
+            Rectangle::new(layout.point(240, 80), layout.size(64, 20)),
+            Size::new(4, 4),
+        )
+        .into_styled(PrimitiveStyle::with_fill(obg))
+        .draw(display);
+        let _ = Text::new(
+            olbl,
+            layout.point(if self.otg_boost { 251 } else { 263 }, 93),
+            MonoTextStyle::new(&FONT_6X10, ofg),
+        )
+        .draw(display);
+
+        let mut vb: String<16> = String::new();
+        if self.pmic_vbus_attached {
+            let _ = write!(vb, "VB:{}mV", self.pmic_vbus_mv);
+        } else {
+            let _ = write!(vb, "VBUS:OFF");
+        }
+        let _ = Text::new(&vb, layout.point(244, 122), MonoTextStyle::new(&FONT_6X10, TEXT_MUTED))
+            .draw(display);
     }
 
     #[cfg(target_arch = "xtensa")]
