@@ -159,34 +159,36 @@ pub fn build_menu(id: MenuId) -> OptionList<16> {
     let mut list = OptionList::new(id.title());
     match id {
         MenuId::Root => {
-            list.push("Quick Launch", MenuAction::OpenSubmenu(MenuId::QuickLaunch));
+            // Page 1 (8 flagship tiles — 4x2 grid)
+            #[cfg(feature = "has-wifi")]
+            list.push("Wi-Fi Recon", MenuAction::OpenSubmenu(MenuId::Wifi));
+            #[cfg(feature = "has-ble")]
+            list.push("BLE Radar", MenuAction::OpenSubmenu(MenuId::Ble));
             #[cfg(feature = "has-cc1101")]
             list.push("Sub-GHz", MenuAction::OpenSubmenu(MenuId::SubGhz));
+            #[cfg(feature = "has-usb")]
+            list.push("BadUSB", MenuAction::OpenSubmenu(MenuId::UsbHid));
             #[cfg(feature = "has-ir")]
             list.push("Infrared", MenuAction::OpenSubmenu(MenuId::Infrared));
             #[cfg(feature = "has-pn532")]
-            list.push("RFID / NFC", MenuAction::OpenSubmenu(MenuId::Nfc));
-            #[cfg(feature = "has-wifi")]
-            list.push("Wi-Fi", MenuAction::OpenSubmenu(MenuId::Wifi));
-            #[cfg(feature = "has-ble")]
-            list.push("BLE", MenuAction::OpenSubmenu(MenuId::Ble));
-            #[cfg(feature = "has-usb")]
-            list.push("USB HID", MenuAction::OpenSubmenu(MenuId::UsbHid));
+            list.push("NFC/RFID", MenuAction::OpenSubmenu(MenuId::Nfc));
+            list.push("Scripts", MenuAction::OpenSubmenu(MenuId::Scripts));
+            #[cfg(feature = "has-battery-gauge")]
+            list.push("Power Diag", MenuAction::ConfigBatteryPmic);
+
+            // Page 2 (remaining 5 root categories; LED shortcuts live in Config / Info)
+            list.push("Quick Launch", MenuAction::OpenSubmenu(MenuId::QuickLaunch));
             #[cfg(feature = "has-sd")]
             list.push("Files (SD)", MenuAction::OpenSubmenu(MenuId::Files));
-            #[cfg(feature = "has-led")]
-            list.push("LED Color", MenuAction::ConfigLedColor)
-                .push("LED Brightness", MenuAction::ConfigLedBrightness);
             #[cfg(feature = "has-audio")]
-            list.push("Audio (I2S/PDM)", MenuAction::OpenSubmenu(MenuId::Audio));
+            list.push("Audio", MenuAction::OpenSubmenu(MenuId::Audio));
             #[cfg(any(
                 feature = "has-nrf24",
                 feature = "has-gps",
                 feature = "has-grove-sensors"
             ))]
-            list.push("External / 2.4G", MenuAction::OpenSubmenu(MenuId::External));
-            list.push("Scripts (.js)", MenuAction::OpenSubmenu(MenuId::Scripts))
-                .push("Config / Info", MenuAction::OpenSubmenu(MenuId::Config));
+            list.push("External", MenuAction::OpenSubmenu(MenuId::External));
+            list.push("Config / Info", MenuAction::OpenSubmenu(MenuId::Config));
         }
         MenuId::QuickLaunch => {
             return build_quick_launch_menu(&DEFAULT_FAVORITES);
@@ -427,8 +429,8 @@ mod tests {
     fn option_list_builder_and_navigator() {
         let mut nav = MenuNavigator::new();
         assert_eq!(nav.current, MenuId::Root);
-        assert_eq!(nav.list.as_slice().len(), 14);
-        assert_eq!(nav.selected_item().unwrap().label, "Quick Launch");
+        assert_eq!(nav.list.as_slice().len(), 13);
+        assert_eq!(nav.selected_item().unwrap().label, "Wi-Fi Recon");
 
         nav.move_by(-1);
         assert_eq!(nav.selected_item().unwrap().label, "Config / Info");
@@ -473,7 +475,7 @@ mod tests {
 
         assert!(nav.pop());
         assert_eq!(nav.current, MenuId::Root);
-        assert_eq!(nav.selected, 13);
+        assert_eq!(nav.selected, 12);
 
         let files = build_menu(MenuId::Files);
         assert_eq!(files.as_slice().len(), 7);

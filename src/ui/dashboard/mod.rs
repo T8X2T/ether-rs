@@ -78,6 +78,7 @@ pub const fn visible_window_start(selected: usize, visible_rows: usize) -> usize
 }
 
 /// Formats header battery telemetry (`+85% 4.12V` or `85% 4.12V`) into `out`.
+#[cfg_attr(target_arch = "xtensa", allow(dead_code))]
 pub fn format_battery_status(soc: u8, mv: u16, charging: bool, out: &mut String<24>) {
     out.clear();
     let v_whole = mv / 1000;
@@ -482,12 +483,21 @@ pub(super) struct DrawPalette {
 #[cfg(target_arch = "xtensa")]
 impl DrawPalette {
     fn from_theme(theme: UiTheme, layout: &Layout, ext_chg_font: bool) -> Self {
-        let ((pr, pg, pb), (dr, dg, db), (ar, ag, ab)) = theme.palette_rgb565();
-        let pri = Rgb565::new(pr, pg, pb);
-        let sec = Rgb565::WHITE;
-        let dim = Rgb565::new(dr, dg, db);
-        let warn = Rgb565::RED;
-        let chg = Rgb565::new(ar, ag, ab);
+        use crate::ui::theme::{
+            ACCENT_CYAN, BORDER_SUBTLE, SIGNAL_GREEN, TEXT_HIGH, WARN_AMBER,
+        };
+        let (pri, dim, chg) = if theme == UiTheme::CyberCyan {
+            (ACCENT_CYAN, BORDER_SUBTLE, SIGNAL_GREEN)
+        } else {
+            let ((pr, pg, pb), (dr, dg, db), (ar, ag, ab)) = theme.palette_rgb565();
+            (
+                Rgb565::new(pr, pg, pb),
+                Rgb565::new(dr, dg, db),
+                Rgb565::new(ar, ag, ab),
+            )
+        };
+        let sec = TEXT_HIGH;
+        let warn = WARN_AMBER;
         let font = match layout.font().char_width {
             4 => &FONT_4X6,
             8 => &FONT_8X13,
@@ -753,16 +763,16 @@ impl DashboardState {
     #[cfg(target_arch = "xtensa")]
     pub async fn render_dirty(&mut self, display: &mut impl DisplayPort) {
         let layout = Layout::active();
-        let bg = Rgb565::BLACK;
+        let bg = crate::ui::theme::BG_DARK;
         let y_start = if self.dirty_status {
             0
         } else {
-            layout.y(20).max(0) as u16
+            layout.header().bottom()
         };
         let y_end = if self.dirty_body {
             layout.height()
         } else if self.dirty_status {
-            (layout.y(30).max(0) as u16).min(layout.height())
+            layout.header().bottom().min(layout.height())
         } else {
             return;
         };
@@ -826,6 +836,7 @@ impl DashboardState {
     ) {
         let p = DrawPalette::from_theme(self.theme, layout, false);
         self.draw_header(display, layout, strip_y, &p);
+        self.draw_footer(display, layout, strip_y, &p);
 
         match self.active_view {
             ActiveView::Menu => self.draw_menu(display, layout, &p),
