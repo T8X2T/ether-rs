@@ -159,11 +159,11 @@ pub fn build_menu(id: MenuId) -> OptionList<16> {
     let mut list = OptionList::new(id.title());
     match id {
         MenuId::Root => {
-            // Page 1 (8 flagship tiles — 4x2 grid)
+            // Page 1 (8 flagship tiles — 4x2 grid, labels strictly <= 64 px inner width)
             #[cfg(feature = "has-wifi")]
-            list.push("Wi-Fi Recon", MenuAction::OpenSubmenu(MenuId::Wifi));
+            list.push("Wi-Fi", MenuAction::OpenSubmenu(MenuId::Wifi));
             #[cfg(feature = "has-ble")]
-            list.push("BLE Radar", MenuAction::OpenSubmenu(MenuId::Ble));
+            list.push("BLE", MenuAction::OpenSubmenu(MenuId::Ble));
             #[cfg(feature = "has-cc1101")]
             list.push("Sub-GHz", MenuAction::OpenSubmenu(MenuId::SubGhz));
             #[cfg(feature = "has-usb")]
@@ -174,12 +174,12 @@ pub fn build_menu(id: MenuId) -> OptionList<16> {
             list.push("NFC/RFID", MenuAction::OpenSubmenu(MenuId::Nfc));
             list.push("Scripts", MenuAction::OpenSubmenu(MenuId::Scripts));
             #[cfg(feature = "has-battery-gauge")]
-            list.push("Power Diag", MenuAction::ConfigBatteryPmic);
+            list.push("Power", MenuAction::ConfigBatteryPmic);
 
-            // Page 2 (remaining 5 root categories; LED shortcuts live in Config / Info)
-            list.push("Quick Launch", MenuAction::OpenSubmenu(MenuId::QuickLaunch));
+            // Page 2 (remaining 5 root categories; LED shortcuts live in Config)
+            list.push("Quick", MenuAction::OpenSubmenu(MenuId::QuickLaunch));
             #[cfg(feature = "has-sd")]
-            list.push("Files (SD)", MenuAction::OpenSubmenu(MenuId::Files));
+            list.push("Files", MenuAction::OpenSubmenu(MenuId::Files));
             #[cfg(feature = "has-audio")]
             list.push("Audio", MenuAction::OpenSubmenu(MenuId::Audio));
             #[cfg(any(
@@ -188,7 +188,7 @@ pub fn build_menu(id: MenuId) -> OptionList<16> {
                 feature = "has-grove-sensors"
             ))]
             list.push("External", MenuAction::OpenSubmenu(MenuId::External));
-            list.push("Config / Info", MenuAction::OpenSubmenu(MenuId::Config));
+            list.push("Config", MenuAction::OpenSubmenu(MenuId::Config));
         }
         MenuId::QuickLaunch => {
             return build_quick_launch_menu(&DEFAULT_FAVORITES);
@@ -430,10 +430,21 @@ mod tests {
         let mut nav = MenuNavigator::new();
         assert_eq!(nav.current, MenuId::Root);
         assert_eq!(nav.list.as_slice().len(), 13);
-        assert_eq!(nav.selected_item().unwrap().label, "Wi-Fi Recon");
+        assert_eq!(nav.selected_item().unwrap().label, "Wi-Fi");
+
+        // Every 4x2 Main Menu card label must strictly fit inside card inner width (72 - 8 = 64 px)
+        for item in nav.list.as_slice() {
+            let px_w = (item.label.chars().count() as u32) * 6;
+            assert!(
+                px_w <= 64,
+                "Root card label '{}' ({} px) overflows 64 px card inner width",
+                item.label,
+                px_w
+            );
+        }
 
         nav.move_by(-1);
-        assert_eq!(nav.selected_item().unwrap().label, "Config / Info");
+        assert_eq!(nav.selected_item().unwrap().label, "Config");
 
         nav.enter_submenu(MenuId::Config);
         assert_eq!(nav.current, MenuId::Config);

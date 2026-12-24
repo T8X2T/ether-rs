@@ -10,7 +10,7 @@ fn hierarchical_menu_enter_back_and_wrap() {
 
     dash.move_selection(-1);
     assert_eq!(dash.nav.selected, 12);
-    assert_eq!(dash.nav.selected_item().unwrap().label, "Config / Info");
+    assert_eq!(dash.nav.selected_item().unwrap().label, "Config");
 
     assert_eq!(dash.select(), None);
     assert_eq!(dash.nav.current, MenuId::Config);

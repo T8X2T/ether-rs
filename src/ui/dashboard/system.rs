@@ -31,7 +31,11 @@ impl DashboardState {
         strip_y: u16,
         p: &DrawPalette,
     ) {
-        use crate::ui::theme::{BORDER_SUBTLE, SIGNAL_GREEN, SURFACE_CARD, TEXT_HIGH, TEXT_MUTED, WARN_AMBER};
+        use crate::ui::icons::{ICON_BOLT_10, draw_icon_10};
+        use crate::ui::theme::{
+            BORDER_SUBTLE, SIGNAL_GREEN, SURFACE_CARD, TEXT_HIGH, TEXT_MUTED, WARN_AMBER,
+            fit_label_for_px, is_status_charging,
+        };
         let (pri, warn, text_pri, text_sel, text_warn) =
             (p.pri, p.warn, p.text_pri, p.text_sel, p.text_warn);
         if strip_y < layout.header().bottom() {
@@ -46,13 +50,14 @@ impl DashboardState {
                 let _ = Rectangle::new(layout.point(0, 0), layout.panel_size(0, 0, 24))
                     .into_styled(PrimitiveStyle::with_fill(pri))
                     .draw(display);
-                let _ = Text::new(toast, layout.header_point(8), text_sel).draw(display);
+                let safe_toast = fit_label_for_px(toast, 304, 6);
+                let _ = Text::new(safe_toast, layout.header_point(8), text_sel).draw(display);
             } else {
                 let _ = Rectangle::new(layout.point(0, 0), layout.panel_size(0, 0, 24))
                     .into_styled(PrimitiveStyle::with_fill(SURFACE_CARD))
                     .draw(display);
-                let _ = Text::new(self.active_title, layout.header_point(8), text_pri)
-                    .draw(display);
+                let safe_title = fit_label_for_px(self.active_title, 180, 6);
+                let _ = Text::new(safe_title, layout.header_point(8), text_pri).draw(display);
 
                 if BOARD_CAPABILITIES.sd {
                     let sd_style = if self.sd_mounted {
@@ -62,24 +67,29 @@ impl DashboardState {
                     };
                     let _ = Text::new(
                         if self.sd_mounted { "SD[OK]" } else { "NO SD" },
-                        layout.header_point(202),
+                        layout.header_point(192),
                         sd_style,
                     )
                     .draw(display);
                 }
 
                 if BOARD_CAPABILITIES.battery_gauge {
+                    let charging = is_status_charging(self.battery_charging, self.battery_ma);
+                    if charging {
+                        draw_icon_10(display, &ICON_BOLT_10, layout.point(236, 7), WARN_AMBER);
+                    }
                     // Graphical battery icon + % (matches tools/ui-sim status bar)
-                    let bat_x = 250;
+                    let bat_x = 248;
                     let bat_y = 7;
+                    let outline_col = if charging { SIGNAL_GREEN } else { TEXT_MUTED };
                     let _ = Rectangle::new(layout.point(bat_x, bat_y), layout.size(22, 10))
-                        .into_styled(PrimitiveStyle::with_stroke(TEXT_MUTED, 1))
+                        .into_styled(PrimitiveStyle::with_stroke(outline_col, 1))
                         .draw(display);
                     let _ = Rectangle::new(layout.point(bat_x + 22, bat_y + 3), layout.size(2, 4))
-                        .into_styled(PrimitiveStyle::with_fill(TEXT_MUTED))
+                        .into_styled(PrimitiveStyle::with_fill(outline_col))
                         .draw(display);
                     let fill_w = ((self.battery_soc.min(100) as u32) * 18) / 100;
-                    let fill_col = if self.battery_charging {
+                    let fill_col = if charging {
                         SIGNAL_GREEN
                     } else if self.battery_soc <= 20 {
                         WARN_AMBER
@@ -95,11 +105,16 @@ impl DashboardState {
                         .draw(display);
                     }
                     let mut pct: String<8> = String::new();
-                    let _ = write!(pct, "{}%", self.battery_soc.min(100));
+                    if charging {
+                        let _ = write!(pct, "+{}%", self.battery_soc.min(100));
+                    } else {
+                        let _ = write!(pct, "{}%", self.battery_soc.min(100));
+                    }
+                    let pct_col = if charging { SIGNAL_GREEN } else { TEXT_HIGH };
                     let _ = Text::new(
                         &pct,
-                        layout.header_point(278),
-                        MonoTextStyle::new(&FONT_6X10, TEXT_HIGH),
+                        layout.header_point(276),
+                        MonoTextStyle::new(&FONT_6X10, pct_col),
                     )
                     .draw(display);
                 }
@@ -213,13 +228,13 @@ impl DashboardState {
         p: &DrawPalette,
     ) {
         use crate::ui::icons::{
-            ICON_AUDIO, ICON_BADUSB, ICON_BLE, ICON_CONFIG, ICON_EXTERNAL, ICON_INFRARED,
-            ICON_NFC, ICON_POWER, ICON_QUICK, ICON_SCRIPTS, ICON_SD, ICON_SUBGHZ, ICON_WIFI,
-            draw_icon,
+            ICON_24_BYTES, ICON_AUDIO, ICON_BADUSB, ICON_BLE, ICON_CONFIG, ICON_EXTERNAL,
+            ICON_INFRARED, ICON_NFC, ICON_POWER, ICON_QUICK, ICON_SCRIPTS, ICON_SD, ICON_SUBGHZ,
+            ICON_WIFI, draw_icon_24,
         };
         use crate::ui::theme::{
             ACCENT_CYAN_DIM, BORDER_SUBTLE, GRID_PAGE_SIZE, SURFACE_CARD, TEXT_HIGH, TEXT_MUTED,
-            grid_page_info, grid_slot_rect,
+            fit_label_for_px, grid_page_info, grid_slot_rect,
         };
         use embedded_graphics::primitives::RoundedRectangle;
 
@@ -255,7 +270,7 @@ impl DashboardState {
                     .draw(display);
                 }
 
-                let icon: &[u8; 32] = match entry.action {
+                let icon: &[u8; ICON_24_BYTES] = match entry.action {
                     MenuAction::OpenSubmenu(MenuId::Wifi) => &ICON_WIFI,
                     MenuAction::OpenSubmenu(MenuId::Ble) => &ICON_BLE,
                     MenuAction::OpenSubmenu(MenuId::SubGhz) => &ICON_SUBGHZ,
@@ -270,19 +285,19 @@ impl DashboardState {
                     MenuAction::OpenSubmenu(MenuId::External) => &ICON_EXTERNAL,
                     _ => &ICON_CONFIG,
                 };
-                draw_icon(
+                draw_icon_24(
                     display,
                     icon,
-                    layout.point(x + (w as i32 - 16) / 2, y + 10),
+                    layout.point(x + (w as i32 - 24) / 2, y + 6),
                     if is_sel { pri } else { TEXT_MUTED },
                 );
 
-                let lbl = entry.label;
-                let text_w = (lbl.len() as i32) * 6;
-                let tx = x + ((w as i32 - text_w) / 2).max(2);
+                let lbl = fit_label_for_px(entry.label, w.saturating_sub(8), 6);
+                let text_w = (lbl.chars().count() as i32) * 6;
+                let tx = x + ((w as i32 - text_w) / 2).max(4);
                 let _ = Text::new(
                     lbl,
-                    layout.point(tx, y + 42),
+                    layout.point(tx, y + 44),
                     MonoTextStyle::new(&FONT_6X10, if is_sel { TEXT_HIGH } else { TEXT_MUTED }),
                 )
                 .draw(display);
@@ -318,8 +333,9 @@ impl DashboardState {
                     if is_sel { 2 } else { 1 },
                 ))
                 .draw(display);
+            let safe_row_lbl = fit_label_for_px(entry.label, 220, 6);
             let _ = Text::new(
-                entry.label,
+                safe_row_lbl,
                 layout.point(16, y + 15),
                 MonoTextStyle::new(&FONT_6X10, if is_sel { TEXT_HIGH } else { TEXT_MUTED }),
             )

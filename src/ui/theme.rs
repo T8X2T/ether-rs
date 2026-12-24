@@ -57,6 +57,23 @@ pub const fn grid_slot_rect(slot: usize) -> (i32, i32, u32, u32) {
     (x, y, 72, 52)
 }
 
+/// Safely truncates `label` on a UTF-8 char boundary so its rendered pixel width
+/// (`chars * char_w`) never exceeds `max_px`. Zero heap allocation.
+pub fn fit_label_for_px(label: &str, max_px: u32, char_w: u32) -> &str {
+    let max_chars = (max_px / char_w.max(1)) as usize;
+    match label.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => &label[..byte_idx],
+        None => label,
+    }
+}
+
+/// Returns `true` when the top Status Bar should display the active charging indicator:
+/// either BQ25896 reports `PreCharge`/`FastCharging`, or BQ27220 reports a positive charge
+/// current `>= 25 mA` (25 mA deadband prevents flicker near 0 mA).
+pub const fn is_status_charging(pmic_charging: bool, current_ma: i16) -> bool {
+    pmic_charging || current_ma >= 25
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -84,5 +101,20 @@ mod tests {
             assert!(x >= 0 && x + w as i32 <= 320);
             assert!(y >= 24 && y + h as i32 <= 146);
         }
+    }
+
+    #[test]
+    fn fit_label_for_px_and_status_charging_detection() {
+        // 64 px inner width at 6 px/char => max 10 chars
+        assert_eq!(fit_label_for_px("Config", 64, 6), "Config");
+        assert_eq!(fit_label_for_px("Config / Info", 64, 6), "Config / I");
+        assert_eq!(fit_label_for_px("NFC/RFID", 64, 6), "NFC/RFID");
+
+        assert!(is_status_charging(true, 0));
+        assert!(is_status_charging(true, 543));
+        assert!(is_status_charging(false, 25));
+        assert!(!is_status_charging(false, 24));
+        assert!(!is_status_charging(false, 0));
+        assert!(!is_status_charging(false, -180));
     }
 }
