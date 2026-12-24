@@ -210,7 +210,7 @@ impl RawSectorIo for EspSdSectorIo<'_> {
 /// Spawned as an independent Embassy task ONLY when Dedicated USB Storage Mode is active so its
 /// async state machine uses **0 bytes** of the Embassy task arena during normal Main Menu boots.
 #[cfg(feature = "has-sd")]
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 #[embassy_executor::task]
 pub async fn dedicated_usb_storage_task(
     display_dev: DisplayDevice,
@@ -726,16 +726,10 @@ pub async fn usb_hid_task(usb_res: UsbOtgResources) {
                     USB_MSC_READ_SECTORS.store(0, Ordering::Relaxed);
                     USB_MSC_WRITE_SECTORS.store(0, Ordering::Relaxed);
                     USB_MSC_ACTIVE.store(true, Ordering::Release);
-                    let _ = LED_COMMANDS.try_send(LedCommand::SetOverride(Rgb {
-                        r: 220,
-                        g: 140,
-                        b: 0,
-                    }));
                     continue;
                 }
                 UsbCommand::StopMsc => {
                     let was = USB_MSC_ACTIVE.swap(false, Ordering::AcqRel);
-                    let _ = LED_COMMANDS.try_send(LedCommand::RestoreUser);
                     if was {
                         let _ = STORAGE_COMMANDS.try_send(StorageCommand::MountRefresh);
                     }

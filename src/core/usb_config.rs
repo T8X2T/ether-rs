@@ -14,6 +14,7 @@ const FLAG_SERIAL_CLI: u8 = 1 << 1;
 
 /// Pure boot-gate predicate: enters Dedicated USB Storage Mode iff enabled in flash config
 /// and the one-shot RTC `SKIP_MSC_ONCE` flag was not set by a prior EXIT reboot.
+#[allow(dead_code)]
 pub const fn should_enter_dedicated_msc(cfg: UsbConfig, skip_msc_once: bool) -> bool {
     cfg.usb_msc_enabled && !skip_msc_once
 }

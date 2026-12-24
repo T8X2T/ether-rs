@@ -2227,6 +2227,17 @@ pub async fn ui_task(
     dash.usb_msc_enabled = usb_cfg.usb_msc_enabled;
     dash.serial_cli_enabled = usb_cfg.serial_cli_enabled;
 
+    // Seamless in-place USB Storage on boot when enabled (no separate reboot branch):
+    #[cfg(all(feature = "has-usb", feature = "has-sd"))]
+    if usb_cfg.usb_msc_enabled {
+        dash.active_view = ActiveView::UsbMsc;
+        dash.active_title = "USB Storage";
+        dash.usb_msc_mounted = true;
+        dash.usb_msc_reads = 0;
+        dash.usb_msc_writes = 0;
+        let _ = USB_COMMANDS.try_send(UsbCommand::StartMsc);
+    }
+
     // Sync authoritative SD mount state and any already-available battery reading before
     // illuminating the backlight so the very first frame never flashes "NO SD" or "100% 4.20V".
     dash.sd_mounted = SD_MOUNTED.load(Ordering::Acquire);

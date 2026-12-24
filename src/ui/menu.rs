@@ -176,10 +176,12 @@ pub fn build_menu(id: MenuId) -> OptionList<16> {
             #[cfg(feature = "has-battery-gauge")]
             list.push("Power", MenuAction::ConfigBatteryPmic);
 
-            // Page 2 (remaining 5 root categories; LED shortcuts live in Config)
+            // Page 2 (remaining 6 root categories; LED shortcuts live in Config)
             list.push("Quick", MenuAction::OpenSubmenu(MenuId::QuickLaunch));
             #[cfg(feature = "has-sd")]
             list.push("Files", MenuAction::OpenSubmenu(MenuId::Files));
+            #[cfg(all(feature = "has-usb", feature = "has-sd"))]
+            list.push("USB Disk", MenuAction::UsbMsc);
             #[cfg(feature = "has-audio")]
             list.push("Audio", MenuAction::OpenSubmenu(MenuId::Audio));
             #[cfg(any(
@@ -429,7 +431,7 @@ mod tests {
     fn option_list_builder_and_navigator() {
         let mut nav = MenuNavigator::new();
         assert_eq!(nav.current, MenuId::Root);
-        assert_eq!(nav.list.as_slice().len(), 13);
+        assert_eq!(nav.list.as_slice().len(), 14);
         assert_eq!(nav.selected_item().unwrap().label, "Wi-Fi");
 
         // Every 4x2 Main Menu card label must strictly fit inside card inner width (72 - 8 = 64 px)
@@ -486,7 +488,7 @@ mod tests {
 
         assert!(nav.pop());
         assert_eq!(nav.current, MenuId::Root);
-        assert_eq!(nav.selected, 12);
+        assert_eq!(nav.selected, 13);
 
         let files = build_menu(MenuId::Files);
         assert_eq!(files.as_slice().len(), 7);

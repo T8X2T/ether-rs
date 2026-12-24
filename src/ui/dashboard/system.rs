@@ -195,7 +195,7 @@ impl DashboardState {
             ActiveView::BleTrackerRadar => "AIRTAG/SMARTTAG/TILE  *  [BACK] EXIT",
             ActiveView::UsbDucky => "[PRESS] RE-RUN  *  [BACK] ABORT",
             ActiveView::UsbRemote => "[TURN] KEY  [PRESS] SEND  [BACK] EXIT",
-            ActiveView::UsbMsc => "USB MASS STORAGE  *  [BACK] EJECT",
+            ActiveView::UsbMsc => "[BACK] EJECT & MAIN MENU",
             ActiveView::AudioPlayer => "[TURN] TRACK  [PRESS] PLAY  [BACK] STOP",
             ActiveView::AudioMic => "[PRESS] REC / STOP  *  [BACK] EXIT",
             ActiveView::AudioSpectrum => "PDM MIC FFT  *  [BACK] STOP",
@@ -230,7 +230,7 @@ impl DashboardState {
         use crate::ui::icons::{
             ICON_24_BYTES, ICON_AUDIO, ICON_BADUSB, ICON_BLE, ICON_CONFIG, ICON_EXTERNAL,
             ICON_INFRARED, ICON_NFC, ICON_POWER, ICON_QUICK, ICON_SCRIPTS, ICON_SD, ICON_SUBGHZ,
-            ICON_WIFI, draw_icon_24,
+            ICON_USB_STORAGE, ICON_WIFI, draw_icon_24,
         };
         use crate::ui::theme::{
             ACCENT_CYAN_DIM, BORDER_SUBTLE, GRID_PAGE_SIZE, SURFACE_CARD, TEXT_HIGH, TEXT_MUTED,
@@ -281,6 +281,7 @@ impl DashboardState {
                     MenuAction::ConfigBatteryPmic => &ICON_POWER,
                     MenuAction::OpenSubmenu(MenuId::QuickLaunch) => &ICON_QUICK,
                     MenuAction::OpenSubmenu(MenuId::Files) => &ICON_SD,
+                    MenuAction::UsbMsc => &ICON_USB_STORAGE,
                     MenuAction::OpenSubmenu(MenuId::Audio) => &ICON_AUDIO,
                     MenuAction::OpenSubmenu(MenuId::External) => &ICON_EXTERNAL,
                     _ => &ICON_CONFIG,
@@ -566,50 +567,121 @@ impl DashboardState {
     }
 
     #[cfg(target_arch = "xtensa")]
+    #[inline(never)]
     pub(super) fn draw_usb_msc(
         &self,
         display: &mut impl DisplayPort,
         layout: &Layout,
         p: &DrawPalette,
     ) {
-        let (text_pri, text_sec, text_chg) = (p.text_pri, p.text_sec, p.text_chg);
-        let st_lbl = if self.usb_msc_mounted {
-            "USB MSC: MOUNTED ON HOST PC"
-        } else {
-            "USB MSC: EJECTED / STANDBY"
+        use crate::ui::icons::{ICON_USB_STORAGE, draw_icon_24};
+        use crate::ui::theme::{
+            BG_DARK, BORDER_SUBTLE, SIGNAL_GREEN, SURFACE_CARD, TEXT_HIGH, TEXT_MUTED, WARN_AMBER,
         };
-        let st_style = if self.usb_msc_mounted {
-            text_chg
-        } else {
-            text_pri
-        };
-        let _ = Text::new(st_lbl, layout.point(12, 42), st_style).draw(display);
+        use embedded_graphics::primitives::{Circle, RoundedRectangle};
 
-        let mut l1: String<48> = String::new();
-        let mut l2: String<48> = String::new();
+        let pri = p.pri;
+
+        // Left status card (X: 10..118, Y: 32..138)
+        let _ = RoundedRectangle::with_equal_corners(
+            Rectangle::new(layout.point(10, 32), layout.size(108, 106)),
+            Size::new(5, 5),
+        )
+        .into_styled(PrimitiveStyle::with_fill(SURFACE_CARD))
+        .draw(display);
+        let _ = RoundedRectangle::with_equal_corners(
+            Rectangle::new(layout.point(10, 32), layout.size(108, 106)),
+            Size::new(5, 5),
+        )
+        .into_styled(PrimitiveStyle::with_stroke(pri, 1))
+        .draw(display);
+
+        draw_icon_24(display, &ICON_USB_STORAGE, layout.point(52, 46), pri);
+
+        let (pill_bg, pill_lbl) = if self.usb_msc_mounted {
+            (SIGNAL_GREEN, "MOUNTED")
+        } else {
+            (WARN_AMBER, "WAITING")
+        };
+        let _ = RoundedRectangle::with_equal_corners(
+            Rectangle::new(layout.point(22, 82), layout.size(84, 18)),
+            Size::new(4, 4),
+        )
+        .into_styled(PrimitiveStyle::with_fill(pill_bg))
+        .draw(display);
+        let _ = Text::new(
+            pill_lbl,
+            layout.point(43, 94),
+            MonoTextStyle::new(&FONT_6X10, BG_DARK),
+        )
+        .draw(display);
+
+        let _ = Text::new(
+            "NO-REBOOT MSC",
+            layout.point(25, 124),
+            MonoTextStyle::new(&FONT_6X10, TEXT_MUTED),
+        )
+        .draw(display);
+
+        // Right telemetry card (X: 124..310, Y: 32..138)
+        let _ = RoundedRectangle::with_equal_corners(
+            Rectangle::new(layout.point(124, 32), layout.size(186, 106)),
+            Size::new(5, 5),
+        )
+        .into_styled(PrimitiveStyle::with_fill(SURFACE_CARD))
+        .draw(display);
+        let _ = RoundedRectangle::with_equal_corners(
+            Rectangle::new(layout.point(124, 32), layout.size(186, 106)),
+            Size::new(5, 5),
+        )
+        .into_styled(PrimitiveStyle::with_stroke(BORDER_SUBTLE, 1))
+        .draw(display);
+
+        let _ = Text::new(
+            "USB MASS STORAGE",
+            layout.point(132, 48),
+            MonoTextStyle::new(&FONT_6X10, pri),
+        )
+        .draw(display);
+
+        // Active R/W indicator dot
+        let active_io = self.usb_msc_reads > 0 || self.usb_msc_writes > 0;
+        let _ = Circle::new(layout.point(296, 40), 7)
+            .into_styled(PrimitiveStyle::with_fill(if active_io {
+                SIGNAL_GREEN
+            } else {
+                BORDER_SUBTLE
+            }))
+            .draw(display);
+
+        let mut sd_line: String<32> = String::new();
         let _ = write!(
-            l1,
-            "SD Card: {} ({})",
+            sd_line,
+            "SD   : {} ({})",
             if self.sd_mounted { "OK" } else { "NO SD" },
             self.sd_cap_label.as_str()
         );
-        let _ = write!(
-            l2,
-            "Sectors: RD {}  WR {} (512B)",
-            self.usb_msc_reads, self.usb_msc_writes
-        );
-        let _ = Text::new(&l1, layout.point(12, 68), text_sec).draw(display);
-        let _ = Text::new(&l2, layout.point(12, 92), text_pri).draw(display);
+        let read_kb = self.usb_msc_reads / 2;
+        let write_kb = self.usb_msc_writes / 2;
+        let mut rd_line: String<32> = String::new();
+        let mut wr_line: String<32> = String::new();
+        let _ = write!(rd_line, "READ : {} KB ({})", read_kb, self.usb_msc_reads);
+        let _ = write!(wr_line, "WRITE: {} KB ({})", write_kb, self.usb_msc_writes);
+
+        let _ = Text::new(&sd_line, layout.point(132, 70), MonoTextStyle::new(&FONT_6X10, TEXT_HIGH))
+            .draw(display);
         let _ = Text::new(
-            "Local SD writes paused while mounted",
-            layout.point(12, 118),
-            text_sec,
+            &rd_line,
+            layout.point(132, 90),
+            MonoTextStyle::new(&FONT_6X10, SIGNAL_GREEN),
         )
         .draw(display);
+        let _ = Text::new(&wr_line, layout.point(132, 110), MonoTextStyle::new(&FONT_6X10, pri))
+            .draw(display);
         let _ = Text::new(
-            "[SEL: Mount/Eject   BACK: Eject & Exit]",
-            layout.point(12, 148),
-            text_chg,
+            "FAT32 auto-remounts on exit",
+            layout.point(132, 128),
+            MonoTextStyle::new(&FONT_6X10, TEXT_MUTED),
         )
         .draw(display);
     }

@@ -100,13 +100,6 @@ use crate::tasks::rf::rf_task;
 use crate::tasks::storage::storage_task;
 #[cfg(all(target_arch = "xtensa", has_board_feature, feature = "has-usb"))]
 use crate::tasks::usb::usb_hid_task;
-#[cfg(all(
-    target_arch = "xtensa",
-    has_board_feature,
-    feature = "has-usb",
-    feature = "has-sd"
-))]
-use crate::tasks::usb::dedicated_usb_storage_task;
 #[cfg(all(target_arch = "xtensa", has_board_feature, feature = "has-wifi"))]
 use crate::tasks::wifi::wifi_task;
 #[cfg(all(
@@ -262,27 +255,6 @@ async fn main(spawner: Spawner) {
         "[boot] UsbConfig: msc={} cli={} skip_once={} (reg=0x{:08X} rst={:?})",
         usb_cfg.usb_msc_enabled, usb_cfg.serial_cli_enabled, skip_msc, skip_reg, reset_reason
     );
-    #[cfg(all(feature = "has-usb", feature = "has-sd"))]
-    if crate::sys::usb_config::should_enter_dedicated_msc(usb_cfg, skip_msc) {
-        let strip_buf = crate::sys::staging::init_zeroed_aligned_array(&DISPLAY_STRIP_BUF);
-        if let Err(e) = spawner.spawn(dedicated_usb_storage_task(
-            board.display,
-            strip_buf,
-            board.encoder,
-            board.sdcard,
-            board.usb,
-            reset_reason,
-            skip_reg,
-            skip_msc,
-        )) {
-            println!("[boot] spawn dedicated_usb_storage_task failed: {:?}", e);
-            crate::sys::usb_config::set_skip_msc_once();
-            esp_hal::system::software_reset();
-        }
-        loop {
-            core::future::pending::<()>().await;
-        }
-    }
 
     #[cfg(feature = "has-battery-gauge")]
     let mut wdt0 = timg0.wdt;
