@@ -1139,6 +1139,10 @@ mod xtensa_impl {
         MSC_LAST_ACTIVITY_MS.store(0, Ordering::Relaxed);
     }
 
+    pub fn is_usb_msc_configured() -> bool {
+        USB_MSC_CONFIGURED.load(Ordering::Acquire)
+    }
+
     pub fn msc_diag_snapshot() -> MscDiagSnapshot {
         MscDiagSnapshot {
             reads: MSC_READ_CMDS.load(Ordering::Relaxed),

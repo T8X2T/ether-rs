@@ -2273,11 +2273,9 @@ pub async fn ui_task(
         );
         let mut tick_dur = if audio_live {
             Duration::from_millis(200)
-        } else if matches!(
-            dash.active_view,
-            ActiveView::WifiAttack | ActiveView::UsbMsc
-        ) || toast_deadline.is_some()
-        {
+        } else if dash.active_view == ActiveView::UsbMsc {
+            Duration::from_millis(500)
+        } else if dash.active_view == ActiveView::WifiAttack || toast_deadline.is_some() {
             Duration::from_millis(250)
         } else {
             Duration::from_secs(2)
@@ -2495,7 +2493,8 @@ pub async fn ui_task(
         }
 
         if dash.active_view == ActiveView::UsbMsc {
-            let mounted = USB_MSC_ACTIVE.load(Ordering::Relaxed);
+            let mounted = USB_MSC_ACTIVE.load(Ordering::Relaxed)
+                && crate::modules::usb::msc::is_usb_msc_configured();
             let rd = USB_MSC_READ_SECTORS.load(Ordering::Relaxed);
             let wr = USB_MSC_WRITE_SECTORS.load(Ordering::Relaxed);
             if mounted != dash.usb_msc_mounted

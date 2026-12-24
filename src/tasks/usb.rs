@@ -10,8 +10,7 @@ use crate::{
         display::DisplayBrightness,
     },
     modules::usb::msc::{
-        MSC_BATCH_BLOCKS, MscDiagSnapshot, msc_diag_snapshot, reset_usb_msc_state,
-        wait_usb_msc_configured,
+        MSC_BATCH_BLOCKS, MscDiagSnapshot, msc_diag_snapshot, wait_usb_msc_configured,
     },
     modules::usb_hid::{UsbMscOnlyDevice, init_usb_msc_only},
     storage::{
@@ -353,7 +352,7 @@ pub async fn dedicated_usb_storage_task(
     USB_MSC_READ_SECTORS.store(0, Ordering::Relaxed);
     USB_MSC_WRITE_SECTORS.store(0, Ordering::Relaxed);
     USB_MSC_ACTIVE.store(true, Ordering::Release);
-    reset_usb_msc_state();
+    crate::modules::usb::msc::reset_usb_msc_state();
     // Ensure LPWR::store7 is cleared while Dedicated MSC is active so only an explicit EXIT sets it.
     crate::sys::usb_config::clear_skip_msc_once();
 
@@ -609,18 +608,51 @@ pub async fn usb_hid_task(usb_res: UsbOtgResources) {
         }
     };
 
+    let start_in_msc = matches!(first_cmd, UsbCommand::StartMsc);
+    let mut initial_blocks: u32 = 0;
+    if start_in_msc {
+        // Wait for storage_task to finish mounting SD (up to 3 s) so valid geometry is ready
+        // BEFORE attaching the USB D+ pull-up to macOS.
+        for _ in 0..30 {
+            let blocks = crate::sys::bus::msc_sd_block_count().await;
+            if blocks > 0 {
+                initial_blocks = blocks;
+                break;
+            }
+            Timer::after(Duration::from_millis(100)).await;
+        }
+        USB_MSC_READ_SECTORS.store(0, Ordering::Relaxed);
+        USB_MSC_WRITE_SECTORS.store(0, Ordering::Relaxed);
+        crate::modules::usb::msc::reset_usb_msc_state();
+        USB_MSC_ACTIVE.store(true, Ordering::Release);
+    }
+
+    // Clean soft-disconnect of USB-Serial/JTAG pull-up (100 ms) before attaching USB_OTG PHY
+    // so macOS reliably detects a fresh attach and issues BUS_RESET + GET_DESCRIPTOR.
+    esp_hal::peripherals::USB_DEVICE::regs()
+        .conf0()
+        .modify(|_, w| w.dp_pullup().clear_bit().usb_pad_enable().clear_bit());
+    Timer::after(Duration::from_millis(100)).await;
+
     let UsbCompositeDevice {
         mut device,
         mut hid_writer,
         mut msc,
     } = init_usb_composite(usb_res);
+    if initial_blocks > 0 {
+        msc.set_initial_blocks(initial_blocks);
+    }
 
     let hid_fut = async move {
-        // Give host OS time to enumerate and bind the Composite HID + MSC drivers.
-        let _ = embassy_time::with_timeout(Duration::from_millis(2500), hid_writer.ready()).await;
-        Timer::after(Duration::from_millis(150)).await;
-
-        let mut pending = Some(first_cmd);
+        let mut pending = if start_in_msc {
+            None
+        } else {
+            // Give host OS time to enumerate and bind the Composite HID driver.
+            let _ = embassy_time::with_timeout(Duration::from_millis(2500), hid_writer.ready())
+                .await;
+            Timer::after(Duration::from_millis(150)).await;
+            Some(first_cmd)
+        };
         let mut jiggler_dir: i8 = 1;
 
         loop {
@@ -725,6 +757,7 @@ pub async fn usb_hid_task(usb_res: UsbOtgResources) {
                 UsbCommand::StartMsc => {
                     USB_MSC_READ_SECTORS.store(0, Ordering::Relaxed);
                     USB_MSC_WRITE_SECTORS.store(0, Ordering::Relaxed);
+                    crate::modules::usb::msc::reset_usb_msc_state();
                     USB_MSC_ACTIVE.store(true, Ordering::Release);
                     continue;
                 }

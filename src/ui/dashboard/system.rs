@@ -678,10 +678,22 @@ impl DashboardState {
         .draw(display);
         let _ = Text::new(&wr_line, layout.point(132, 110), MonoTextStyle::new(&FONT_6X10, pri))
             .draw(display);
+        let diag = crate::modules::usb::msc::msc_diag_snapshot();
+        let mut diag_line: String<32> = String::new();
+        if diag.errs > 0 {
+            let _ = write!(diag_line, "ERR:{} OP:0x{:02X}", diag.errs, diag.last_opcode);
+        } else if self.usb_msc_mounted {
+            let _ = write!(diag_line, "USB:ENUM OP:0x{:02X}", diag.last_opcode);
+        } else {
+            let _ = write!(diag_line, "USB:WAIT HOST RESET");
+        }
         let _ = Text::new(
-            "FAT32 auto-remounts on exit",
+            &diag_line,
             layout.point(132, 128),
-            MonoTextStyle::new(&FONT_6X10, TEXT_MUTED),
+            MonoTextStyle::new(
+                &FONT_6X10,
+                if diag.errs > 0 { WARN_AMBER } else { TEXT_MUTED },
+            ),
         )
         .draw(display);
     }
