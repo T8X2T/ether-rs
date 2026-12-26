@@ -131,11 +131,31 @@ pub fn compute_freq_regs(freq_mhz: f64) -> (u8, u8, u8) {
     )
 }
 
-pub fn sw_pins_for_band(band: RfBand) -> (bool, bool) {
+/// SKY13373-460LF RF switch truth table `(SW_1 = GPIO47, SW_0 = GPIO48)`:
+/// - `315 MHz`: `(HIGH, LOW)`
+/// - `433.92 MHz`: `(HIGH, HIGH)`
+/// - `868/915 MHz`: `(LOW, HIGH)`
+pub const fn sw_pins_for_band(band: RfBand) -> (bool, bool) {
     match band {
         RfBand::Mhz315 => (true, false),
         RfBand::Mhz433 => (true, true),
         RfBand::Mhz868Or915 => (false, true),
+    }
+}
+
+/// SKY13373-460LF sleep/isolation state: both `SW_1` and `SW_0` parked LOW.
+pub const fn sw_pins_for_sleep() -> (bool, bool) {
+    (false, false)
+}
+
+/// Builds an `IOCFG2` (`0x00`) register value from a 6-bit GDO signal code and optional polarity inversion.
+#[allow(dead_code)]
+pub const fn iocfg2_value(signal: u8, invert: bool) -> u8 {
+    let base = signal & 0x3F;
+    if invert {
+        base | gdo_cfg::INVERT_MASK
+    } else {
+        base
     }
 }
 
@@ -161,6 +181,7 @@ pub fn fast_tune_freq_burst(freq_mhz: f64) -> Option<[u8; 4]> {
 
 #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
 pub mod reg {
+    pub const IOCFG2: u8 = 0x00;
     pub const IOCFG0: u8 = 0x02;
     pub const PKTCTRL1: u8 = 0x07;
     pub const PKTCTRL0: u8 = 0x08;
@@ -196,6 +217,22 @@ pub mod reg {
     pub const RSSI: u8 = 0x34;
     pub const MARCSTATE: u8 = 0x35;
     pub const PATABLE: u8 = 0x3E;
+}
+
+#[allow(dead_code)]
+pub mod gdo_cfg {
+    /// Asserts when sync word has been sent/received, de-asserts at end of packet.
+    pub const SYNC_WORD: u8 = 0x06;
+    /// Asynchronous serial data output (used on `GDO0` for OOK RX).
+    pub const ASYNC_SERIAL_OUT: u8 = 0x0D;
+    /// Carrier sense: HIGH when RSSI exceeds the programmed threshold.
+    pub const CARRIER_SENSE: u8 = 0x0E;
+    /// `GDO0_Z_EN_N` / asynchronous TX input configuration.
+    pub const PA_PD_INVERTED: u8 = 0x2D;
+    /// High impedance (3-state).
+    pub const HIGH_IMPEDANCE: u8 = 0x2E;
+    /// Bit 6 (`GDOx_INV`): inverts output polarity (active-low).
+    pub const INVERT_MASK: u8 = 0x40;
 }
 
 #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
@@ -270,7 +307,7 @@ pub struct Cc1101 {
     spi: SharedSpiDevice,
     spi_bus: &'static SharedSpiBus,
     spi_profile: SpiFrequencyProfile,
-    _gdo2: Input<'static>,
+    gdo2: Input<'static>,
     sw1: Output<'static>,
     sw0: Output<'static>,
     current_band: Option<RfBand>,
@@ -288,12 +325,35 @@ impl Cc1101 {
             spi: dev.spi,
             spi_bus: dev.spi_bus,
             spi_profile: dev.spi_profile,
-            _gdo2: dev.gdo2,
+            gdo2: dev.gdo2,
             sw1: dev.sw1,
             sw0: dev.sw0,
             current_band: None,
         };
         (driver, dev.gdo0_pin)
+    }
+
+    /// Programs CC1101 `IOCFG2` (`0x00`) to route a hardware status/event signal onto `GDO2` (`GPIO38`),
+    /// leaving `GDO0` (`GPIO3`, RMT OOK capture) untouched.
+    #[allow(dead_code)]
+    pub async fn configure_gdo2(
+        &mut self,
+        cfg: u8,
+    ) -> Result<(), Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>>
+    {
+        self.write_reg(reg::IOCFG2, cfg).await
+    }
+
+    /// Samples the live digital logic level of `GDO2` (`GPIO38`).
+    #[allow(dead_code)]
+    pub fn gdo2_is_high(&self) -> bool {
+        self.gdo2.is_high()
+    }
+
+    /// Suspends asynchronously until `GDO2` (`GPIO38`) asserts HIGH (e.g., Carrier Sense or Sync Word).
+    #[allow(dead_code)]
+    pub async fn wait_gdo2_high(&mut self) {
+        self.gdo2.wait_for_high().await;
     }
 
     pub async fn reset(
@@ -662,8 +722,17 @@ impl Cc1101 {
         // Best-effort SIDLE + idle settle so a transient MARCSTATE timeout never skips SPWD.
         let _ = self.set_idle().await;
         let res = self.strobe(strobe::SPWD).await.map(|_| ());
-        self.sw1.set_low();
-        self.sw0.set_low();
+        let (sw1_hi, sw0_hi) = sw_pins_for_sleep();
+        if sw1_hi {
+            self.sw1.set_high();
+        } else {
+            self.sw1.set_low();
+        }
+        if sw0_hi {
+            self.sw0.set_high();
+        } else {
+            self.sw0.set_low();
+        }
         self.current_band = None;
         res
     }
@@ -691,10 +760,27 @@ mod tests {
         assert_eq!(sw_pins_for_band(RfBand::Mhz315), (true, false));
         assert_eq!(sw_pins_for_band(RfBand::Mhz433), (true, true));
         assert_eq!(sw_pins_for_band(RfBand::Mhz868Or915), (false, true));
+        assert_eq!(sw_pins_for_sleep(), (false, false));
 
         assert_eq!(vco_cal_for_freq(315.0), (0x0B, 0x0A, 0x00));
         assert_eq!(vco_cal_for_freq(433.92), (0x09, 0x2A, 0x00));
         assert_eq!(vco_cal_for_freq(868.35), (0x09, 0x2A, 0x00));
+    }
+
+    #[test]
+    fn iocfg2_register_and_gdo2_config_helpers() {
+        assert_eq!(reg::IOCFG2, 0x00);
+        assert_eq!(gdo_cfg::SYNC_WORD, 0x06);
+        assert_eq!(gdo_cfg::CARRIER_SENSE, 0x0E);
+        assert_eq!(gdo_cfg::HIGH_IMPEDANCE, 0x2E);
+
+        assert_eq!(iocfg2_value(gdo_cfg::CARRIER_SENSE, false), 0x0E);
+        assert_eq!(iocfg2_value(gdo_cfg::CARRIER_SENSE, true), 0x4E);
+        assert_eq!(iocfg2_value(gdo_cfg::SYNC_WORD, false), 0x06);
+        assert_eq!(iocfg2_value(gdo_cfg::SYNC_WORD, true), 0x46);
+        // Upper reserved bits (7..6) in signal are masked cleanly before applying invert bit
+        assert_eq!(iocfg2_value(0xFF, false), 0x3F);
+        assert_eq!(iocfg2_value(0xFF, true), 0x7F);
     }
 
     #[test]
