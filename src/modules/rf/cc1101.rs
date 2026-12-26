@@ -183,6 +183,9 @@ pub fn fast_tune_freq_burst(freq_mhz: f64) -> Option<[u8; 4]> {
 pub mod reg {
     pub const IOCFG2: u8 = 0x00;
     pub const IOCFG0: u8 = 0x02;
+    pub const SYNC1: u8 = 0x04;
+    pub const SYNC0: u8 = 0x05;
+    pub const PKTLEN: u8 = 0x06;
     pub const PKTCTRL1: u8 = 0x07;
     pub const PKTCTRL0: u8 = 0x08;
     pub const FSCTRL1: u8 = 0x0B;
@@ -216,7 +219,9 @@ pub mod reg {
     pub const VERSION: u8 = 0x31;
     pub const RSSI: u8 = 0x34;
     pub const MARCSTATE: u8 = 0x35;
+    pub const RXBYTES: u8 = 0x3B;
     pub const PATABLE: u8 = 0x3E;
+    pub const RXFIFO: u8 = 0x3F;
 }
 
 #[allow(dead_code)]
@@ -354,6 +359,72 @@ impl Cc1101 {
     #[allow(dead_code)]
     pub async fn wait_gdo2_high(&mut self) {
         self.gdo2.wait_for_high().await;
+    }
+
+    /// Reads up to `buf.len()` available bytes from the CC1101 hardware RX FIFO (`0x3F`).
+    ///
+    /// If RX FIFO overflow (bit 7 of `RXBYTES`) is detected, flushes the FIFO (`SIDLE` + `SFRX`)
+    /// and returns `Ok(0)`.
+    #[allow(dead_code)]
+    pub async fn read_rx_fifo(
+        &mut self,
+        buf: &mut [u8],
+    ) -> Result<usize, Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>>
+    {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let rxbytes = self.read_status(reg::RXBYTES).await?;
+        if (rxbytes & 0x80) != 0 {
+            let _ = self.set_idle().await;
+            let _ = self.strobe(strobe::SFRX).await;
+            return Ok(0);
+        }
+        let avail = (rxbytes & 0x7F) as usize;
+        let to_read = avail.min(buf.len());
+        if to_read == 0 {
+            return Ok(0);
+        }
+        let _gate = SPI_TRANSACTION_GATE.lock().await;
+        set_spi_freq_khz(self.spi_bus, self.spi_profile.khz)
+            .await
+            .map_err(|_| Cc1101Error::Config)?;
+        let header = [reg::RXFIFO | READ_BURST];
+        self.spi
+            .transaction(&mut [
+                Operation::Write(&header),
+                Operation::Read(&mut buf[..to_read]),
+            ])
+            .await?;
+        Ok(to_read)
+    }
+
+    /// Configures CC1101 hardware 2-FSK fixed-length packet RX with `GDO2` (`GPIO38`) mapped to
+    /// `SYNC_WORD` (`0x06`), without altering `GDO0` (`GPIO3`) async OOK/RMT capture paths.
+    #[allow(dead_code)]
+    pub async fn configure_fsk_packet_rx(
+        &mut self,
+        freq_mhz: f64,
+        sync_word: u16,
+        pkt_len: u8,
+    ) -> Result<(), Cc1101Error<<SharedSpiDevice as embedded_hal_async::spi::ErrorType>::Error>>
+    {
+        self.configure_profile(ModulationProfile::Fsk2Dev2_38Khz)
+            .await?;
+        self.set_frequency_mhz(freq_mhz).await?;
+        self.write_reg(reg::SYNC1, (sync_word >> 8) as u8).await?;
+        self.write_reg(reg::SYNC0, (sync_word & 0xFF) as u8).await?;
+        self.write_reg(reg::PKTLEN, pkt_len).await?;
+        // Fixed packet length, FIFO mode, CRC disabled (protocol decoders validate their own checksum)
+        self.write_reg(reg::PKTCTRL0, 0x00).await?;
+        // 2-FSK, 16/16 sync word bits detected
+        self.write_reg(reg::MDMCFG2, 0x02).await?;
+        self.configure_gdo2(gdo_cfg::SYNC_WORD).await?;
+        self.strobe(strobe::SFRX).await?;
+        self.strobe(strobe::SCAL).await?;
+        self.wait_idle().await?;
+        self.strobe(strobe::SRX).await?;
+        Ok(())
     }
 
     pub async fn reset(
