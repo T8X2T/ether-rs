@@ -13,6 +13,10 @@ pub const CMD_R_REGISTER: u8 = 0x00;
 pub const CMD_W_REGISTER: u8 = 0x20;
 #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
 pub const CMD_R_RX_PAYLOAD: u8 = 0x61;
+#[allow(dead_code)]
+pub const CMD_W_TX_PAYLOAD: u8 = 0xA0;
+#[allow(dead_code)]
+pub const CMD_FLUSH_TX: u8 = 0xE1;
 #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
 pub const CMD_FLUSH_RX: u8 = 0xE2;
 #[cfg_attr(not(target_arch = "xtensa"), allow(dead_code))]
@@ -30,6 +34,8 @@ pub const REG_RF_SETUP: u8 = 0x06;
 pub const REG_STATUS: u8 = 0x07;
 pub const REG_RPD: u8 = 0x09;
 pub const REG_RX_ADDR_P0: u8 = 0x0A;
+#[allow(dead_code)]
+pub const REG_TX_ADDR: u8 = 0x10;
 pub const REG_RX_PW_P0: u8 = 0x11;
 pub const REG_FIFO_STATUS: u8 = 0x17;
 pub const REG_DYNPD: u8 = 0x1C;
@@ -489,6 +495,75 @@ mod xtensa_impl {
             self.cs.set_high();
             let _ = self.write_reg(REG_CONFIG, 0x00).await;
             self.cs.set_high();
+        }
+
+        /// Configures nRF24L01+ for Enhanced ShockBurst (ESB) TX to 5-byte `addr` on `channel`.
+        #[allow(dead_code)]
+        pub async fn init_esb_tx(&mut self, addr: &[u8; 5], channel: u8, rate: Nrf24DataRate) {
+            self.ce.set_low();
+            let _ = self.write_reg(REG_CONFIG, 0x0E).await; // EN_CRC=1, CRCO=2B, PWR_UP=1, PRIM_RX=0
+            let _ = self.write_reg(REG_EN_AA, 0x01).await; // Auto-ACK on Pipe 0
+            let _ = self.write_reg(REG_EN_RXADDR, 0x01).await; // Pipe 0 enabled for Auto-ACK RX
+            let _ = self.write_reg(REG_SETUP_AW, 0x03).await; // 5-byte address width
+            let _ = self.write_reg(REG_SETUP_RETR, 0x15).await; // 500 us delay, 5 retries
+            let _ = self.write_reg(REG_DYNPD, 0x01).await; // Dynamic payload on Pipe 0
+            let _ = self.write_reg(REG_FEATURE, 0x04).await; // EN_DPL
+            let _ = self.write_reg(REG_RF_SETUP, rate.rf_setup_byte(3)).await;
+            let _ = self.write_reg(REG_RF_CH, channel.min(125)).await;
+            // ESB requires RX_ADDR_P0 == TX_ADDR to receive hardware Auto-ACK packets.
+            let _ = self.write_reg_multi(REG_TX_ADDR, addr).await;
+            let _ = self.write_reg_multi(REG_RX_ADDR_P0, addr).await;
+            let _ = self.write_reg(REG_STATUS, 0x70).await; // Clear RX_DR/TX_DS/MAX_RT
+            let _ = self.send_cmd(CMD_FLUSH_TX).await;
+            let _ = self.send_cmd(CMD_FLUSH_RX).await;
+            Timer::after(Duration::from_millis(2)).await;
+        }
+
+        /// Transmits a bounded ESB payload (`1..=32` bytes), pulses `CE`, and polls `STATUS`
+        /// with a hard 10 ms upper bound so missing ACKs never hang. Returns `true` on `TX_DS`.
+        #[allow(dead_code)]
+        pub async fn send_esb_payload(&mut self, payload: &[u8]) -> bool {
+            if !super::super::tx::is_valid_esb_payload_len(payload.len()) {
+                return false;
+            }
+            self.ce.set_low();
+            let _ = self.send_cmd(CMD_FLUSH_TX).await;
+            let _ = self.write_reg(REG_STATUS, 0x30).await; // Clear TX_DS | MAX_RT
+
+            let mut tx = [0u8; 33];
+            let mut rx = [0u8; 33];
+            tx[0] = CMD_W_TX_PAYLOAD;
+            tx[1..1 + payload.len()].copy_from_slice(payload);
+            if !self
+                .spi_transfer(&tx[..1 + payload.len()], &mut rx[..1 + payload.len()])
+                .await
+            {
+                return false;
+            }
+
+            // Pulse CE >= 10 us to trigger ESB TX
+            self.ce.set_high();
+            Timer::after(Duration::from_micros(15)).await;
+            self.ce.set_low();
+
+            let mut tx_ok = false;
+            for _ in 0..10 {
+                let status = self.send_cmd(CMD_NOP).await.unwrap_or(0);
+                if (status & 0x20) != 0 {
+                    tx_ok = true;
+                    break;
+                }
+                if (status & 0x10) != 0 {
+                    // MAX_RT asserted: no ACK received
+                    break;
+                }
+                Timer::after(Duration::from_millis(1)).await;
+            }
+            let _ = self.write_reg(REG_STATUS, 0x30).await; // Clear TX_DS | MAX_RT
+            if !tx_ok {
+                let _ = self.send_cmd(CMD_FLUSH_TX).await;
+            }
+            tx_ok
         }
     }
 
