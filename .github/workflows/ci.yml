@@ -1,0 +1,121 @@
+name: CI
+
+on:
+  push:
+    paths-ignore:
+      - "firmware-main/**"
+  pull_request:
+    paths-ignore:
+      - "firmware-main/**"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Override rust-toolchain.toml ("esp") on standard GitHub-hosted Linux runners.
+  RUSTUP_TOOLCHAIN: stable
+
+jobs:
+  host-tests-and-audit:
+    name: Host Unit Tests, Clippy & Static Safety Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run host unit tests (x86_64-unknown-linux-gnu)
+        run: cargo test --target x86_64-unknown-linux-gnu
+
+      - name: Run host Clippy check (x86_64-unknown-linux-gnu)
+        run: cargo clippy --target x86_64-unknown-linux-gnu --tests -- -A dead_code -A unused_imports
+
+      - name: Static Runtime-Panic & Concurrency Safety Audit
+        run: |
+          python3 - <<'EOF'
+          import os, re, sys
+
+          def strip_cfg_test(lines):
+              out = []
+              i = 0
+              n = len(lines)
+              while i < n:
+                  line = lines[i]
+                  if re.match(r'^\s*#\[cfg\(test\)\]', line):
+                      i += 1
+                      while i < n and lines[i].lstrip().startswith('#['):
+                          i += 1
+                      if i >= n:
+                          break
+                      depth = 0
+                      saw_brace = False
+                      while i < n:
+                          l = lines[i]
+                          depth += l.count('{') - l.count('}')
+                          if '{' in l:
+                              saw_brace = True
+                          i += 1
+                          if saw_brace and depth <= 0:
+                              break
+                          if not saw_brace and ';' in l:
+                              break
+                      continue
+                  out.append((i + 1, line))
+                  i += 1
+              return out
+
+          rx_noop = re.compile(r'\bNoopRawMutex\b')
+          rx_block_on = re.compile(r'\bblock_on\s*\(')
+          rx_timer = re.compile(r'\b(?:with_timeout|Timer::after|Timer::at)\b')
+          rx_todo = re.compile(r'\b(?:todo|unimplemented)!\s*\(')
+          rx_panic = re.compile(r'\bpanic!\s*\(')
+          rx_unwrap = re.compile(r'\.(?:unwrap|expect)\s*\(')
+          rx_vm_expect = re.compile(r'\bself\.expect\s*\(')
+
+          errors = []
+
+          for root, dirs, files in os.walk("src"):
+              dirs.sort()
+              for f in sorted(files):
+                  if not f.endswith(".rs") or f == "tests.rs":
+                      continue
+                  p = os.path.join(root, f)
+                  with open(p, "r", encoding="utf-8") as fh:
+                      raw_lines = fh.readlines()
+                  non_test = strip_cfg_test(raw_lines)
+                  allow_boot_expect = (p == "src/main.rs" or p.startswith("src/boards/"))
+
+                  for idx, (lineno, line) in enumerate(non_test):
+                      stripped = line.lstrip()
+                      if stripped.startswith("//"):
+                          continue
+                      if rx_noop.search(line):
+                          errors.append(f"{p}:{lineno}: forbidden NoopRawMutex: {stripped.strip()}")
+                      if rx_todo.search(line):
+                          errors.append(f"{p}:{lineno}: forbidden todo!/unimplemented!: {stripped.strip()}")
+                      if rx_panic.search(line):
+                          errors.append(f"{p}:{lineno}: forbidden panic!: {stripped.strip()}")
+                      if rx_block_on.search(line):
+                          window = "".join(l for _, l in non_test[idx:idx + 5])
+                          if rx_timer.search(window):
+                              errors.append(f"{p}:{lineno}: forbidden Timer/with_timeout inside block_on: {stripped.strip()}")
+                      if not allow_boot_expect and rx_unwrap.search(line) and not rx_vm_expect.search(line):
+                          errors.append(f"{p}:{lineno}: forbidden runtime unwrap()/expect(): {stripped.strip()}")
+
+          if errors:
+              print("Static safety audit FAILED:")
+              for e in errors:
+                  print(f"  - {e}")
+              sys.exit(1)
+
+          print("Static safety audit PASSED (0 NoopRawMutex, 0 block_on+Timer, 0 todo!/panic!, 0 runtime unwrap/expect).")
+          EOF
