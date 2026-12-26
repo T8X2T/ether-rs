@@ -8,46 +8,57 @@
 //! - `POST /api/upload?path=...` — Persistent-handle 4 KiB streaming upload to SD.
 //! - `DELETE /api/file?path=...` — Delete file/entry on SD.
 
+#[cfg(target_arch = "xtensa")]
 use super::{dhcp::ACTIVE_DHCP_LEASES, net::AP_IP};
-use crate::{
-    hal::power::ChargeState,
-    storage::{
-        flipper_fs::{
-            AP_CFG_FILENAME, ApConfig, format_ap_config, is_safe_sd_path, is_valid_ap_pass,
-            is_valid_ap_ssid, parse_ap_config,
-        },
-        sd_browser::is_valid_fat_name,
-    },
-    sys::{
-        bus::{
-            APP_EVENTS, AppEvent, TELEMETRY_SNAPSHOT, WEBUI_STREAM_CHUNK, WebUiSdRequest,
-            WebUiSdResponse, alloc_zeroed_boxed_bytes, webui_sd_rpc, webui_sd_rpc_read,
-            webui_sd_rpc_write, webui_sd_stream_close, webui_sd_stream_open_read,
-            webui_sd_stream_open_write, webui_sd_stream_read, webui_sd_stream_write,
-        },
-        staging::WEBUI_DIR_STAGING,
-    },
+#[cfg(target_arch = "xtensa")]
+use crate::hal::power::ChargeState;
+#[cfg(target_arch = "xtensa")]
+use crate::storage::flipper_fs::{
+    AP_CFG_FILENAME, ApConfig, format_ap_config, is_valid_ap_pass, is_valid_ap_ssid,
+    parse_ap_config,
 };
+use crate::storage::{flipper_fs::is_safe_sd_path, sd_browser::is_valid_fat_name};
+#[cfg(target_arch = "xtensa")]
+use crate::sys::{
+    bus::{
+        APP_EVENTS, AppEvent, TELEMETRY_SNAPSHOT, WEBUI_STREAM_CHUNK, WebUiSdRequest,
+        WebUiSdResponse, alloc_zeroed_boxed_bytes, webui_sd_rpc, webui_sd_rpc_read,
+        webui_sd_rpc_write, webui_sd_stream_close, webui_sd_stream_open_read,
+        webui_sd_stream_open_write, webui_sd_stream_read, webui_sd_stream_write,
+    },
+    staging::WEBUI_DIR_STAGING,
+};
+#[cfg(target_arch = "xtensa")]
+use core::cell::RefCell;
 use core::{
-    cell::RefCell,
     fmt::Write as _,
     sync::atomic::{AtomicU32, Ordering},
 };
+#[cfg(target_arch = "xtensa")]
 use embassy_futures::yield_now;
+#[cfg(target_arch = "xtensa")]
 use embassy_net::{Stack, tcp::TcpSocket};
+#[cfg(target_arch = "xtensa")]
 use embassy_sync::blocking_mutex::{Mutex as BlockingMutex, raw::CriticalSectionRawMutex};
+#[cfg(target_arch = "xtensa")]
 use embassy_time::{Duration, Instant, with_timeout};
+#[cfg(target_arch = "xtensa")]
 use esp_alloc::MemoryCapability;
+#[cfg(target_arch = "xtensa")]
 use esp_println::println;
 use heapless::String;
 
 pub const WEBUI_CHANNEL: u8 = 6;
 pub const WEBUI_PORT: u16 = 80;
 
+#[cfg(target_arch = "xtensa")]
 const TCP_BUF_LEN: usize = 4096;
+#[cfg(target_arch = "xtensa")]
 const REQ_BUF_LEN: usize = 2048;
+#[cfg(target_arch = "xtensa")]
 const SD_XFER_CHUNK: usize = WEBUI_STREAM_CHUNK;
 
+#[cfg(target_arch = "xtensa")]
 static ACTIVE_AP_CONFIG: BlockingMutex<CriticalSectionRawMutex, RefCell<Option<ApConfig>>> =
     BlockingMutex::new(RefCell::new(None));
 static WEBUI_AUTH_TOKEN: AtomicU32 = AtomicU32::new(0xA5A5_5A5A);
@@ -58,6 +69,7 @@ pub fn init_auth_token(seed: u32) {
 }
 
 /// Initializes the fallback SoftAP credentials from four hardware-RNG words.
+#[cfg(target_arch = "xtensa")]
 pub fn init_default_ap_config(seed: [u32; 4]) {
     let mut ssid = String::new();
     let _ = ssid.push_str(crate::storage::flipper_fs::DEFAULT_AP_SSID);
@@ -80,11 +92,21 @@ pub fn format_auth_token() -> String<8> {
 fn is_authorized(headers: &str, target: &str) -> bool {
     let expected = format_auth_token();
     for line in headers.lines() {
-        if let Some((k, v)) = line.split_once(':')
-            && k.trim().eq_ignore_ascii_case("x-auth-token")
-            && v.trim().eq_ignore_ascii_case(expected.as_str())
-        {
-            return true;
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("x-auth-token")
+                && val.eq_ignore_ascii_case(expected.as_str())
+            {
+                return true;
+            }
+            if key.eq_ignore_ascii_case("authorization")
+                && let Some((scheme, token)) = val.split_once(' ')
+                && scheme.eq_ignore_ascii_case("bearer")
+                && token.trim().eq_ignore_ascii_case(expected.as_str())
+            {
+                return true;
+            }
         }
     }
     if let Some((_, query)) = target.split_once('?') {
@@ -100,6 +122,7 @@ fn is_authorized(headers: &str, target: &str) -> bool {
     false
 }
 
+#[cfg(target_arch = "xtensa")]
 fn fallback_ap_config() -> ApConfig {
     let mut ssid = String::new();
     let _ = ssid.push_str(crate::storage::flipper_fs::DEFAULT_AP_SSID);
@@ -110,6 +133,7 @@ fn fallback_ap_config() -> ApConfig {
 }
 
 /// Returns the active SoftAP SSID and WPA2 password (falling back safely if queried before init).
+#[cfg(target_arch = "xtensa")]
 pub fn get_ap_config() -> ApConfig {
     ACTIVE_AP_CONFIG
         .lock(|cell| cell.borrow().clone())
@@ -117,6 +141,7 @@ pub fn get_ap_config() -> ApConfig {
 }
 
 /// Updates the in-memory SoftAP credentials displayed on `ActiveView::WifiWebUi`.
+#[cfg(target_arch = "xtensa")]
 pub fn set_ap_config(cfg: ApConfig) {
     ACTIVE_AP_CONFIG.lock(|cell| {
         *cell.borrow_mut() = Some(cfg);
@@ -124,6 +149,7 @@ pub fn set_ap_config(cfg: ApConfig) {
 }
 
 /// Loads `/ether/AP_CFG.TXT`, retaining per-boot credentials for missing or invalid values.
+#[cfg(target_arch = "xtensa")]
 pub async fn load_ap_config_from_sd() -> ApConfig {
     let fallback = get_ap_config();
     let mut path: String<128> = String::new();
@@ -155,6 +181,7 @@ pub async fn load_ap_config_from_sd() -> ApConfig {
 }
 
 /// Persists `cfg` to `/ether/AP_CFG.TXT` on SD and updates the active in-memory config.
+#[cfg(target_arch = "xtensa")]
 pub async fn save_ap_config_to_sd(cfg: &ApConfig) -> bool {
     let mut text: String<128> = String::new();
     format_ap_config(cfg, &mut text);
@@ -181,8 +208,10 @@ pub async fn save_ap_config_to_sd(cfg: &ApConfig) -> bool {
     ok
 }
 
+#[cfg(target_arch = "xtensa")]
 const INDEX_HTML: &str = r##"<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Ether-RS WebUI</title><style>body{background:#0d1117;color:#e6edf3;font:14px/1.4 monospace;margin:16px}h1{color:#2dd4bf;font-size:18px;margin:0 0 12px}.card{background:#161b22;border:1px solid #30363d;border-radius:6px;padding:12px;margin-bottom:12px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px}.k{color:#8b949e;font-size:12px}.v{color:#f0f6fc;font-weight:700}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:6px;border-bottom:1px solid #21262d}a,button,input{color:#2dd4bf;background:#0d1117;border:1px solid #30363d;border-radius:4px;padding:3px 8px;font:inherit}a,button{cursor:pointer;text-decoration:none}input{color:#f0f6fc}.del{color:#f85149;border-color:#f85149}.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px}</style></head><body><h1>ETHER-RS // WEBUI</h1><div class=card><div id=st class=grid>Loading...</div></div><div class=card><div class=row><b>Auth Token</b><input id=tok maxlength=8 placeholder="8-hex token (on LCD)"><button onclick="saveTok()">Set</button><span id=tok_msg class=k></span></div><div class=row><b>SoftAP Config</b><input id=ap_ssid maxlength=32 placeholder="SSID"><input id=ap_pass maxlength=63 placeholder="New WPA2 Pass (>=8)"><button onclick="saveAp()">Save AP</button><span id=ap_msg class=k></span></div></div><div class=card><div class=row><b id=cwd>/</b><button onclick="goUp()">Up</button><button onclick="loadDir(cur)">Refresh</button><input id=up type=file><button onclick="upload()">Upload</button></div><table><thead><tr><th>Name</th><th>Size</th><th>Actions</th></tr></thead><tbody id=tb></tbody></table></div><div class=card><div class=row><b>Web Console</b><input id=cmd maxlength=64 placeholder="help / status / wifi scan / rf scan"><button onclick="runCli()">Run</button><button onclick="loadCon()">Refresh</button></div><pre id=con style="background:#0d1117;border:1px solid #30363d;padding:8px;max-height:180px;overflow:auto;margin:0;white-space:pre-wrap"></pre></div><script>let cur="/";const tokEl=document.getElementById("tok");tokEl.value=localStorage.getItem("ether_tok")||"";function hdrs(){return{"X-Auth-Token":tokEl.value.trim()};}function saveTok(){localStorage.setItem("ether_tok",tokEl.value.trim());document.getElementById("tok_msg").textContent="Saved";loadAp();loadDir(cur);}function cell(tr,txt){const td=document.createElement("td");td.textContent=txt;tr.appendChild(td);return td;}async function st(){try{const r=await(await fetch("/api/status")).json();const root=document.getElementById("st");root.textContent="";const items=[["Battery",`${r.soc}% (${r.mv}mV ${r.ma}mA)`],["Charge",String(r.chg)],["Free DRAM",`${(r.dram/1024).toFixed(1)} KiB`],["Free PSRAM",`${(r.psram/1024).toFixed(0)} KiB`],["SD Card",r.sd?`${r.sd_mb} MB`:"Not Mounted"],["SoftAP",`${r.ip} (${r.ssid})`]];for(const[k,v]of items){const d=document.createElement("div"),dk=document.createElement("div"),dv=document.createElement("div");dk.className="k";dk.textContent=k;dv.className="v";dv.textContent=v;d.append(dk,dv);root.appendChild(d);}}catch(e){}}async function loadAp(){try{const res=await fetch("/api/ap_config",{headers:hdrs()});if(!res.ok)return;const r=await res.json();document.getElementById("ap_ssid").value=r.ssid||"";}catch(e){}}async function saveAp(){const s=document.getElementById("ap_ssid").value,p=document.getElementById("ap_pass").value,m=document.getElementById("ap_msg");const body="ssid="+encodeURIComponent(s)+"&pass="+encodeURIComponent(p);const res=await fetch("/api/ap_config",{method:"POST",headers:hdrs(),body});m.textContent=res.status===401?"Unauthorized (set token)":res.ok?"Saved (applies on next AP start)":"Invalid SSID/Pass (>=8 chars) or SD err";}async function loadDir(p){cur=p||"/";document.getElementById("cwd").textContent=cur;const res=await fetch("/api/list?path="+encodeURIComponent(cur),{headers:hdrs()});if(!res.ok)return;const r=await res.json();const tb=document.getElementById("tb");tb.textContent="";for(const e of r.entries){if(e.name==="..")continue;const full=(cur==="/"?"":cur)+"/"+e.name;const tr=document.createElement("tr");const tdName=document.createElement("td");if(e.dir){const a=document.createElement("a");a.href="#";a.textContent=e.name+"/";a.addEventListener("click",ev=>{ev.preventDefault();loadDir(full);});tdName.appendChild(a);tr.appendChild(tdName);cell(tr,"DIR");cell(tr,"-");}else{tdName.textContent=e.name;tr.appendChild(tdName);cell(tr,`${e.size} B`);const tdAct=document.createElement("td");const dl=document.createElement("a");dl.href="/api/download?path="+encodeURIComponent(full)+"&token="+encodeURIComponent(tokEl.value.trim());dl.textContent="DL";const sp=document.createTextNode(" ");const btn=document.createElement("button");btn.className="del";btn.textContent="Del";btn.addEventListener("click",()=>del(full));tdAct.append(dl,sp,btn);tr.appendChild(tdAct);}tb.appendChild(tr);}}function goUp(){if(cur==="/")return;const i=cur.lastIndexOf("/");loadDir(i<=0?"/":cur.slice(0,i));}async function del(p){if(!confirm("Delete "+p+"?"))return;const res=await fetch("/api/file?path="+encodeURIComponent(p),{method:"DELETE",headers:hdrs()});if(res.status===401)alert("Unauthorized (set token)");loadDir(cur);}async function upload(){const f=document.getElementById("up").files[0];if(!f)return;const p=(cur==="/"?"":cur)+"/"+f.name.toUpperCase();const res=await fetch("/api/upload?path="+encodeURIComponent(p),{method:"POST",headers:hdrs(),body:f});if(res.status===401)alert("Unauthorized (set token)");loadDir(cur);}st();loadAp();setInterval(st,4000);loadDir("/");async function loadCon(){try{const res=await fetch("/api/console",{headers:hdrs()});if(!res.ok)return;const el=document.getElementById("con");el.textContent=await res.text();el.scrollTop=el.scrollHeight;}catch(e){}}async function runCli(){const inp=document.getElementById("cmd");const v=inp.value.trim();if(!v)return;const res=await fetch("/api/cli",{method:"POST",headers:hdrs(),body:v});if(res.status===401){alert("Unauthorized (set token)");return;}inp.value="";loadCon();}loadCon();</script></body></html>"##;
 
+#[cfg(target_arch = "xtensa")]
 async fn write_all(socket: &mut TcpSocket<'_>, mut data: &[u8]) -> Result<(), ()> {
     while !data.is_empty() {
         let n = with_timeout(Duration::from_secs(5), socket.write(data))
@@ -197,6 +226,7 @@ async fn write_all(socket: &mut TcpSocket<'_>, mut data: &[u8]) -> Result<(), ()
     Ok(())
 }
 
+#[cfg(target_arch = "xtensa")]
 async fn sd_rpc(req: WebUiSdRequest) -> Option<WebUiSdResponse> {
     webui_sd_rpc(req).await
 }
@@ -331,6 +361,7 @@ fn parse_content_length(headers: &str) -> usize {
     0
 }
 
+#[cfg(target_arch = "xtensa")]
 async fn read_with_deadline(
     socket: &mut TcpSocket<'_>,
     buf: &mut [u8],
@@ -348,6 +379,7 @@ async fn read_with_deadline(
     }
 }
 
+#[cfg(target_arch = "xtensa")]
 #[inline(never)]
 async fn send_simple(socket: &mut TcpSocket<'_>, status: &str, ctype: &str, body: &[u8]) {
     let mut hdr: String<192> = String::new();
@@ -363,6 +395,7 @@ async fn send_simple(socket: &mut TcpSocket<'_>, status: &str, ctype: &str, body
     }
 }
 
+#[cfg(target_arch = "xtensa")]
 #[inline(never)]
 async fn handle_get_console(socket: &mut TcpSocket<'_>) {
     let mut snap = [0u8; 1024];
@@ -370,6 +403,7 @@ async fn handle_get_console(socket: &mut TcpSocket<'_>) {
     send_simple(socket, "200 OK", "text/plain; charset=utf-8", &snap[..n]).await;
 }
 
+#[cfg(target_arch = "xtensa")]
 #[inline(never)]
 async fn handle_post_cli(socket: &mut TcpSocket<'_>, content_len: usize, initial_body: &[u8]) {
     let mut body_buf = [0u8; 96];
@@ -395,6 +429,7 @@ async fn handle_post_cli(socket: &mut TcpSocket<'_>, content_len: usize, initial
     }
 }
 
+#[cfg(target_arch = "xtensa")]
 async fn handle_status(socket: &mut TcpSocket<'_>) {
     let snap = *TELEMETRY_SNAPSHOT.lock().await;
     let free_dram = esp_alloc::HEAP.free_caps(MemoryCapability::Internal.into());
@@ -431,6 +466,7 @@ async fn handle_status(socket: &mut TcpSocket<'_>) {
     send_simple(socket, "200 OK", "application/json", json.as_bytes()).await;
 }
 
+#[cfg(target_arch = "xtensa")]
 async fn handle_get_ap_config(socket: &mut TcpSocket<'_>) {
     let cfg = get_ap_config();
     let mut json: String<128> = String::new();
@@ -440,6 +476,7 @@ async fn handle_get_ap_config(socket: &mut TcpSocket<'_>) {
     send_simple(socket, "200 OK", "application/json", json.as_bytes()).await;
 }
 
+#[cfg(target_arch = "xtensa")]
 async fn handle_post_ap_config(
     socket: &mut TcpSocket<'_>,
     content_len: usize,
@@ -497,6 +534,7 @@ async fn handle_post_ap_config(
     }
 }
 
+#[cfg(target_arch = "xtensa")]
 async fn handle_list(socket: &mut TcpSocket<'_>, target: &str) {
     let Some(path) = extract_safe_dir_path(target) else {
         send_simple(socket, "400 Bad Request", "application/json", b"{\"error\":\"bad_path\"}").await;
@@ -561,6 +599,7 @@ async fn handle_list(socket: &mut TcpSocket<'_>, target: &str) {
     let _ = write_all(socket, b"0\r\n\r\n").await;
 }
 
+#[cfg(target_arch = "xtensa")]
 async fn send_http_chunk(socket: &mut TcpSocket<'_>, data: &[u8]) -> Result<(), ()> {
     if data.is_empty() {
         return Ok(());
@@ -572,6 +611,7 @@ async fn send_http_chunk(socket: &mut TcpSocket<'_>, data: &[u8]) -> Result<(), 
     write_all(socket, b"\r\n").await
 }
 
+#[cfg(target_arch = "xtensa")]
 async fn handle_download(socket: &mut TcpSocket<'_>, target: &str) {
     let Some((parent, name)) = extract_safe_parent_and_name(target) else {
         send_simple(socket, "400 Bad Request", "text/plain", b"bad path").await;
@@ -615,6 +655,7 @@ async fn handle_download(socket: &mut TcpSocket<'_>, target: &str) {
     let _ = webui_sd_stream_close().await;
 }
 
+#[cfg(target_arch = "xtensa")]
 #[inline(never)]
 async fn cleanup_partial_upload(
     may_have_been_modified: bool,
@@ -638,6 +679,7 @@ async fn cleanup_partial_upload(
     }
 }
 
+#[cfg(target_arch = "xtensa")]
 async fn handle_upload(
     socket: &mut TcpSocket<'_>,
     target: &str,
@@ -720,6 +762,7 @@ async fn handle_upload(
     send_simple(socket, "200 OK", "application/json", b"{\"ok\":true}").await;
 }
 
+#[cfg(target_arch = "xtensa")]
 async fn handle_delete(socket: &mut TcpSocket<'_>, target: &str) {
     let Some((parent, name)) = extract_safe_parent_and_name(target) else {
         send_simple(socket, "400 Bad Request", "text/plain", b"bad path").await;
@@ -741,6 +784,7 @@ async fn handle_delete(socket: &mut TcpSocket<'_>, target: &str) {
 }
 
 /// Runs the HTTP/1.1 WebUI server on TCP port 80 forever (cancelled via `select` on stop).
+#[cfg(target_arch = "xtensa")]
 pub async fn run_webui_server(stack: Stack<'_>) {
     let Some(mut rx_box) = alloc_zeroed_boxed_bytes::<TCP_BUF_LEN>() else {
         println!("[webui] OOM allocating {}B TCP RX buffer", TCP_BUF_LEN);
@@ -920,5 +964,178 @@ pub async fn run_webui_server(stack: Stack<'_>) {
             socket.close();
         }
         yield_now().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_decode_percent_plus_invalid_and_overflow() {
+        let mut out: String<32> = String::new();
+        assert!(url_decode_into("hello+world%20%2Fether%2Ftest.sub", &mut out));
+        assert_eq!(out.as_str(), "hello world /ether/test.sub");
+
+        // Rejects invalid hex sequences
+        assert!(!url_decode_into("%2G", &mut out));
+        assert!(!url_decode_into("%ZZ", &mut out));
+        // Rejects non-printable/control decoded bytes (NUL, LF, DEL)
+        assert!(!url_decode_into("abc%00def", &mut out));
+        assert!(!url_decode_into("abc%0Adef", &mut out));
+        assert!(!url_decode_into("abc%7Fdef", &mut out));
+        // Rejects raw control characters
+        assert!(!url_decode_into("abc\ndef", &mut out));
+        assert!(!url_decode_into("abc\0def", &mut out));
+
+        // Bounded capacity overflow returns false safely without panicking
+        let mut tiny: String<4> = String::new();
+        assert!(url_decode_into("abcd", &mut tiny));
+        assert_eq!(tiny.as_str(), "abcd");
+        assert!(!url_decode_into("abcde", &mut tiny));
+        assert!(!url_decode_into("abc%20d", &mut tiny));
+        assert!(!url_decode_into("abcd+", &mut tiny));
+    }
+
+    #[test]
+    fn extract_safe_dir_path_accepts_valid_and_rejects_traversal() {
+        // Default / missing path resolves to "/"
+        assert_eq!(extract_safe_dir_path("/api/list").as_deref(), Some("/"));
+        assert_eq!(
+            extract_safe_dir_path("/api/list?path=%2Fether%2Fsubghz").as_deref(),
+            Some("/ether/subghz")
+        );
+        assert_eq!(
+            extract_safe_dir_path("/api/list?foo=1&path=/ether/nfc&bar=2").as_deref(),
+            Some("/ether/nfc")
+        );
+
+        // Path traversal and control chars rejected
+        assert_eq!(extract_safe_dir_path("/api/list?path=/ether/../etc"), None);
+        assert_eq!(extract_safe_dir_path("/api/list?path=%2F..%2Fsecret"), None);
+        assert_eq!(extract_safe_dir_path("/api/list?path=/ether%00/sub"), None);
+        assert_eq!(extract_safe_dir_path("/api/list?path=/ether%0A/sub"), None);
+        assert_eq!(extract_safe_dir_path("/api/list?path=relative/dir"), None);
+        assert_eq!(extract_safe_dir_path("/api/list?path=/ether/%ZZ"), None);
+    }
+
+    #[test]
+    fn extract_safe_parent_and_name_valid_and_malformed() {
+        let (parent, name) =
+            extract_safe_parent_and_name("/api/download?path=%2Fether%2Fsubghz%2FTEST.SUB")
+                .expect("valid path");
+        assert_eq!(parent.as_str(), "/ether/subghz");
+        assert_eq!(name.as_str(), "TEST.SUB");
+
+        let (root_parent, root_name) =
+            extract_safe_parent_and_name("/api/file?path=/README.TXT").expect("root file");
+        assert_eq!(root_parent.as_str(), "/");
+        assert_eq!(root_name.as_str(), "README.TXT");
+
+        // Missing query / missing path param / malformed paths
+        assert_eq!(extract_safe_parent_and_name("/api/download"), None);
+        assert_eq!(extract_safe_parent_and_name("/api/download?foo=bar"), None);
+        assert_eq!(extract_safe_parent_and_name("/api/download?path="), None);
+        assert_eq!(extract_safe_parent_and_name("/api/download?path=/"), None);
+        assert_eq!(
+            extract_safe_parent_and_name("/api/download?path=ether/TEST.SUB"),
+            None
+        );
+        // Traversal & control characters
+        assert_eq!(
+            extract_safe_parent_and_name("/api/download?path=/ether/../TEST.SUB"),
+            None
+        );
+        assert_eq!(
+            extract_safe_parent_and_name("/api/download?path=/ether/.."),
+            None
+        );
+        assert_eq!(
+            extract_safe_parent_and_name("/api/download?path=/ether/TEST%00.SUB"),
+            None
+        );
+    }
+
+    #[test]
+    fn push_json_escaped_handles_specials_controls_and_bounds() {
+        let mut out: String<64> = String::new();
+        push_json_escaped(&mut out, "a\"b\\c\nd\te\x00f\x7Fg");
+        assert_eq!(out.as_str(), "a\\\"b\\\\cdefg");
+
+        // Bounded capacity skips 2-byte escape when only 1 byte remains (no broken trailing `\`)
+        let mut small: String<6> = String::new();
+        push_json_escaped(&mut small, "12345\"6789");
+        assert_eq!(small.as_str(), "123456");
+    }
+
+    #[test]
+    fn parse_content_length_case_whitespace_and_invalid() {
+        let hdrs = "POST /api/upload HTTP/1.1\r\nHost: 192.168.4.1\r\ncOnTeNt-LeNgTh:   4096 \r\n\r\n";
+        assert_eq!(parse_content_length(hdrs), 4096);
+
+        let missing = "GET / HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n";
+        assert_eq!(parse_content_length(missing), 0);
+
+        let invalid = "POST / HTTP/1.1\r\nContent-Length: notanumber\r\n\r\n";
+        assert_eq!(parse_content_length(invalid), 0);
+
+        let negative = "POST / HTTP/1.1\r\nContent-Length: -5\r\n\r\n";
+        assert_eq!(parse_content_length(negative), 0);
+    }
+
+    #[test]
+    fn auth_token_formatting_and_authorization_checks() {
+        init_auth_token(0x0123_4560);
+        let tok = format_auth_token();
+        // init_auth_token sets bits 0x1000_0001
+        assert_eq!(tok.as_str(), "11234561");
+
+        // Valid X-Auth-Token (case-insensitive header and hex)
+        assert!(is_authorized(
+            "GET /api/list HTTP/1.1\r\nx-auth-token: 11234561\r\n\r\n",
+            "/api/list"
+        ));
+        assert!(is_authorized(
+            "GET /api/list HTTP/1.1\r\nX-Auth-Token: 11234561\r\n\r\n",
+            "/api/list"
+        ));
+
+        // Valid Authorization: Bearer <token>
+        assert!(is_authorized(
+            "GET /api/list HTTP/1.1\r\nAuthorization: Bearer 11234561\r\n\r\n",
+            "/api/list"
+        ));
+        assert!(is_authorized(
+            "GET /api/list HTTP/1.1\r\nauthorization: bearer 11234561\r\n\r\n",
+            "/api/list"
+        ));
+
+        // Valid query parameter ?token=<token>
+        assert!(is_authorized(
+            "GET /api/download HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n",
+            "/api/download?path=/ether/a.sub&token=11234561"
+        ));
+
+        // Missing or wrong token rejected
+        assert!(!is_authorized(
+            "GET /api/list HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n",
+            "/api/list"
+        ));
+        assert!(!is_authorized(
+            "GET /api/list HTTP/1.1\r\nX-Auth-Token: DEADBEEF\r\n\r\n",
+            "/api/list"
+        ));
+        assert!(!is_authorized(
+            "GET /api/list HTTP/1.1\r\nAuthorization: Bearer DEADBEEF\r\n\r\n",
+            "/api/list"
+        ));
+        assert!(!is_authorized(
+            "GET /api/list HTTP/1.1\r\nAuthorization: Basic 11234561\r\n\r\n",
+            "/api/list"
+        ));
+        assert!(!is_authorized(
+            "GET /api/download HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n",
+            "/api/download?token=DEADBEEF"
+        ));
     }
 }

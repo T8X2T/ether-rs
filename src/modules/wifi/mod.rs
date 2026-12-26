@@ -1,6 +1,5 @@
 pub mod attacks;
 pub mod dns;
-#[cfg(target_arch = "xtensa")]
 pub mod dhcp;
 #[cfg(target_arch = "xtensa")]
 pub mod net;
@@ -12,6 +11,5 @@ pub mod raw_tx;
 pub mod scan;
 #[cfg(target_arch = "xtensa")]
 pub mod sniffer;
-#[cfg(target_arch = "xtensa")]
 pub mod webui;
 pub mod portal;
