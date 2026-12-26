@@ -32,12 +32,15 @@ async fn transmit_ir_borrowed(ir: &mut IrTransceiver, freq_hz: u32, timings: &[i
     if timings.is_empty() {
         return;
     }
+    crate::sys::power_ctl::peripheral_rail_acquire(crate::sys::rail_logic::RailConsumer::Ir).await;
     let _tx_gate = RMT_TX_BORROW_GATE.lock().await;
     let Some(ch0) = acquire_led_ch0().await else {
+        crate::sys::power_ctl::peripheral_rail_release(crate::sys::rail_logic::RailConsumer::Ir);
         return;
     };
     let (_, ch0) = ir.transmit_raw_with_ch0(ch0, freq_hz, timings).await;
     release_led_ch0(ch0).await;
+    crate::sys::power_ctl::peripheral_rail_release(crate::sys::rail_logic::RailConsumer::Ir);
 }
 
 async fn run_tvbgone(ir: &mut IrTransceiver) -> Option<IrCommand> {

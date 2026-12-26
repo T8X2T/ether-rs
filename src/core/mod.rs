@@ -3,6 +3,7 @@ pub mod bus;
 pub mod bus_logic;
 #[cfg(target_arch = "xtensa")]
 pub mod power_ctl;
+pub mod rail_logic;
 #[cfg(target_arch = "xtensa")]
 pub mod staging;
 pub mod usb_config;
